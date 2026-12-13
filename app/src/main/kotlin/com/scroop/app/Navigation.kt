@@ -149,6 +149,8 @@ object Routes {
     const val CONTACT_PICKER = "contact_picker"
     const val GROUP_ROOM = "group_room/{encodedRelay}/{groupId}?scrollTo={scrollTo}"
     const val GROUP_DETAIL = "group_detail/{encodedRelay}/{groupId}"
+    const val FORUM_CATEGORY = "forum/category/{slug}"
+    const val FORUM_TOPIC = "forum/topic/{topicId}"
     const val NOTIFICATIONS = "notifications"
     const val BLOSSOM_SERVERS = "blossom_servers"
     const val WALLET = "wallet"
@@ -217,6 +219,7 @@ fun WispNavHost(
     val profileViewModel: ProfileViewModel = viewModel()
     val dmListViewModel: DmListViewModel = viewModel()
     val groupListViewModel: com.scroop.app.viewmodel.GroupListViewModel = viewModel()
+    val forumViewModel: com.scroop.app.viewmodel.ForumViewModel = viewModel()
     val blossomServersViewModel: BlossomServersViewModel = viewModel()
     val appContext = LocalContext.current.applicationContext
     val walletViewModel: WalletViewModel = viewModel(
@@ -324,6 +327,7 @@ fun WispNavHost(
         val started = feedViewModel.beginAccountSwitch(
             beforeKeySwap = {
                 groupListViewModel.reset()
+                forumViewModel.reset()
                 walletViewModel.suspendForAccountSwitch()
             },
             swapKey = { authViewModel.switchAccount(pubkeyHex) }
@@ -349,6 +353,7 @@ fun WispNavHost(
         feedViewModel.beginAccountSwitch(
             beforeKeySwap = {
                 groupListViewModel.reset()
+                forumViewModel.reset()
                 walletViewModel.suspendForAccountSwitch()
             },
             swapKey = {}
@@ -445,6 +450,18 @@ fun WispNavHost(
             feedViewModel.notifRepo, feedViewModel.getUserPubkey())
     }
 
+    // Initialize Scruple Talk forum viewmodel with active signer and Scruple eCash wallet
+    LaunchedEffect(groupListInitKey, npub, activeSigner) {
+        feedViewModel.awaitAccountSwitch()
+        if (feedViewModel.accountSwitching.value || authViewModel.isAddingAccount) return@LaunchedEffect
+        forumViewModel.init(
+            fetcher = feedViewModel.metadataFetcher,
+            scruple = feedViewModel.scrupleRepo,
+            signer = activeSigner,
+            pubkeyHex = feedViewModel.getUserPubkey()
+        )
+    }
+
     // Initialize notifications viewmodel with shared repos
     LaunchedEffect(Unit) {
         notificationsViewModel.init(
@@ -476,7 +493,7 @@ fun WispNavHost(
     val currentRoute = navBackStackEntry?.destination?.route
 
     val nonAppRoutes = setOf(Routes.SPLASH, Routes.AUTH, Routes.LOADING, Routes.ONBOARDING_PROFILE, Routes.ONBOARDING_SUGGESTIONS, Routes.ONBOARDING_TOPICS, Routes.ONBOARDING_FIRST_POST, Routes.EXISTING_USER_ONBOARDING)
-    val hideBottomBarRoutes = nonAppRoutes + Routes.DM_CONVERSATION + Routes.DM_CONVERSATION_GROUP + Routes.CONTACT_PICKER + Routes.GROUP_ROOM + Routes.GROUP_DETAIL + Routes.LIVE_STREAM
+    val hideBottomBarRoutes = nonAppRoutes + Routes.DM_CONVERSATION + Routes.DM_CONVERSATION_GROUP + Routes.CONTACT_PICKER + Routes.GROUP_ROOM + Routes.GROUP_DETAIL + Routes.FORUM_TOPIC + Routes.LIVE_STREAM
     val socialGraphDiscoveryState by feedViewModel.extendedNetworkRepo.discoveryState.collectAsState()
     val socialGraphComputing = currentRoute == Routes.SOCIAL_GRAPH && (
         socialGraphDiscoveryState is com.scroop.app.repo.DiscoveryState.FetchingFollowLists ||
@@ -1461,7 +1478,9 @@ fun WispNavHost(
             DmListScreen(
                 viewModel = dmListViewModel,
                 groupListViewModel = groupListViewModel,
+                forumViewModel = forumViewModel,
                 eventRepo = feedViewModel.eventRepo,
+                scrupleRepo = feedViewModel.scrupleRepo,
                 userPubkey = feedViewModel.getUserPubkey(),
                 signer = activeSigner,
                 onBack = null,
@@ -1481,7 +1500,47 @@ fun WispNavHost(
                         android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
                     )
                     navController.navigate("group_room/$encoded/${android.net.Uri.encode(groupId)}")
+                },
+                onForumCategory = { slug ->
+                    navController.navigate("forum/category/${android.net.Uri.encode(slug)}")
+                },
+                onForumTopic = { topicId ->
+                    navController.navigate("forum/topic/${android.net.Uri.encode(topicId)}")
+                },
+                onGoToWallet = {
+                    navController.navigate(Routes.WALLET)
                 }
+            )
+        }
+
+        composable(
+            Routes.FORUM_CATEGORY,
+            arguments = listOf(navArgument("slug") { type = NavType.StringType })
+        ) { backStackEntry ->
+            val slug = backStackEntry.arguments?.getString("slug") ?: return@composable
+            com.scroop.app.ui.screen.ForumCategoryScreen(
+                categorySlug = slug,
+                forumViewModel = forumViewModel,
+                eventRepo = feedViewModel.eventRepo,
+                onBack = { navController.popBackStack() },
+                onOpenTopic = { topicId ->
+                    navController.navigate("forum/topic/${android.net.Uri.encode(topicId)}")
+                }
+            )
+        }
+
+        composable(
+            Routes.FORUM_TOPIC,
+            arguments = listOf(navArgument("topicId") { type = NavType.StringType })
+        ) { backStackEntry ->
+            val topicId = backStackEntry.arguments?.getString("topicId") ?: return@composable
+            com.scroop.app.ui.screen.ForumTopicScreen(
+                topicId = topicId,
+                forumViewModel = forumViewModel,
+                eventRepo = feedViewModel.eventRepo,
+                userPubkey = feedViewModel.getUserPubkey(),
+                onBack = { navController.popBackStack() },
+                onProfileClick = { pk -> navController.navigate("profile/$pk") }
             )
         }
 

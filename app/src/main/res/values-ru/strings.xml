@@ -601,6 +601,7 @@
     <!-- NIP-29 Chat Rooms -->
     <string name="tab_direct_messages">Личные сообщения</string>
     <string name="tab_chat_rooms">Чат-комнаты</string>
+    <string name="tab_forums">Форумы</string>
     <string name="title_join_chat_room">Войти в чат-комнату</string>
     <string name="title_create_group">Создать чат-комнату</string>
     <string name="label_relay_url">URL ретранслятора</string>

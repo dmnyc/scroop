@@ -1,0 +1,761 @@
+package com.scroop.app.viewmodel
+
+import android.app.Application
+import android.content.Context
+import android.util.Log
+import androidx.compose.runtime.Immutable
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.scroop.app.nostr.Filter
+import com.scroop.app.nostr.Nip7D
+import com.scroop.app.nostr.NostrEvent
+import com.scroop.app.nostr.NostrSigner
+import com.scroop.app.repo.ForumAdmissionStatus
+import com.scroop.app.repo.ForumApiClient
+import com.scroop.app.repo.ForumApiException
+import com.scroop.app.repo.ForumAppConfig
+import com.scroop.app.repo.ForumConnectionState
+import com.scroop.app.repo.ForumRelayClient
+import com.scroop.app.repo.MetadataFetcher
+import com.scroop.app.repo.scruple.ScrupleRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import money.scruple.ecash.Grains
+
+@Immutable
+data class ForumTopicWithStats(
+    val topic: Nip7D.ForumTopic,
+    val replyCount: Int,
+    val reactionCount: Int,
+    val lastActivityAt: Long,
+    val lastAuthorPubkey: String
+)
+
+@Immutable
+data class ForumCategorySummary(
+    val category: Nip7D.ForumCategory,
+    val topicCount: Int,
+    val replyCount: Int,
+    val latestTopic: Nip7D.ForumTopic?,
+    val latestAuthorPubkey: String?,
+    val latestActivityAt: Long?
+)
+
+class ForumViewModel(app: Application) : AndroidViewModel(app) {
+    companion object {
+        private const val TAG = "ForumVM"
+        private const val PREFS_NAME = "scroop_forum_prefs"
+        private const val KEY_SERVER_URL = "forum_server_url"
+    }
+
+    private val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val accountScope = AccountSessionScope(viewModelScope)
+    private val apiClient = ForumApiClient()
+    private val relayClient = ForumRelayClient(viewModelScope)
+
+    private var metadataFetcher: MetadataFetcher? = null
+    private var scrupleRepo: ScrupleRepository? = null
+    private var activeSigner: NostrSigner? = null
+    private var activePubkeyHex: String? = null
+
+    private var indexUnsub: (() -> Unit)? = null
+    private var activeTopicUnsub: (() -> Unit)? = null
+    private var invoicePollJob: Job? = null
+
+    private val _serverUrl = MutableStateFlow(
+        prefs.getString(KEY_SERVER_URL, ForumApiClient.DEFAULT_BASE_URL)
+            ?.trim()?.ifBlank { ForumApiClient.DEFAULT_BASE_URL }
+            ?: ForumApiClient.DEFAULT_BASE_URL
+    )
+    val serverUrl: StateFlow<String> = _serverUrl.asStateFlow()
+
+    private val _config = MutableStateFlow(ForumAppConfig())
+    val config: StateFlow<ForumAppConfig> = _config.asStateFlow()
+
+    val connectionState: StateFlow<ForumConnectionState> = relayClient.state
+
+    private val _indexLoading = MutableStateFlow(false)
+    val indexLoading: StateFlow<Boolean> = _indexLoading.asStateFlow()
+
+    private val _admissionStatus = MutableStateFlow<ForumAdmissionStatus?>(null)
+    val admissionStatus: StateFlow<ForumAdmissionStatus?> = _admissionStatus.asStateFlow()
+
+    private val _admissionBusy = MutableStateFlow(false)
+    val admissionBusy: StateFlow<Boolean> = _admissionBusy.asStateFlow()
+
+    private val _admissionError = MutableStateFlow<String?>(null)
+    val admissionError: StateFlow<String?> = _admissionError.asStateFlow()
+
+    private val _actionError = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val actionError: SharedFlow<String> = _actionError
+
+    private val _actionSuccess = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val actionSuccess: SharedFlow<String> = _actionSuccess
+
+    // Raw event state (guarded by stateLock)
+    private val stateLock = Any()
+    private val topicsMap = LinkedHashMap<String, Nip7D.ForumTopic>()
+    private val repliesMap = LinkedHashMap<String, Nip7D.ForumReply>()
+    private val reactionsMap = LinkedHashMap<String, Nip7D.ForumReaction>()
+    // targetEventId -> Set<deleterPubkey> so third-party kind:5 can never hide another author's posts
+    private val deletedByTarget = HashMap<String, MutableSet<String>>()
+
+    private val _categorySummaries = MutableStateFlow<List<ForumCategorySummary>>(emptyList())
+    val categorySummaries: StateFlow<List<ForumCategorySummary>> = _categorySummaries.asStateFlow()
+
+    private val _allTopics = MutableStateFlow<List<ForumTopicWithStats>>(emptyList())
+    val allTopics: StateFlow<List<ForumTopicWithStats>> = _allTopics.asStateFlow()
+
+    private val _topicsById = MutableStateFlow<Map<String, Nip7D.ForumTopic>>(emptyMap())
+    val topicsById: StateFlow<Map<String, Nip7D.ForumTopic>> = _topicsById.asStateFlow()
+
+    private val _repliesByTopicId = MutableStateFlow<Map<String, List<Nip7D.ForumReply>>>(emptyMap())
+    val repliesByTopicId: StateFlow<Map<String, List<Nip7D.ForumReply>>> = _repliesByTopicId.asStateFlow()
+
+    private val _reactionsByTargetId = MutableStateFlow<Map<String, List<Nip7D.ForumReaction>>>(emptyMap())
+    val reactionsByTargetId: StateFlow<Map<String, List<Nip7D.ForumReaction>>> = _reactionsByTargetId.asStateFlow()
+
+    private val _postCountByAuthor = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val postCountByAuthor: StateFlow<Map<String, Int>> = _postCountByAuthor.asStateFlow()
+
+    private var initialized = false
+    private var rebuildPending = false
+
+    fun init(
+        fetcher: MetadataFetcher,
+        scruple: ScrupleRepository,
+        signer: NostrSigner?,
+        pubkeyHex: String?
+    ) {
+        metadataFetcher = fetcher
+        scrupleRepo = scruple
+        val signerChanged = activeSigner?.pubkeyHex != signer?.pubkeyHex || (activeSigner != null) != (signer != null)
+        val pubkeyChanged = activePubkeyHex != pubkeyHex
+        activeSigner = signer
+        activePubkeyHex = pubkeyHex
+
+        if (!initialized) {
+            initialized = true
+            accountScope.start()
+            recomputeDerivedState()
+            observeConnectionState()
+            bootstrapServerAndConnect()
+        } else if (signerChanged || pubkeyChanged) {
+            _admissionStatus.value = null
+            _admissionError.value = null
+            invoicePollJob?.cancel()
+            if (signer != null) {
+                bootstrapServerAndConnect()
+            } else {
+                relayClient.disconnect()
+            }
+        }
+    }
+
+    suspend fun reset() {
+        invoicePollJob?.cancel()
+        invoicePollJob = null
+        indexUnsub?.invoke()
+        indexUnsub = null
+        activeTopicUnsub?.invoke()
+        activeTopicUnsub = null
+        relayClient.disconnect()
+        accountScope.stop()
+        synchronized(stateLock) {
+            topicsMap.clear()
+            repliesMap.clear()
+            reactionsMap.clear()
+            deletedByTarget.clear()
+        }
+        _admissionStatus.value = null
+        _admissionError.value = null
+        _admissionBusy.value = false
+        _indexLoading.value = false
+        activeSigner = null
+        activePubkeyHex = null
+        initialized = false
+        recomputeDerivedState()
+    }
+
+    fun setServerUrl(rawUrl: String) {
+        val cleaned = rawUrl.trim().trimEnd('/').let { u ->
+            when {
+                u.isEmpty() -> ForumApiClient.DEFAULT_BASE_URL
+                u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true) -> u
+                else -> "https://$u"
+            }
+        }
+        if (cleaned == _serverUrl.value) return
+        prefs.edit().putString(KEY_SERVER_URL, cleaned).apply()
+        _serverUrl.value = cleaned
+        synchronized(stateLock) {
+            topicsMap.clear()
+            repliesMap.clear()
+            reactionsMap.clear()
+            deletedByTarget.clear()
+        }
+        _admissionStatus.value = null
+        _admissionError.value = null
+        recomputeDerivedState()
+        relayClient.disconnect()
+        bootstrapServerAndConnect()
+    }
+
+    fun reconnect() {
+        _admissionError.value = null
+        bootstrapServerAndConnect()
+    }
+
+    private fun observeConnectionState() {
+        accountScope.launch(Dispatchers.Default) {
+            relayClient.state.collect { st ->
+                when (st) {
+                    is ForumConnectionState.Connected -> {
+                        ensureIndexSubscription()
+                        invoicePollJob?.cancel()
+                    }
+                    is ForumConnectionState.Restricted -> {
+                        _indexLoading.value = false
+                        // Auto-fetch admission status / invoice so the gate renders ready to pay
+                        refreshAdmissionStatus(createInvoiceIfMissing = false)
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun bootstrapServerAndConnect() {
+        val base = _serverUrl.value
+        val signer = activeSigner
+        val pubkey = activePubkeyHex
+        accountScope.launch(Dispatchers.IO) {
+            val cfg = try {
+                apiClient.fetchConfig(base).also { _config.value = it }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to load /api/config from $base: ${e.message}")
+                _config.value
+            }
+            recomputeDerivedState()
+
+            if (pubkey != null) {
+                runCatching { apiClient.fetchStatus(base, pubkey) }
+                    .onSuccess { _admissionStatus.value = it }
+            }
+
+            if (signer != null) {
+                relayClient.configureAndConnect(cfg.relayUrl, signer)
+            }
+        }
+    }
+
+    private fun ensureIndexSubscription() {
+        if (indexUnsub != null) return
+        _indexLoading.value = true
+        indexUnsub = relayClient.subscribe(
+            subId = "forum-index",
+            filters = listOf(
+                Filter(kinds = listOf(Nip7D.KIND_FORUM_TOPIC), limit = 500),
+                Filter(kinds = listOf(Nip7D.KIND_FORUM_REPLY), limit = 500),
+                Filter(kinds = listOf(Nip7D.KIND_REACTION), limit = 500),
+                Filter(kinds = listOf(Nip7D.KIND_DELETION), limit = 200)
+            ),
+            onEvent = { ev -> ingestEvent(ev) },
+            onEose = { _indexLoading.value = false },
+            onClosed = { _indexLoading.value = false }
+        )
+    }
+
+    fun subscribeToTopic(topicId: String) {
+        activeTopicUnsub?.invoke()
+        activeTopicUnsub = relayClient.subscribe(
+            subId = "thread-${topicId.take(16)}",
+            filters = listOf(
+                Filter(ids = listOf(topicId), kinds = listOf(Nip7D.KIND_FORUM_TOPIC)),
+                Filter(kinds = listOf(Nip7D.KIND_FORUM_REPLY), bigETags = listOf(topicId), limit = 500),
+                Filter(kinds = listOf(Nip7D.KIND_REACTION), bigETags = listOf(topicId), limit = 500),
+                Filter(kinds = listOf(Nip7D.KIND_DELETION), limit = 200)
+            ),
+            onEvent = { ev -> ingestEvent(ev) }
+        )
+    }
+
+    fun unsubscribeFromTopic() {
+        activeTopicUnsub?.invoke()
+        activeTopicUnsub = null
+    }
+
+    // -------------------------------------------------------------------------
+    // Admission & Payment (eCash Wallet, Manual eCash Token, On-Chain L1)
+    // -------------------------------------------------------------------------
+
+    fun refreshAdmissionStatus(createInvoiceIfMissing: Boolean = false) {
+        val pubkey = activePubkeyHex ?: return
+        val base = _serverUrl.value
+        accountScope.launch(Dispatchers.IO) {
+            try {
+                val status = if (createInvoiceIfMissing) {
+                    apiClient.createOrGetInvoice(base, pubkey)
+                } else {
+                    apiClient.fetchStatus(base, pubkey)
+                }
+                _admissionStatus.value = status
+                _admissionError.value = null
+                if (status.whitelisted) {
+                    invoicePollJob?.cancel()
+                    relayClient.retrySubscriptions()
+                }
+            } catch (e: Exception) {
+                if (createInvoiceIfMissing) {
+                    _admissionError.value = e.message ?: "Unable to fetch admission invoice."
+                }
+            }
+        }
+    }
+
+    fun requestOnChainInvoice() {
+        val pubkey = activePubkeyHex ?: return
+        val base = _serverUrl.value
+        accountScope.launch(Dispatchers.IO) {
+            _admissionBusy.value = true
+            _admissionError.value = null
+            try {
+                val status = apiClient.createOrGetInvoice(base, pubkey)
+                _admissionStatus.value = status
+                if (status.whitelisted) {
+                    relayClient.retrySubscriptions()
+                } else {
+                    startInvoicePolling()
+                }
+            } catch (e: Exception) {
+                _admissionError.value = e.message ?: "Failed to allocate deposit address."
+            } finally {
+                _admissionBusy.value = false
+            }
+        }
+    }
+
+    private fun startInvoicePolling() {
+        invoicePollJob?.cancel()
+        val pubkey = activePubkeyHex ?: return
+        val base = _serverUrl.value
+        invoicePollJob = accountScope.launch(Dispatchers.IO) {
+            repeat(120) {
+                delay(3_000L)
+                if (!isActive) return@launch
+                try {
+                    val status = apiClient.fetchStatus(base, pubkey)
+                    _admissionStatus.value = status
+                    if (status.whitelisted) {
+                        relayClient.retrySubscriptions()
+                        _actionSuccess.tryEmit("Admitted to Scruple Talk!")
+                        return@launch
+                    }
+                } catch (_: Exception) {
+                    // transient network error; continue polling
+                }
+            }
+        }
+    }
+
+    /**
+     * One-tap admission using the user's built-in Scroop eCash wallet.
+     * Mints a bearer `scashA...` token for `requiredGrains` and redeems it at `/api/pay/ecash`.
+     */
+    fun payAdmissionWithScrupleWallet() {
+        val pubkey = activePubkeyHex ?: run {
+            _admissionError.value = "Sign in to pay for admission."
+            return
+        }
+        val scruple = scrupleRepo ?: run {
+            _admissionError.value = "Scruple eCash wallet is unavailable."
+            return
+        }
+        val requiredGrains = _config.value.requiredGrains
+        val base = _serverUrl.value
+
+        accountScope.launch(Dispatchers.IO) {
+            _admissionBusy.value = true
+            _admissionError.value = null
+            try {
+                if (!scruple.isConnected.value) {
+                    scruple.openOrCreate()
+                }
+                val balanceGrains = scruple.balance?.value ?: 0L
+                if (balanceGrains < requiredGrains) {
+                    _admissionError.value =
+                        "Insufficient eCash balance (${com.scroop.app.repo.scruple.formatGrains(balanceGrains)}). You need at least ${com.scroop.app.repo.scruple.formatGrains(requiredGrains)}."
+                    return@launch
+                }
+
+                // Prefer a federation accepted by the forum if we have a match
+                val acceptedFedIds = _config.value.ecash.mints.mapNotNull { it.federationId?.lowercase() }.toSet()
+                val snapshot = scruple.snapshot.value
+                val matchingFedId = snapshot?.balances
+                    ?.firstOrNull { fed ->
+                        fed.unspent.value >= requiredGrains &&
+                            (acceptedFedIds.isEmpty() || fed.federationId.lowercase() in acceptedFedIds)
+                    }?.federationId
+
+                val sendReceipt = scruple.send(
+                    amount = Grains.of(requiredGrains),
+                    memo = "Scruple Talk admission",
+                    federationId = matchingFedId
+                )
+
+                try {
+                    val status = apiClient.payWithEcash(base, pubkey, sendReceipt.token)
+                    _admissionStatus.value = status
+                    if (status.whitelisted) {
+                        invoicePollJob?.cancel()
+                        relayClient.retrySubscriptions()
+                        _actionSuccess.tryEmit("Admitted via Scruple eCash!")
+                    }
+                } catch (e: Exception) {
+                    // Reclaim our bearer token back into the user's wallet if the relay rejected it
+                    // (e.g. already whitelisted, network error, or federation mismatch) so funds aren't lost!
+                    val isSpent = e is ForumApiException && e.errorCode == "ecash_token_spent"
+                    if (!isSpent) {
+                        runCatching { scruple.receive(sendReceipt.token) }
+                            .onSuccess {
+                                Log.i(TAG, "Reclaimed unspent eCash token back into user wallet after relay error")
+                            }
+                    }
+                    _admissionError.value = e.message ?: "Failed to redeem eCash for admission."
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Wallet eCash admission failed", e)
+                _admissionError.value = e.message ?: "eCash payment failed."
+            } finally {
+                _admissionBusy.value = false
+            }
+        }
+    }
+
+    /** Redeem an externally pasted `scashA...` eCash token (mainnet or testnet). */
+    fun payAdmissionWithManualToken(rawToken: String) {
+        val pubkey = activePubkeyHex ?: run {
+            _admissionError.value = "Sign in to pay for admission."
+            return
+        }
+        val cleaned = rawToken.trim()
+        if (cleaned.isEmpty()) {
+            _admissionError.value = "Paste a scashA... eCash token."
+            return
+        }
+        val base = _serverUrl.value
+
+        accountScope.launch(Dispatchers.IO) {
+            _admissionBusy.value = true
+            _admissionError.value = null
+            try {
+                val status = apiClient.payWithEcash(base, pubkey, cleaned)
+                _admissionStatus.value = status
+                if (status.whitelisted) {
+                    invoicePollJob?.cancel()
+                    relayClient.retrySubscriptions()
+                    _actionSuccess.tryEmit("Admitted via Scruple eCash!")
+                }
+            } catch (e: Exception) {
+                _admissionError.value = e.message ?: "Failed to redeem eCash token."
+            } finally {
+                _admissionBusy.value = false
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Publishing Actions (NIP-7D Topics, NIP-22 Replies, NIP-25 Reactions, NIP-09 Deletions)
+    // -------------------------------------------------------------------------
+
+    suspend fun createTopic(title: String, categorySlug: String, content: String): Result<Nip7D.ForumTopic> {
+        val signer = activeSigner ?: return Result.failure(IllegalStateException("Read-only mode cannot publish."))
+        val trimmedTitle = title.trim()
+        val trimmedContent = content.trim()
+        if (trimmedTitle.isEmpty()) return Result.failure(IllegalArgumentException("Topic title is required."))
+        if (trimmedContent.isEmpty()) return Result.failure(IllegalArgumentException("Topic body is required."))
+
+        return try {
+            val signed = signer.signEvent(
+                kind = Nip7D.KIND_FORUM_TOPIC,
+                content = trimmedContent,
+                tags = Nip7D.buildTopicTags(trimmedTitle, categorySlug)
+            )
+            val published = relayClient.publish(signed).getOrThrow()
+            ingestEvent(published)
+            val parsed = Nip7D.parseTopic(published)
+                ?: return Result.failure(IllegalStateException("Published topic could not be parsed."))
+            Result.success(parsed)
+        } catch (e: Exception) {
+            _actionError.tryEmit(e.message ?: "Failed to publish topic.")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun createReply(
+        topic: Nip7D.ForumTopic,
+        parentId: String,
+        parentAuthorPubkey: String,
+        parentKind: Int,
+        content: String
+    ): Result<Nip7D.ForumReply> {
+        val signer = activeSigner ?: return Result.failure(IllegalStateException("Read-only mode cannot publish."))
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("Reply cannot be empty."))
+
+        return try {
+            val signed = signer.signEvent(
+                kind = Nip7D.KIND_FORUM_REPLY,
+                content = trimmed,
+                tags = Nip7D.buildReplyTags(
+                    topicId = topic.id,
+                    topicAuthorPubkey = topic.pubkey,
+                    parentId = parentId,
+                    parentAuthorPubkey = parentAuthorPubkey,
+                    parentKind = parentKind,
+                    categorySlug = topic.categorySlug,
+                    relayUrl = _config.value.relayUrl
+                )
+            )
+            val published = relayClient.publish(signed).getOrThrow()
+            ingestEvent(published)
+            val parsed = Nip7D.parseReply(published)
+                ?: return Result.failure(IllegalStateException("Published reply could not be parsed."))
+            Result.success(parsed)
+        } catch (e: Exception) {
+            _actionError.tryEmit(e.message ?: "Failed to publish reply.")
+            Result.failure(e)
+        }
+    }
+
+    fun toggleReaction(
+        targetId: String,
+        targetAuthorPubkey: String,
+        targetKind: Int,
+        topicId: String,
+        emoji: String,
+        existingReactionEventId: String?
+    ) {
+        val signer = activeSigner ?: return
+        accountScope.launch(Dispatchers.IO) {
+            try {
+                if (existingReactionEventId != null) {
+                    val signedDel = signer.signEvent(
+                        kind = Nip7D.KIND_DELETION,
+                        content = "",
+                        tags = Nip7D.buildDeletionTags(listOf(existingReactionEventId), Nip7D.KIND_REACTION)
+                    )
+                    val published = relayClient.publish(signedDel).getOrThrow()
+                    ingestEvent(published)
+                } else {
+                    val signedReact = signer.signEvent(
+                        kind = Nip7D.KIND_REACTION,
+                        content = emoji,
+                        tags = Nip7D.buildReactionTags(
+                            targetId = targetId,
+                            targetAuthorPubkey = targetAuthorPubkey,
+                            targetKind = targetKind,
+                            topicId = topicId,
+                            relayUrl = _config.value.relayUrl
+                        )
+                    )
+                    val published = relayClient.publish(signedReact).getOrThrow()
+                    ingestEvent(published)
+                }
+            } catch (e: Exception) {
+                _actionError.tryEmit(e.message ?: "Reaction failed.")
+            }
+        }
+    }
+
+    suspend fun deleteOwnEvent(targetId: String, targetKind: Int): Result<Unit> {
+        val signer = activeSigner ?: return Result.failure(IllegalStateException("Read-only mode cannot delete."))
+        return try {
+            val signed = signer.signEvent(
+                kind = Nip7D.KIND_DELETION,
+                content = "",
+                tags = Nip7D.buildDeletionTags(listOf(targetId), targetKind)
+            )
+            val published = relayClient.publish(signed).getOrThrow()
+            ingestEvent(published)
+            Result.success(Unit)
+        } catch (e: Exception) {
+            _actionError.tryEmit(e.message ?: "Failed to delete post.")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun uploadMedia(bytes: ByteArray, mimeType: String): Result<String> {
+        val signer = activeSigner ?: return Result.failure(IllegalStateException("Sign in to upload media."))
+        val cfg = _config.value
+        if (cfg.blossomUrl.isBlank()) {
+            return Result.failure(IllegalStateException("Media uploads are not enabled on this forum."))
+        }
+        if (cfg.blossomUploadMaxBytes > 0 && bytes.size > cfg.blossomUploadMaxBytes) {
+            val maxMb = cfg.blossomUploadMaxBytes / (1024 * 1024)
+            return Result.failure(IllegalStateException("File exceeds ${maxMb} MiB upload limit."))
+        }
+        return runCatching {
+            apiClient.uploadMedia(_serverUrl.value, cfg.blossomUrl, bytes, mimeType, signer)
+        }.onFailure {
+            _actionError.tryEmit(it.message ?: "Media upload failed.")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Event Ingestion & Derived State
+    // -------------------------------------------------------------------------
+
+    internal fun ingestEvent(event: NostrEvent) {
+        var changed = false
+        synchronized(stateLock) {
+            when (event.kind) {
+                Nip7D.KIND_DELETION -> {
+                    val targets = Nip7D.parseDeletionTargetIds(event)
+                    for (id in targets) {
+                        val set = deletedByTarget.getOrPut(id) { HashSet() }
+                        if (set.add(event.pubkey)) changed = true
+                        topicsMap[id]?.let { if (it.pubkey == event.pubkey) { topicsMap.remove(id); changed = true } }
+                        repliesMap[id]?.let { if (it.pubkey == event.pubkey) { repliesMap.remove(id); changed = true } }
+                        reactionsMap[id]?.let { if (it.pubkey == event.pubkey) { reactionsMap.remove(id); changed = true } }
+                    }
+                }
+                Nip7D.KIND_FORUM_TOPIC -> {
+                    val parsed = Nip7D.parseTopic(event) ?: return
+                    if (!topicsMap.containsKey(parsed.id)) {
+                        topicsMap[parsed.id] = parsed
+                        changed = true
+                    }
+                }
+                Nip7D.KIND_FORUM_REPLY -> {
+                    val parsed = Nip7D.parseReply(event) ?: return
+                    if (!repliesMap.containsKey(parsed.id)) {
+                        repliesMap[parsed.id] = parsed
+                        changed = true
+                    }
+                }
+                Nip7D.KIND_REACTION -> {
+                    val parsed = Nip7D.parseReaction(event) ?: return
+                    if (!reactionsMap.containsKey(parsed.id)) {
+                        reactionsMap[parsed.id] = parsed
+                        changed = true
+                    }
+                }
+            }
+        }
+        if (event.kind != Nip7D.KIND_DELETION) {
+            metadataFetcher?.queueProfileFetch(event.pubkey)
+        }
+        if (changed) {
+            scheduleRebuild()
+        }
+    }
+
+    private fun scheduleRebuild() {
+        synchronized(stateLock) {
+            if (rebuildPending) return
+            rebuildPending = true
+        }
+        accountScope.launch(Dispatchers.Default) {
+            delay(40L)
+            synchronized(stateLock) { rebuildPending = false }
+            recomputeDerivedState()
+        }
+    }
+
+    private fun isDeleted(id: String, authorPubkey: String): Boolean =
+        deletedByTarget[id]?.contains(authorPubkey) == true
+
+    private fun recomputeDerivedState() {
+        val activeTopics: Map<String, Nip7D.ForumTopic>
+        val repliesByTopic: Map<String, List<Nip7D.ForumReply>>
+        val reactionsByTarget: Map<String, List<Nip7D.ForumReaction>>
+        val postCounts: Map<String, Int>
+
+        synchronized(stateLock) {
+            val tMap = LinkedHashMap<String, Nip7D.ForumTopic>()
+            val counts = HashMap<String, Int>()
+            for (t in topicsMap.values) {
+                if (!isDeleted(t.id, t.pubkey)) {
+                    tMap[t.id] = t
+                    counts[t.pubkey] = (counts[t.pubkey] ?: 0) + 1
+                }
+            }
+            activeTopics = tMap
+
+            val rByTopic = HashMap<String, MutableList<Nip7D.ForumReply>>()
+            for (r in repliesMap.values) {
+                if (!isDeleted(r.id, r.pubkey)) {
+                    rByTopic.getOrPut(r.topicId) { ArrayList() }.add(r)
+                    counts[r.pubkey] = (counts[r.pubkey] ?: 0) + 1
+                }
+            }
+            for (list in rByTopic.values) {
+                list.sortWith(compareBy<Nip7D.ForumReply> { it.createdAt }.thenBy { it.id })
+            }
+            repliesByTopic = rByTopic
+
+            val rxByTarget = HashMap<String, MutableList<Nip7D.ForumReaction>>()
+            for (rx in reactionsMap.values) {
+                if (!isDeleted(rx.id, rx.pubkey)) {
+                    rxByTarget.getOrPut(rx.targetId) { ArrayList() }.add(rx)
+                }
+            }
+            reactionsByTarget = rxByTarget
+            postCounts = counts
+        }
+
+        val topicsStats = activeTopics.values.map { topic ->
+            val replies = repliesByTopic[topic.id].orEmpty()
+            val lastReply = replies.lastOrNull()
+            val lastActivityAt = if (lastReply != null) maxOf(topic.createdAt, lastReply.createdAt) else topic.createdAt
+            val lastAuthor = lastReply?.pubkey ?: topic.pubkey
+            val opReactions = reactionsByTarget[topic.id]?.size ?: 0
+            ForumTopicWithStats(
+                topic = topic,
+                replyCount = replies.size,
+                reactionCount = opReactions,
+                lastActivityAt = lastActivityAt,
+                lastAuthorPubkey = lastAuthor
+            )
+        }.sortedWith(compareByDescending<ForumTopicWithStats> { it.lastActivityAt }.thenBy { it.topic.id })
+
+        val categories = _config.value.categories.sortedBy { it.order }
+        val summaries = categories.map { cat ->
+            val catTopics = topicsStats.filter { it.topic.categorySlug == cat.slug }
+            val replyCount = catTopics.sumOf { it.replyCount }
+            val latest = catTopics.maxByOrNull { it.lastActivityAt }
+            ForumCategorySummary(
+                category = cat,
+                topicCount = catTopics.size,
+                replyCount = replyCount,
+                latestTopic = latest?.topic,
+                latestAuthorPubkey = latest?.lastAuthorPubkey,
+                latestActivityAt = latest?.lastActivityAt
+            )
+        }
+
+        _topicsById.value = activeTopics
+        _repliesByTopicId.value = repliesByTopic
+        _reactionsByTargetId.value = reactionsByTarget
+        _postCountByAuthor.value = postCounts
+        _allTopics.value = topicsStats
+        _categorySummaries.value = summaries
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        invoicePollJob?.cancel()
+        indexUnsub?.invoke()
+        activeTopicUnsub?.invoke()
+        relayClient.disconnect()
+    }
+}

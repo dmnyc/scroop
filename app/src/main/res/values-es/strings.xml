@@ -640,6 +640,7 @@
     <!-- NIP-29 Chat Rooms -->
     <string name="tab_direct_messages">Mensajes directos</string>
     <string name="tab_chat_rooms">Salas de chat</string>
+    <string name="tab_forums">Foros</string>
     <string name="title_join_chat_room">Unirse a la sala de chat</string>
     <string name="title_create_group">Crear sala de chat</string>
     <string name="label_relay_url">URL del relay</string>

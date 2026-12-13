@@ -640,6 +640,7 @@
     <!-- NIP-29 Chat Rooms -->
     <string name="tab_direct_messages">다이렉트 메시지</string>
     <string name="tab_chat_rooms">채팅방</string>
+    <string name="tab_forums">포럼</string>
     <string name="title_join_chat_room">채팅방 참여</string>
     <string name="title_create_group">채팅방 만들기</string>
     <string name="label_relay_url">릴레이 URL</string>
