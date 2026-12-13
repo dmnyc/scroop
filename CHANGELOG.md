@@ -2,9 +2,14 @@
 
 All notable changes to Scroop are documented here.
 
-## [1.3.0] — Unreleased
+## [0.0.1] — 2026-12-13
 
-Preparing for the next Scroop release.
+First GitHub release.
+
+- Scruple eCash wallet and server-less Scruple Tips (`kind:9322`)
+- Outbox/inbox relay routing, NIP-29 groups, live streams, hashtag feeds, and search
+- NIP-17 private messages with NIP-44 encryption
+- Built-in Lightning wallet powered by Breez SDK (Spark), plus NWC
 
 ## [v1.2.5] — 2026-09-21
 - Bump version to 1.2.5.

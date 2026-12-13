@@ -26,8 +26,8 @@ android {
         applicationId = baseApplicationId
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.3.0"
+        versionCode = 1
+        versionName = "0.0.1"
         resValue("string", "app_name", "Scroop")
 
         ndk {
