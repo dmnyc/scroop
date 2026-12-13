@@ -145,6 +145,34 @@ object NipScrupleTips {
 
     fun noteKey(fedId: String, treeId: Int, leafIndex: Long): String = "$fedId:$treeId:$leafIndex"
 
+    /**
+     * Validates a decoded [info] for note-total aggregation and returns the sum of grains
+     * from notes not already present in [countedNoteKeys] (mutating [countedNoteKeys] with
+     * newly accepted keys). Returns 0 when the token fails federation/P2PK/recipient checks
+     * or every note was already counted.
+     */
+    fun collectVerifiedGrains(
+        tip: ScrupleTip,
+        info: TokenInfo,
+        recipientProfile: ProfileData?,
+        countedNoteKeys: MutableSet<String>
+    ): Long {
+        if (info.federationId.lowercase() != tip.fedId || info.notes.isEmpty()) return 0L
+        if (info.notes.any { it.lock !is TokenLockInfo.P2pk }) return 0L
+        if (recipientProfile != null && recipientProfile.supportsScrupleTips) {
+            val acceptedFeds = recipientProfile.scrupleMints.map { it.fedId }.toSet()
+            validateForRecipient(tip, info, recipientProfile.scruplePk!!, acceptedFeds) ?: return 0L
+        }
+        var grains = 0L
+        for (note in info.notes) {
+            val key = noteKey(tip.fedId, note.treeId, note.leafIndex)
+            if (countedNoteKeys.add(key)) {
+                grains += note.amount.value
+            }
+        }
+        return grains
+    }
+
     /** True when [tip] targets [eventId] via its `e` tag or the addressable coordinate [aTag]. */
     fun targets(tip: ScrupleTip, eventId: String? = null, aTag: String? = null): Boolean {
         if (eventId != null && tip.targetEventId == eventId.lowercase()) return true

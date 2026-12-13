@@ -1,0 +1,119 @@
+package com.scroop.app.repo.scruple
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+/** What a [ScrupleTx] represents from the wallet owner's point of view. */
+enum class ScrupleTxKind {
+    /** Bearer token created and handed to someone (Send screen). */
+    SENT,
+
+    /** Bearer token claimed from a paste/scan (Receive screen). */
+    RECEIVED,
+
+    /** L1 deposit minted into eCash (mint quote paid). */
+    DEPOSIT,
+
+    /** eCash melted out to a Scruple L1 address (Withdraw screen). */
+    WITHDRAW,
+
+    /** Scruple Tip (kind:9322) sent to someone's `scruple_pk`. */
+    TIP_SENT,
+
+    /** Scruple Tip auto-claimed from the relay feed. */
+    TIP_RECEIVED;
+
+    val incoming: Boolean
+        get() = this == RECEIVED || this == DEPOSIT || this == TIP_RECEIVED
+}
+
+/** One recorded wallet operation. Newest-first in storage, capped at [MAX_ENTRIES]. */
+@Serializable
+data class ScrupleTx(
+    val id: String,
+    val kind: ScrupleTxKind,
+    val amountGrains: Long,
+    val memo: String = "",
+    val timestampSec: Long,
+    val federationId: String? = null,
+    /** Nostr pubkey of the other side for tips: who tipped us, or who we tipped. */
+    val counterpartyPubkey: String? = null,
+)
+
+/**
+ * App-side transaction log for the Scruple wallet.
+ *
+ * The SDK exposes no history API (notes carry no timestamps and swaps make the
+ * raw note list meaningless), so every operation that goes through
+ * [ScrupleRepository] records an entry here instead. Persisted per account in
+ * SharedPreferences as JSON; only transactions made on this device appear.
+ */
+class ScrupleTxHistory(private val context: Context) {
+
+    companion object {
+        const val MAX_ENTRIES = 200
+        private const val PREFS_BASE = "wisp_scruple_tx_"
+        private const val KEY = "tx_history_v1"
+        private val json = Json { ignoreUnknownKeys = true }
+    }
+
+    private var prefsName = PREFS_BASE
+
+    private val _entries = MutableStateFlow<List<ScrupleTx>>(emptyList())
+    val entries: StateFlow<List<ScrupleTx>> = _entries.asStateFlow()
+
+    init {
+        load()
+    }
+
+    /** Point the log at another account's storage (account switch). */
+    fun reload(pubkeyHex: String?) {
+        prefsName = pubkeyHex?.let { PREFS_BASE + it } ?: PREFS_BASE
+        load()
+    }
+
+    /** Prepend one entry and persist. Thread-safety: callers are suspend paths or main. */
+    fun record(
+        kind: ScrupleTxKind,
+        amountGrains: Long,
+        memo: String = "",
+        federationId: String? = null,
+        counterpartyPubkey: String? = null,
+    ) {
+        val tx = ScrupleTx(
+            id = "${System.nanoTime()}-${kind.name.lowercase()}",
+            kind = kind,
+            amountGrains = amountGrains,
+            memo = memo,
+            timestampSec = System.currentTimeMillis() / 1000,
+            federationId = federationId,
+            counterpartyPubkey = counterpartyPubkey,
+        )
+        val updated = (listOf(tx) + _entries.value).take(MAX_ENTRIES)
+        _entries.value = updated
+        persist(updated)
+    }
+
+    fun clear() {
+        _entries.value = emptyList()
+        context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().remove(KEY).apply()
+    }
+
+    private fun load() {
+        val raw = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).getString(KEY, null)
+        _entries.value = raw?.let {
+            runCatching { json.decodeFromString<List<ScrupleTx>>(it) }.getOrNull()
+        } ?: emptyList()
+    }
+
+    private fun persist(entries: List<ScrupleTx>) {
+        context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit()
+            .putString(KEY, json.encodeToString(entries))
+            .apply()
+    }
+}

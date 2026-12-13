@@ -10,9 +10,13 @@ import com.scroop.app.nostr.Bolt11
 import com.scroop.app.nostr.Nip57
 import com.scroop.app.nostr.Nip69
 import com.scroop.app.nostr.Nip88
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.NostrEvent.Companion.fromJson
 import com.scroop.app.nostr.ProfileData
+import money.scruple.ecash.ScrupleToken
+import money.scruple.ecash.TokenInfo
+import money.scruple.ecash.TokenLockInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,6 +53,14 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     var extendedNetworkRepo: ExtendedNetworkRepository? = null
     /** Late-bound for DIP-03 private zap decryption (recipient + self-attribution). */
     var keyRepo: KeyRepository? = null
+    /** Offline decoder for `kind:9322` Scruple Tip `scashA...` tokens; injectable for JVM unit tests. */
+    internal var scrupleTokenInspector: (String) -> TokenInfo? = { token ->
+        try {
+            ScrupleToken.inspectOrNull(token)
+        } catch (_: Throwable) {
+            null
+        }
+    }
     private val eventCache = ConcurrentHashMap<String, NostrEvent>()
     // Insertion-ordered (not access-ordered, so reads never mutate) and capped: live-stream/
     // emoji-pack spam (kinds 10k/30k) would otherwise grow this forever on long sessions.
@@ -168,6 +180,12 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     private val zapSats = LruCache<String, Long>(15000)
     private val _zapVersion = MutableStateFlow(0)
     val zapVersion: StateFlow<Int> = _zapVersion
+
+    // Scruple Tip (kind:9322) tracking per target event
+    private val scrupleTipGrains = LruCache<String, Long>(15000)
+    private val countedScrupleTipIds = LruCache<String, MutableSet<String>>(15000)
+    private val countedScrupleTipNoteKeys = LruCache<String, MutableSet<String>>(15000)
+    private val userScrupleTips = LruCache<String, Boolean>(15000)
 
     // Relay provenance tracking: eventId -> set of relay URLs
     private val eventRelays = LruCache<String, MutableSet<String>>(15000)
@@ -476,7 +494,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     @Volatile private var relaySourceDirtyFlag = false
     @Volatile private var pollVoteDirty = false
 
-    private val WOT_EXEMPT_KINDS = intArrayOf(0, 3, 4, 10002, 10050, 1059, 13, 14)
+    private val WOT_EXEMPT_KINDS = intArrayOf(0, 3, 4, 10002, 10050, 1059, 13, 14, NipScrupleTips.KIND)
 
     private fun isWotFiltered(pubkey: String, kind: Int): Boolean {
         if (safetyPrefs?.wotFilterEnabled?.value != true) return false
@@ -677,7 +695,44 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                     }
                 }
             }
+            NipScrupleTips.KIND -> addScrupleTip(event)
         }
+    }
+
+    private fun addScrupleTip(event: NostrEvent) {
+        val tip = NipScrupleTips.parse(event) ?: return
+        val targetId = tip.targetEventId ?: resolveAddressableTarget(event) ?: return
+
+        val dedupSet = synchronized(countedScrupleTipIds) {
+            countedScrupleTipIds.get(targetId)
+                ?: mutableSetOf<String>().also { countedScrupleTipIds.put(targetId, it) }
+        }
+        synchronized(dedupSet) { if (!dedupSet.add(event.id)) return }
+
+        val info = scrupleTokenInspector(tip.token) ?: return
+        val recipientProfile = profileRepo?.get(tip.recipientPubkey)
+
+        // Validate federation/P2PK/recipient and dedupe individual eCash notes by
+        // (fed_id, tree_id, leaf_index) per target so re-publishing the same locked token
+        // in multiple events cannot double-count.
+        val noteKeySet = synchronized(countedScrupleTipNoteKeys) {
+            countedScrupleTipNoteKeys.get(targetId)
+                ?: mutableSetOf<String>().also { countedScrupleTipNoteKeys.put(targetId, it) }
+        }
+        val grains = synchronized(noteKeySet) {
+            NipScrupleTips.collectVerifiedGrains(tip, info, recipientProfile, noteKeySet)
+        }
+        if (grains <= 0L) return
+
+        synchronized(scrupleTipGrains) {
+            val current = scrupleTipGrains.get(targetId) ?: 0L
+            scrupleTipGrains.put(targetId, current + grains)
+        }
+        if (tip.senderPubkey == currentUserPubkey) {
+            userScrupleTips.put(targetId, true)
+        }
+        zapDirty = true
+        markEventVersionDirty(targetId)
     }
 
     private fun addReaction(event: NostrEvent) {
@@ -971,8 +1026,8 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         seenEventIds.add(event.id)
         eventCache[event.id] = event
         trackIncoming(event)
-        // Don't persist future-dated notes — scheduled posts fetched from the scheduler
-        // relay would poison the ObjectBox cache and the feed's since filter on next boot.
+        // Don't persist future-dated notes — they would poison the ObjectBox cache
+        // and the feed's since filter on next boot.
         if (event.created_at <= System.currentTimeMillis() / 1000 + 30) {
             eventPersistence?.persistEvent(event)
         }
@@ -1262,6 +1317,20 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     }
 
     fun getZapSats(eventId: String): Long = zapSats.get(eventId) ?: 0L
+
+    fun getScrupleTipGrains(eventId: String): Long = scrupleTipGrains.get(eventId) ?: 0L
+
+    fun hasUserScrupleTipped(eventId: String): Boolean = userScrupleTips.get(eventId) == true
+
+    /**
+     * Marks [eventId] as tipped by the current user (needed for anonymous tips whose
+     * ephemeral pubkey does not match [currentUserPubkey]).
+     */
+    fun markUserScrupleTipped(eventId: String) {
+        userScrupleTips.put(eventId, true)
+        zapDirty = true
+        markEventVersionDirty(eventId)
+    }
 
     fun getReactionEmojiUrl(eventId: String, emojiKey: String): String? {
         return reactionEmojiUrls.get(eventId)?.get(emojiKey)
@@ -1683,7 +1752,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         for ((_, event) in snapshot) {
             if (event.kind != 1 && event.kind != 20 && event.kind != 21 && event.kind != 22 && event.kind != 1068 && event.kind != 6969 && event.kind != 30023) continue
             if (event.created_at < sinceTimestamp) continue
-            if (event.created_at > System.currentTimeMillis() / 1000 + 30) continue  // skip future-dated (scheduled) notes
+            if (event.created_at > System.currentTimeMillis() / 1000 + 30) continue  // skip future-dated notes
             if (muteRepo?.isEventMuted(event) == true) continue
             if (muteRepo?.isBlocked(event.pubkey) == true) continue
             if (deletedEventsRepo?.isDeleted(event.id) == true) continue
@@ -1805,66 +1874,6 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         }
     }
 
-    fun addTrendingFeedEvent(event: NostrEvent) {
-        if (event.created_at > System.currentTimeMillis() / 1000 + 30) return
-        if (muteRepo?.isBlocked(event.pubkey) == true) return
-        if (deletedEventsRepo?.isDeleted(event.id) == true) return
-
-        when (event.kind) {
-            1 -> {
-                val threadRoot = Nip10.getRootId(event) ?: Nip10.getReplyTarget(event) ?: event.id
-                if (muteRepo?.isThreadMuted(threadRoot) == true) return
-                val isReply = Nip10.isReply(event)
-                if (!isReply) {
-                    eventCache[event.id] = event
-                    relayHintStore?.extractHintsFromTags(event)
-                    trendingFeedAppend(event)
-                }
-            }
-            Nip88.KIND_POLL, Nip69.KIND_ZAP_POLL -> {
-                eventCache[event.id] = event
-                relayHintStore?.extractHintsFromTags(event)
-                trendingFeedAppend(event)
-            }
-            30023 -> {
-                eventCache[event.id] = event
-                relayHintStore?.extractHintsFromTags(event)
-                trendingFeedAppend(event)
-            }
-            20, 21, 22 -> {
-                eventCache[event.id] = event
-                relayHintStore?.extractHintsFromTags(event)
-                trendingFeedAppend(event)
-            }
-            6 -> {
-                if (event.content.isNotBlank()) {
-                    try {
-                        val inner = NostrEvent.fromJson(event.content)
-                        if (muteRepo?.isBlocked(inner.pubkey) == true) return
-                        if (muteRepo?.isEventMuted(inner) == true) return
-                        recordRepost(event, inner)
-                        val isReply = Nip10.isReply(inner)
-                        if (!isReply) {
-                            eventCache[inner.id] = inner
-                            relayHintStore?.extractHintsFromTags(inner)
-                            feedSortTime.put(inner.id, event.created_at)
-                            trendingFeedAppend(inner)
-                        }
-                    } catch (_: Exception) {}
-                }
-            }
-        }
-    }
-
-    private fun trendingFeedAppend(event: NostrEvent) {
-        synchronized(relayFeedList) {
-            if (!relayFeedIds.add(event.id)) return
-            relayFeedList.add(event)  // append to end — preserves relay ordering
-        }
-        trackIncoming(event)
-        relayFeedInserted.trySend(Unit)
-    }
-
     private fun relayFeedBinaryInsert(event: NostrEvent, sortTime: Long = event.created_at) {
         synchronized(relayFeedList) {
             if (!relayFeedIds.add(event.id)) return
@@ -1914,6 +1923,10 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         clearRelayFeed()
         replyCounts.evictAll()
         zapSats.evictAll()
+        scrupleTipGrains.evictAll()
+        countedScrupleTipIds.evictAll()
+        countedScrupleTipNoteKeys.evictAll()
+        userScrupleTips.evictAll()
         eventRelays.evictAll()
         repostAuthors.evictAll()
         repostEvents.evictAll()

@@ -1,7 +1,9 @@
 package com.scroop.app.ui.component
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -34,15 +37,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.scroop.app.repo.scruple.GRAINS_PER_XSL
-import com.scroop.app.repo.scruple.formatGrainsXsl
+import com.scroop.app.R
+import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.viewmodel.ScrupleTipManager
 
-/** Tip color for Scruple surfaces — wheat gold instead of the Lightning zap orange. */
-internal val ScrupleWheat = Color(0xFFD9A441)
+/** Tip accent for Scruple surfaces — official Scruple sage green from scruple.money. */
+internal val ScrupleWheat = ScrupleGreen
 
 /**
  * Ambient handle for the Scruple tip flow, provided once at the Navigation root.
@@ -58,12 +62,13 @@ class ScrupleTipUi(
 
 val LocalScrupleTipUi = compositionLocalOf<ScrupleTipUi?> { null }
 
-private val TipPresetsXsl = listOf(0.1, 0.5, 1.0, 5.0)
+private val TipPresetsGrains = listOf(1_000L, 10_000L, 100_000L, 1_000_000L)
 
 /**
- * Scruple tip composer — the eCash counterpart of the zap sheet. Amounts are in XSL
- * (1 XSL = 100,000,000 grains); sending locks the chosen amount to the recipient's
- * `scruple_pk` and publishes a `kind:9322` tip event via [ScrupleTipManager].
+ * Scruple tip composer — the eCash counterpart of the zap sheet. Amounts are
+ * in whole grains (1 XSL = 100,000,000 grains); sending locks the chosen
+ * amount to the recipient's `scruple_pk` and publishes a `kind:9322` tip
+ * event via [ScrupleTipManager].
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,16 +79,13 @@ fun ScrupleTipSheet(
     onGoToWallet: () -> Unit,
     onSend: (amountGrains: Long, message: String, isAnonymous: Boolean) -> Unit
 ) {
-    var selectedPreset by remember { mutableStateOf(TipPresetsXsl[2]) }
+    var selectedPreset by remember { mutableStateOf(TipPresetsGrains[2]) }
     var isCustom by remember { mutableStateOf(false) }
     var customAmount by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
     var isAnonymous by remember { mutableStateOf(false) }
 
-    val amountGrains = if (isCustom)
-        (customAmount.toDoubleOrNull()?.times(GRAINS_PER_XSL))?.toLong() ?: 0L
-    else
-        (selectedPreset * GRAINS_PER_XSL).toLong()
+    val amountGrains = if (isCustom) customAmount.toLongOrNull() ?: 0L else selectedPreset
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -94,7 +96,11 @@ fun ScrupleTipSheet(
                 .navigationBarsPadding()
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                WheatGlyph(modifier = Modifier.size(22.dp))
+                Image(
+                    painter = painterResource(R.drawable.ic_scruple_logo),
+                    contentDescription = "Scruple",
+                    modifier = Modifier.size(24.dp)
+                )
                 Spacer(Modifier.width(8.dp))
                 Text(
                     "Tip with Scruple",
@@ -112,9 +118,9 @@ fun ScrupleTipSheet(
             }
 
             Spacer(Modifier.height(20.dp))
-            // Hero amount — the live XSL figure for the current selection.
+            // Hero amount — the live grain figure for the current selection.
             Text(
-                formatGrainsXsl(amountGrains),
+                formatGrains(amountGrains),
                 style = MaterialTheme.typography.displaySmall,
                 fontWeight = FontWeight.Bold,
                 color = ScrupleWheat,
@@ -124,13 +130,15 @@ fun ScrupleTipSheet(
 
             Spacer(Modifier.height(16.dp))
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                TipPresetsXsl.forEach { preset ->
+                TipPresetsGrains.forEach { preset ->
                     val selected = !isCustom && selectedPreset == preset
                     TipPill(
-                        label = if (preset < 1.0) "${preset} XSL" else "${preset.toInt()} XSL",
+                        label = "%,d".format(preset),
                         selected = selected,
                         onClick = {
                             selectedPreset = preset
@@ -149,9 +157,9 @@ fun ScrupleTipSheet(
                 OutlinedTextField(
                     value = customAmount,
                     onValueChange = { text ->
-                        customAmount = text.filter { c -> c.isDigit() || c == '.' }
+                        customAmount = text.filter { c -> c.isDigit() }
                     },
-                    label = { Text("Amount (XSL)") },
+                    label = { Text("Amount (grains)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )

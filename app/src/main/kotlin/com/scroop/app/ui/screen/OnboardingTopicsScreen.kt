@@ -97,11 +97,9 @@ fun OnboardingTopicsScreen(
                 singleLine = true,
                 trailingIcon = {
                     if (query.isNotEmpty()) {
-                        IconButton(onClick = {
-                            if (suggestions.isEmpty()) viewModel.updateQuery("") else viewModel.addCustomTopic()
-                        }) {
+                        IconButton(onClick = { viewModel.addCustomTopic() }) {
                             Icon(
-                                imageVector = if (suggestions.isEmpty()) Icons.Default.Close else Icons.Default.Add,
+                                imageVector = Icons.Default.Add,
                                 contentDescription = null
                             )
                         }
@@ -178,7 +176,7 @@ fun OnboardingTopicsScreen(
                 }
             } else if (popularTopics.isEmpty()) {
                 Text(
-                    text = "Couldn't load trending topics — you can still search above.",
+                    text = "Couldn't load topics from relays — you can still add any hashtag above.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

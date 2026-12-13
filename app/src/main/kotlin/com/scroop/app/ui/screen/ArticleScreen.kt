@@ -287,6 +287,9 @@ fun ArticleScreen(
                             // Use comment list size for consistency with the comments section below
                             val replyCount = comments.size
                             val zapSats = remember(zapVersion, articleEvent.id) { eventRepo.getZapSats(articleEvent.id) }
+                            val scrupleTipGrains = remember(zapVersion, articleEvent.id) { eventRepo.getScrupleTipGrains(articleEvent.id) }
+                            val hasUserScrupleTipped = remember(zapVersion, articleEvent.id) { eventRepo.hasUserScrupleTipped(articleEvent.id) }
+                            val isArticleScrupleTip = profile?.supportsScrupleTips == true
                             val userEmojis = remember(reactionVersion, articleEvent.id, userPubkey) {
                                 userPubkey?.let { eventRepo.getUserReactionEmojis(articleEvent.id, it) } ?: emptySet()
                             }
@@ -317,6 +320,10 @@ fun ArticleScreen(
                                 resolvedEmojis = resolvedEmojis,
                                 unicodeEmojis = unicodeEmojis,
                                 onOpenEmojiLibrary = onOpenEmojiLibrary,
+                                isScrupleTip = isArticleScrupleTip,
+                                scrupleTargetId = articleEvent.id,
+                                scrupleTipGrains = scrupleTipGrains,
+                                hasUserScrupleTipped = hasUserScrupleTipped,
                                 modifier = Modifier.padding(horizontal = 8.dp)
                             )
                         }

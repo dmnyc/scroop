@@ -15,7 +15,7 @@ which changed exactly two things that survived to later releases:
    NDK 28 for 16 KB ELF alignment (this JNI lib runs once per relay event for
    Schnorr verification, plus 2 ECDH calls per DM gift wrap)
 
-Since Dark Wisp is distributed by direct APK download only (not Google Play),
+Since Scroop is distributed by direct APK download only (not Google Play),
 16 KB page-size packaging buys nothing — GrapheneOS doesn't ship 16 KB-page
 kernels — so **both halves of f68b40f were reverted** rather than spending a
 release cycle attributing blame while users suffer.

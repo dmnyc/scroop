@@ -796,6 +796,17 @@ fun PostCard(
             }
         }
 
+        val scrupleEngagementVersion by remember(eventRepo, event.id) {
+            eventRepo?.engagementVersion(event.id)
+        }?.collectAsState(initial = 0) ?: remember { mutableStateOf(0) }
+        val scrupleTipGrains = remember(eventRepo, event.id, scrupleEngagementVersion) {
+            eventRepo?.getScrupleTipGrains(event.id) ?: 0L
+        }
+        val hasUserScrupleTipped = remember(eventRepo, event.id, scrupleEngagementVersion) {
+            eventRepo?.hasUserScrupleTipped(event.id) ?: false
+        }
+        val isScrupleTip = profile?.supportsScrupleTips == true
+
         Row(verticalAlignment = Alignment.CenterVertically) {
             ActionBar(
                 onReply = onReply,
@@ -827,6 +838,10 @@ fun PostCard(
                 // `zapEnabled` short-circuit in ActionBar).
                 zapEnabled = zapEnabled && !isOwnEvent,
                 onZapDisabledTap = onZapDisabledTap,
+                isScrupleTip = isScrupleTip,
+                scrupleTargetId = event.id,
+                scrupleTipGrains = scrupleTipGrains,
+                hasUserScrupleTipped = hasUserScrupleTipped,
                 modifier = Modifier.weight(1f)
             )
             Icon(

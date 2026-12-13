@@ -73,6 +73,10 @@ data class ProfileData(
             ?: name.takeUnlessBlank()
             ?: "${pubkey.take(8)}...${pubkey.takeLast(4)}"
 
+    /** True when this user advertises a valid `scruple_pk` and at least one Scruple mint. */
+    val supportsScrupleTips: Boolean
+        get() = scruplePk != null && scrupleMints.isNotEmpty()
+
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
 

@@ -690,6 +690,15 @@ class StartupCoordinator(
                     }
                     Log.d("StartupCoord", "Seeded ${cached.size} events from ObjectBox into feed cache")
                 }
+                val cachedTips = withContext(processingContext) {
+                    persistence.getRecentScrupleTips(limit = 500)
+                }
+                if (cachedTips.isNotEmpty()) {
+                    withContext(processingContext) {
+                        for (tip in cachedTips) eventRepo.addEvent(tip)
+                    }
+                    Log.d("StartupCoord", "Seeded ${cachedTips.size} Scruple tips from ObjectBox")
+                }
             }
 
             feedSub._initLoadingState.value = InitLoadingState.Subscribing

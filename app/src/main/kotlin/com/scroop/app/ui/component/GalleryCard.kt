@@ -640,6 +640,17 @@ fun GalleryCard(
 
         Spacer(Modifier.height(4.dp))
 
+        val scrupleEngagementVersion by remember(eventRepo, event.id) {
+            eventRepo?.engagementVersion(event.id)
+        }?.collectAsState(initial = 0) ?: remember { mutableStateOf(0) }
+        val scrupleTipGrains = remember(eventRepo, event.id, scrupleEngagementVersion) {
+            eventRepo?.getScrupleTipGrains(event.id) ?: 0L
+        }
+        val hasUserScrupleTipped = remember(eventRepo, event.id, scrupleEngagementVersion) {
+            eventRepo?.hasUserScrupleTipped(event.id) ?: false
+        }
+        val isScrupleTip = profile?.supportsScrupleTips == true
+
         // Action bar with expand/collapse
         Row(verticalAlignment = Alignment.CenterVertically) {
             ActionBar(
@@ -663,6 +674,11 @@ fun GalleryCard(
                 resolvedEmojis = resolvedEmojis,
                 unicodeEmojis = unicodeEmojis,
                 onOpenEmojiLibrary = onOpenEmojiLibrary,
+                zapEnabled = !isOwnEvent,
+                isScrupleTip = isScrupleTip,
+                scrupleTargetId = event.id,
+                scrupleTipGrains = scrupleTipGrains,
+                hasUserScrupleTipped = hasUserScrupleTipped,
                 modifier = Modifier.weight(1f)
             )
             Icon(

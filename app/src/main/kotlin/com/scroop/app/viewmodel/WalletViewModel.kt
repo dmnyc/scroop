@@ -46,8 +46,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.yield
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 sealed class WalletState {
     object NotConnected : WalletState()
@@ -937,6 +943,7 @@ class WalletViewModel(
                 _walletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
                 rescanScrupleTips()
                 repo.recoverPending()
+                publishScrupleProfile(repo)
             } catch (e: Exception) {
                 _walletState.value = WalletState.Error(e.message ?: "Failed to create Scruple wallet")
             }
@@ -959,9 +966,86 @@ class WalletViewModel(
                 _walletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
                 rescanScrupleTips()
                 repo.recoverPending()
+                publishScrupleProfile(repo)
             } catch (e: Exception) {
                 if (!silent) _walletState.value = WalletState.Error(e.message ?: "Scruple wallet failed to connect")
             }
+        }
+    }
+
+    /**
+     * Advertise the connected Scruple wallet on the profile: merge `scruple_pk`
+     * and `scruple_mints` into the existing kind:0 and republish. Only ever
+     * appends to a profile already held in the local cache — with no cached
+     * kind:0 it requests one and bails instead of broadcasting a content-free
+     * profile. Skipped when the profile already carries this wallet's key, so
+     * app starts don't spam relays. New accounts get the fields from onboarding
+     * instead; this covers existing accounts that connect Scruple later.
+     */
+    private suspend fun publishScrupleProfile(repo: com.scroop.app.repo.scruple.ScrupleRepository) {
+        val me = keyRepo.getPubkeyHex() ?: return
+        try {
+            val pk = repo.sqisignPubkeyHex ?: return
+            val existing = eventRepo.getCachedEventsByAuthor(me, 0, 1).firstOrNull()
+            if (existing == null) {
+                // No local copy of the profile to append to. Publishing here would
+                // broadcast a kind:0 containing only the scruple fields and wipe
+                // name/picture/about — never do that. Ask for the profile so a later
+                // start can merge; saving from the profile editor also carries the
+                // fields (ProfileViewModel preserves them).
+                eventRepo.requestProfileIfMissing(me)
+                Log.i("WalletScruple", "No cached kind:0 — skipping scruple profile publish")
+                return
+            }
+            val existingPk = existing.content?.let { raw ->
+                runCatching {
+                    Json.parseToJsonElement(raw).jsonObject["scruple_pk"]
+                        ?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+            }
+            if (existingPk == pk) return
+
+            val mints = repo.snapshot.value?.federations?.mapNotNull { fed ->
+                fed.guardianUrls.firstOrNull()?.let { url -> fed.federationId to url }
+            } ?: emptyList()
+
+            val content = buildJsonObject {
+                // Preserve every field the user already published, then set the scruple ones.
+                existing?.content?.let { raw ->
+                    runCatching { Json.parseToJsonElement(raw) as? JsonObject }
+                        .getOrNull()
+                        ?.forEach { (key, value) ->
+                            if (key != "scruple_pk" && key != "scruple_mints") put(key, value)
+                        }
+                }
+                put("scruple_pk", JsonPrimitive(pk))
+                if (mints.isNotEmpty()) {
+                    put(
+                        "scruple_mints",
+                        buildJsonArray {
+                            mints.forEach { (fedId, url) ->
+                                add(
+                                    buildJsonObject {
+                                        put("fed_id", JsonPrimitive(fedId))
+                                        put("url", JsonPrimitive(url))
+                                    }
+                                )
+                            }
+                        }
+                    )
+                }
+            }.toString()
+
+            val kp = keyRepo.getKeypair() ?: return
+            val signer = LocalSigner(kp.privkey, kp.pubkey)
+            val event = signer.signEvent(kind = 0, content = content)
+            val msg = ClientMessage.event(event)
+            relayPool.sendToWriteRelays(msg)
+            eventRepo.cacheEvent(event)
+            Log.i("WalletScruple", "Published scruple_pk + ${mints.size} mints to kind:0")
+        } catch (e: Exception) {
+            // Non-fatal: tips still work via the wallet; the next profile save includes the fields.
+            Log.w("WalletScruple", "publishScrupleProfile failed: ${e.message}")
         }
     }
 

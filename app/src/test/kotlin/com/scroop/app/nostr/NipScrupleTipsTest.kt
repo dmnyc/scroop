@@ -155,4 +155,77 @@ class NipScrupleTipsTest {
         assertFalse(NipScrupleTips.targets(tip, eventId = "f".repeat(64)))
         assertFalse(NipScrupleTips.targets(tip))
     }
+
+    @Test
+    fun `ProfileData supportsScrupleTips requires both scruple_pk and advertised mint`() {
+        val base = ProfileData(
+            pubkey = recipient, name = "alice", displayName = null, about = null,
+            picture = null, banner = null, nip05 = null, lud16 = null, updatedAt = 1L
+        )
+        assertFalse(base.supportsScrupleTips)
+        assertFalse(base.copy(scruplePk = scruplePk).supportsScrupleTips)
+        assertFalse(
+            base.copy(scrupleMints = listOf(ScrupleMintEntry(fedId, "https://testmint.scruple.money"))).supportsScrupleTips
+        )
+        assertTrue(
+            base.copy(
+                scruplePk = scruplePk,
+                scrupleMints = listOf(ScrupleMintEntry(fedId, "https://testmint.scruple.money"))
+            ).supportsScrupleTips
+        )
+    }
+
+    @Test
+    fun `formatGrainsShort formats compact grain totals cleanly`() {
+        assertEquals("1 gr", com.scroop.app.repo.scruple.formatGrainsShort(1L))
+        assertEquals("500 gr", com.scroop.app.repo.scruple.formatGrainsShort(500L))
+        assertEquals("1k gr", com.scroop.app.repo.scruple.formatGrainsShort(1_000L))
+        assertEquals("1.5k gr", com.scroop.app.repo.scruple.formatGrainsShort(1_500L))
+        assertEquals("100k gr", com.scroop.app.repo.scruple.formatGrainsShort(100_000L))
+        assertEquals("1M gr", com.scroop.app.repo.scruple.formatGrainsShort(1_000_000L))
+        assertEquals("2.5M gr", com.scroop.app.repo.scruple.formatGrainsShort(2_500_000L))
+    }
+
+    @Test
+    fun `collectVerifiedGrains sums authoritative amounts, dedupes notes, and rejects invalid tokens`() {
+        val tip1 = NipScrupleTips.parse(
+            event(NipScrupleTips.buildTags("scashA1a", recipient, fedId, null, 999_999L, targetEventId = "e".repeat(64)))
+        )!!
+        val tip2 = NipScrupleTips.parse(
+            event(NipScrupleTips.buildTags("scashA1b", recipient, fedId, null, 1L, targetEventId = "e".repeat(64)))
+        )!!
+        val profile = ProfileData(
+            pubkey = recipient, name = "alice", displayName = null, about = null,
+            picture = null, banner = null, nip05 = null, lud16 = null,
+            scruplePk = scruplePk,
+            scrupleMints = listOf(ScrupleMintEntry(fedId, "https://testmint.scruple.money")),
+            updatedAt = 1L
+        )
+        val seen = mutableSetOf<String>()
+
+        // Authoritative token amount (150) wins over informational amount tag (999_999).
+        val first = NipScrupleTips.collectVerifiedGrains(
+            tip1, tokenInfo(listOf(p2pkNote(3, 1, 100L), p2pkNote(3, 2, 50L))), profile, seen
+        )
+        assertEquals(150L, first)
+
+        // Replaying note (3, 1) alongside a fresh note (3, 3) only counts the fresh note.
+        val second = NipScrupleTips.collectVerifiedGrains(
+            tip2, tokenInfo(listOf(p2pkNote(3, 1, 100L), p2pkNote(3, 3, 250L))), profile, seen
+        )
+        assertEquals(250L, second)
+
+        // Bearer token or wrong recipient key is rejected (0 grains).
+        val bearer = NipScrupleTips.collectVerifiedGrains(
+            tip2, tokenInfo(listOf(TokenNoteInfo(3, 4, Grains.of(500L), TokenLockInfo.Bearer))), profile, seen
+        )
+        assertEquals(0L, bearer)
+        val wrongKey = NipScrupleTips.collectVerifiedGrains(
+            tip2,
+            tokenInfo(listOf(TokenNoteInfo(3, 5, Grains.of(500L), TokenLockInfo.P2pk("ff".repeat(83), 0L, "")))),
+            profile,
+            seen
+        )
+        assertEquals(0L, wrongKey)
+    }
 }

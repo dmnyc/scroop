@@ -13,6 +13,7 @@ import com.scroop.app.relay.RelayPool
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.scruple.ScrupleRepository
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -57,6 +58,9 @@ class ScrupleTipManager(
     private val _tipInProgress = MutableStateFlow<Set<String>>(emptySet())
     val tipInProgress: StateFlow<Set<String>> = _tipInProgress.asStateFlow()
 
+    private val _tipAnimating = MutableStateFlow<Set<String>>(emptySet())
+    val tipAnimating: StateFlow<Set<String>> = _tipAnimating.asStateFlow()
+
     /**
      * Locks [amountGrains] to the recipient's `scruple_pk` and publishes the tip event.
      * [eventId] targets a regular event; [aTag] targets an addressable one; both null tips
@@ -95,7 +99,12 @@ class ScrupleTipManager(
             _tipInProgress.value = _tipInProgress.value + inFlightKey
             try {
                 val fed = pickFederation(mints)
-                val receipt = scrupleRepo.sendP2pk(Grains.of(amountGrains), scruplePk, fed.fedId)
+                val receipt = scrupleRepo.sendP2pk(
+                    Grains.of(amountGrains),
+                    scruplePk,
+                    fed.fedId,
+                    nostrRecipient = recipientPubkey
+                )
                 val relayHint = eventId?.let { outboxRouter.getRelayHint(recipientPubkey) }
                 val tags = NipScrupleTips.buildTags(
                     token = receipt.token,
@@ -122,8 +131,16 @@ class ScrupleTipManager(
                     relayPool.sendToRelayOrEphemeral(url, msg)
                 }
                 eventRepo.addEvent(event)
+                if (eventId != null) {
+                    eventRepo.markUserScrupleTipped(eventId)
+                }
                 Log.i("ScrupleTips", "Sent tip ${amountGrains} grains to ${recipientPubkey.take(8)} event=${event.id.take(8)}")
                 _tipSent.tryEmit(TipSuccess(inFlightKey, recipientPubkey, amountGrains))
+                scope.launch {
+                    _tipAnimating.value = _tipAnimating.value + inFlightKey
+                    delay(1500L)
+                    _tipAnimating.value = _tipAnimating.value - inFlightKey
+                }
             } catch (e: Exception) {
                 Log.e("ScrupleTips", "Tip failed", e)
                 _tipError.tryEmit(e.message ?: "Tip failed")

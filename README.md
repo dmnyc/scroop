@@ -8,7 +8,8 @@ Scroop is a fork of [Dark Wisp](https://github.com/barrydeen/dark-wisp-android).
 
 ### Install & Run
 
-- **Install**: Download APKs from the [Releases](../../releases) page.
+- **Repository**: [github.com/scruple-money/scroop](https://github.com/scruple-money/scroop)
+- **Install**: Download APKs from the [Releases](https://github.com/scruple-money/scroop/releases) page.
 - **Local build & run**:
   - Debug: `./gradlew assembleDebug`
   - Production (R8-minified): `./gradlew assembleRelease`
@@ -18,7 +19,7 @@ Scroop is a fork of [Dark Wisp](https://github.com/barrydeen/dark-wisp-android).
 
 ## Table of Contents
 
-- [Why Scroop](#why-dark-wisp)
+- [Why Scroop](#why-scroop)
 - [Key Features](#key-features)
 - [Architecture](#architecture)
 - [Supported NIPs](#supported-nips)
@@ -39,6 +40,15 @@ The result is faster event delivery, less wasted bandwidth, and a client that ac
 ---
 
 ## Key Features
+
+### Scruple eCash & Scruple Tips
+
+Scroop ships a post-quantum [Scruple](https://github.com/scruple-money/scruple) (XSL / ℈) [SIP-0002](https://github.com/scruple-money/sips/blob/master/sip-0002.md) federated eCash wallet as the default wallet:
+
+- **Built-in Scruple wallet** — auto-provisioned on first launch with SQIsign post-quantum note cryptography
+- **Scruple Tips (`kind:9322`)** — server-less, asynchronous tips embedded as Nostr events that auto-claim into the recipient's wallet even while they are offline
+- **Profile tip discovery** — publishes and parses `scruple_pk` and `scruple_mints` in `kind:0` metadata so any Scroop user can tip directly from posts and profiles
+- **Local transaction history** — tracks sent and received Scruple Tips alongside wallet balance
 
 ### Intelligent Outbox/Inbox Relay Routing
 
@@ -132,13 +142,14 @@ A built-in non-custodial Lightning wallet powered by [Breez SDK (Spark)](https:/
 ### Additional Features
 
 - **Thread view** with full NIP-10 root/reply resolution
-- **Notifications** aggregating mentions, reactions, zaps, and reposts
-- **Hashtag feeds** and hashtag following
-- **Search** for profiles, content, and hashtags
+- **Notifications** aggregating mentions, reactions, zaps, Scruple Tips, and reposts
+- **Hashtag feeds** and hashtag following powered directly by standard Nostr `#t` relay queries
+- **NIP-50 search** for profiles and notes across configurable Nostr search relays, prioritizing people you follow at the top of profile results
+- **Profile sorting & followers** powered directly by standard Nostr relays (no centralized feed server required)
 - **Bookmarks** and **pins** (NIP-51), plus custom **follow sets** (kind 30000) as alternative feed sources
 - **Relay console and health view** for debugging relay communication
 - **Profile editing** with metadata publishing
-- **Onboarding flow** — key creation, topic/interest selection, and follow suggestions for new users
+- **Onboarding flow** — key creation, relay-discovered topic/interest selection, and follow suggestions for new users
 - **Translation** of foreign-language posts
 - **Fiat conversion** of sats for zaps and balances
 
@@ -227,6 +238,7 @@ app/src/main/kotlin/com/scroop/app/
 | [42](https://github.com/nostr-protocol/nips/blob/master/42.md) | Relay AUTH | ✅ |
 | [44](https://github.com/nostr-protocol/nips/blob/master/44.md) | Versioned encryption | ✅ |
 | [47](https://github.com/nostr-protocol/nips/blob/master/47.md) | Wallet Connect (NWC) | ✅ |
+| [50](https://github.com/nostr-protocol/nips/blob/master/50.md) | Search capability | ✅ |
 | [51](https://github.com/nostr-protocol/nips/blob/master/51.md) | Lists (mute, bookmark, pin, follow sets, relay sets) | ✅ |
 | [53](https://github.com/nostr-protocol/nips/blob/master/53.md) | Live activities | ✅ |
 | [55](https://github.com/nostr-protocol/nips/blob/master/55.md) | Android signer (Amber) | ✅ |
@@ -237,8 +249,9 @@ app/src/main/kotlin/com/scroop/app/
 | [71](https://github.com/nostr-protocol/nips/blob/master/71.md) | Video posts | ✅ |
 | [78](https://github.com/nostr-protocol/nips/blob/master/78.md) | App-specific data (wallet backup) | ✅ |
 | [88](https://github.com/nostr-protocol/nips/blob/master/88.md) | Polls | ✅ |
+| `9322` | Scruple Tips ([SIP-0002](https://github.com/scruple-money/sips/blob/master/sip-0002.md) eCash tips) | ✅ |
 
-Also: **Blossom** media servers (BUDs 01–03), **NWC** transport, and **bolt11** invoice parsing.
+Also: **Blossom** media servers (BUDs 01–03), **NWC** transport, **CLINK** offers, and **bolt11** invoice parsing.
 
 ---
 
@@ -251,7 +264,7 @@ Also: **Blossom** media servers (BUDs 01–03), **NWC** transport, and **bolt11*
 
 ### Installation
 
-APK downloads are available on the [Releases](../../releases) page.
+APK downloads are available on the [Releases](https://github.com/scruple-money/scroop/releases) page.
 
 ### First Launch
 
@@ -270,13 +283,14 @@ APK downloads are available on the [Releases](../../releases) page.
 - [Android Studio](https://developer.android.com/studio) Ladybug or later
 - JDK 17
 - Android SDK 35
+- Scruple Android SDK (`money.scruple:scruple-cash-android:0.1.0`) published to `mavenLocal()` from [scruple-money/scruple-mint](https://github.com/scruple-money/scruple-mint)
 
 ### Build
 
 ```bash
 # Clone the repository
-git clone https://github.com/barrydeen/dark-wisp-android.git
-cd dark-wisp-android
+git clone https://github.com/scruple-money/scroop.git
+cd scroop
 
 # Build debug APK
 ./gradlew assembleDebug
@@ -326,7 +340,7 @@ Contributions are welcome. Scroop is open source and community help makes it bet
 
 ### Reporting Issues
 
-[Open an issue](../../issues) with:
+[Open an issue](https://github.com/scruple-money/scroop/issues) with:
 
 - Steps to reproduce (for bugs)
 - Expected vs actual behavior
@@ -339,15 +353,16 @@ Contributions are welcome. Scroop is open source and community help makes it bet
 
 | Component | Technology |
 |-----------|-----------|
-| Language | Kotlin 2.0 |
+| Language | Kotlin 2.2 |
 | UI Framework | Jetpack Compose (Material 3) |
 | Networking | OkHttp 4 (WebSocket) |
 | Image Loading | Coil 3 |
 | Serialization | kotlinx.serialization |
 | Persistence | ObjectBox (selective event store), EncryptedSharedPreferences, SharedPreferences |
-| Cryptography | secp256k1-kmp (Schnorr / ECDH), Bouncy Castle (XChaCha20), Android Security Crypto (AES-GCM), javax.crypto (HKDF/HMAC) |
+| Cryptography | secp256k1-kmp (Schnorr / ECDH), SQIsign (via Scruple SDK), Bouncy Castle (XChaCha20), Android Security Crypto (AES-GCM), javax.crypto (HKDF/HMAC) |
 | ML | LightGBM (on-device nspam classifier) with MurmurHash3 feature hashing |
 | Navigation | Jetpack Navigation Compose |
+| eCash | Scruple SDK (`SIP-0002`, post-quantum federated eCash) |
 | Lightning | Breez SDK Spark + NWC (NIP-47) |
 | Media | Media3 / ExoPlayer |
 | QR Codes | ZXing |

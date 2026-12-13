@@ -1,9 +1,11 @@
-repository: https://github.com/barrydeen/dark-wisp-android
-description: A lightning fast, feature rich and highly polished nostr client. Watch live streams, join chat rooms, view trending and hashtags feeds and enjoy state of the art nostr searh and AI powered spam detection.
-summary: The Client that Just Works
+repository: https://github.com/scruple-money/scroop
+description: A minimal, performant Android Nostr client with a built-in post-quantum Scruple eCash wallet and Scruple Tips (kind:9322). Watch live streams, join NIP-29 groups, browse hashtag feeds, search over NIP-50 relays, and enjoy on-device spam detection.
+summary: Decentralized Nostr client with built-in Scruple eCash wallet
 tags:
     - nostr
     - client
+    - scruple
+    - ecash
     - nip29
     - groups
     - chat
@@ -12,7 +14,7 @@ tags:
     - nip17
     - dms
 license: MIT
-website: https://wisp.talk
+website: https://scruple.money
 images:
     - https://miro.medium.com/v2/resize:fit:1400/format:webp/1*NYKzYicGd5jRKt5AA1oh8A.jpeg
 supported_nips:
@@ -22,5 +24,6 @@ supported_nips:
     - "20"
     - "21"
     - "22"
+    - "50"
 metadata_sources:
     - github

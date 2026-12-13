@@ -1,10 +1,10 @@
 # Changelog
 
-All notable changes to Dark Wisp are documented here.
+All notable changes to Scroop are documented here.
 
 ## [1.3.0] — Unreleased
 
-Preparing for the next Dark Wisp release.
+Preparing for the next Scroop release.
 
 ## [v1.2.5] — 2026-09-21
 - Bump version to 1.2.5.
@@ -31,4 +31,4 @@ Preparing for the next Dark Wisp release.
 - Initial 1.0 release. NIP-A3 payment targets.
 
 ## [v0.0.1-alpha] — 2026-06-10
-- Rebrand to Dark Wisp (`com.scroop.app`).
+- Rebrand to Scroop (`com.scroop.app`).

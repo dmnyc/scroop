@@ -2,6 +2,7 @@ package com.scroop.app.db
 
 import android.util.Log
 import com.scroop.app.nostr.Nip22
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.NostrEvent
 import io.objectbox.Box
 import io.objectbox.query.QueryBuilder.StringOrder
@@ -181,6 +182,20 @@ class EventPersistence(
         }
     }
 
+    /** Query recent Scruple Tip events (kind 9322) from ObjectBox so note tip totals survive restarts. */
+    fun getRecentScrupleTips(limit: Int = 500): List<NostrEvent> {
+        return try {
+            val entities = box.query(EventEntity_.kind.equal(NipScrupleTips.KIND))
+                .order(EventEntity_.createdAt, io.objectbox.query.QueryBuilder.DESCENDING)
+                .build()
+                .use { it.find(0, limit.toLong()) }
+            entities.mapNotNull { it.toNostrEvent() }
+        } catch (e: Exception) {
+            Log.w("EventPersistence", "getRecentScrupleTips failed: ${e.message}")
+            emptyList()
+        }
+    }
+
     /**
      * Prune old events to keep the database size bounded.
      * Never prunes the current user's own events.
@@ -240,6 +255,6 @@ class EventPersistence(
     companion object {
         private val DISPLAY_KINDS = intArrayOf(1, 6, 20, 21, 22, 1068, 6969, Nip22.KIND_COMMENT, 30023)
         // 1111 = NIP-22 comments — persisted so thread replies and notifications survive restarts
-        private val PERSISTED_KINDS = setOf(0, 1, 6, 7, 9735, 20, 21, 22, 1068, 6969, Nip22.KIND_COMMENT, 30023)
+        private val PERSISTED_KINDS = setOf(0, 1, 6, 7, 9735, NipScrupleTips.KIND, 20, 21, 22, 1068, 6969, Nip22.KIND_COMMENT, 30023)
     }
 }

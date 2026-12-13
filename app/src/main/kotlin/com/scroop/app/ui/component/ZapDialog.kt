@@ -177,14 +177,14 @@ fun ZapDialog(
         PaymentTargetSheet(target = target) { selectedTarget = null }
     }
 
-    // Scruple Tips take over whenever the recipient advertises `scruple_pk` and the app
-    // provides the tip manager (Navigation root): eCash tips replace Lightning zaps for
-    // that recipient. Everyone else keeps the zap flow below.
+    // Scruple Tips take over whenever the recipient advertises `scruple_pk` + `scruple_mints`
+    // and the app provides the tip manager (Navigation root): eCash tips replace Lightning
+    // zaps for that recipient. Everyone else keeps the zap flow below.
     val scrupleTipUi = LocalScrupleTipUi.current
-    val recipientScruplePk = recipientPubkey?.let { profileLookup(it)?.scruplePk }
-    if (scrupleTipUi != null && recipientPubkey != null && recipientScruplePk != null) {
+    val scrupleRecipientProfile = recipientPubkey?.let { profileLookup(it) }
+    if (scrupleTipUi != null && recipientPubkey != null && scrupleRecipientProfile?.supportsScrupleTips == true) {
         ScrupleTipSheet(
-            recipientLabel = profileLookup(recipientPubkey)?.displayName ?: recipientPubkey.take(12),
+            recipientLabel = scrupleRecipientProfile.displayName ?: recipientPubkey.take(12),
             isWalletConnected = scrupleTipUi.isWalletConnected(),
             onDismiss = onDismiss,
             onGoToWallet = onGoToWallet,

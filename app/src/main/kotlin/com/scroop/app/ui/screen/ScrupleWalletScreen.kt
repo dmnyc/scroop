@@ -4,6 +4,9 @@ package com.scroop.app.ui.screen
 
 import android.content.Context
 import android.content.Intent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,7 +26,10 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,21 +55,34 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
+import com.scroop.app.R
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.scroop.app.repo.scruple.GRAINS_PER_XSL
+import coil3.compose.AsyncImage
+import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.scruple.ScrupleRepository
-import com.scroop.app.repo.scruple.formatGrainsXsl
-import com.scroop.app.ui.component.WheatGlyph
+import com.scroop.app.repo.scruple.ScrupleTx
+import com.scroop.app.repo.scruple.ScrupleTxKind
+import com.scroop.app.repo.scruple.formatGrains
+import com.scroop.app.ui.component.ScrupleGreen
+import com.scroop.app.ui.component.ScrupleGreenBright
+import com.scroop.app.ui.component.rememberProfile
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.viewmodel.WalletState
 import com.scroop.app.viewmodel.WalletViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import money.scruple.ecash.Grains
 import money.scruple.ecash.MintProgress
@@ -83,6 +102,7 @@ fun ScrupleWalletScreen(
     val repo = viewModel.scrupleRepo ?: return
     val walletState by viewModel.walletState.collectAsState()
     val snapshot by repo.snapshot.collectAsState()
+    val history by repo.transactions.collectAsState()
     val backupMnemonic by viewModel.scrupleBackupMnemonic.collectAsState()
     var page by rememberSaveable { mutableStateOf("home") }
 
@@ -127,6 +147,7 @@ fun ScrupleWalletScreen(
         "deposit" to "Deposit from L1",
         "withdraw" to "Withdraw to L1",
         "federations" to "Federations",
+        "history" to "History",
         "showbackup" to "Recovery phrase"
     )
 
@@ -135,7 +156,11 @@ fun ScrupleWalletScreen(
             TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        WheatGlyph(modifier = Modifier.size(20.dp))
+                        Image(
+                            painter = painterResource(R.drawable.ic_scruple_logo),
+                            contentDescription = "Scruple",
+                            modifier = Modifier.size(22.dp)
+                        )
                         Spacer(Modifier.width(8.dp))
                         Text(titles[page] ?: "Scruple", fontWeight = FontWeight.SemiBold)
                     }
@@ -157,10 +182,11 @@ fun ScrupleWalletScreen(
         ) {
             when (page) {
                 "send" -> ScrupleSendContent(repo)
-                "receive" -> ScrupleReceiveContent(repo)
+                "receive" -> ScrupleReceiveContent(repo, onDone = { page = "home" })
                 "deposit" -> ScrupleDepositContent(repo)
                 "withdraw" -> ScrupleWithdrawContent(repo)
                 "federations" -> ScrupleFederationsContent(repo)
+                "history" -> ScrupleHistoryContent(history, viewModel.eventRepo)
                 "showbackup" -> ScrupleShowBackupContent(repo)
                 else -> ScrupleHomeContent(
                     viewModel = viewModel,
@@ -169,12 +195,15 @@ fun ScrupleWalletScreen(
                     pendingSendGrains = snapshot?.totalPendingSend?.value ?: 0L,
                     pendingMeltGrains = snapshot?.totalPendingMelt?.value ?: 0L,
                     federationCount = snapshot?.federations?.size ?: 0,
+                    history = history,
+                    eventRepo = viewModel.eventRepo,
                     onSend = { page = "send" },
                     onReceive = { page = "receive" },
                     onDeposit = { page = "deposit" },
                     onWithdraw = { page = "withdraw" },
                     onFederations = { page = "federations" },
-                    onShowBackup = { page = "showbackup" }
+                    onShowBackup = { page = "showbackup" },
+                    onHistory = { page = "history" }
                 )
             }
             Spacer(Modifier.height(32.dp))
@@ -182,8 +211,77 @@ fun ScrupleWalletScreen(
     }
 }
 
-private val WheatGold = Color(0xFFD9A441)
-private val WheatGoldDark = Color(0xFF8A6A1F)
+private val WheatGold = ScrupleGreen
+private val WheatGoldDark = ScrupleGreenBright
+
+/**
+ * Post-claim celebration: a wheat glyph pops in over a gold halo with a
+ * springy overshoot, then calls [onDone] (back to the wallet home) after a
+ * beat so the user registers the amount.
+ */
+@Composable
+private fun ClaimSuccessView(amountGrains: Long, onDone: () -> Unit) {
+    val haptics = LocalHapticFeedback.current
+    val scale = remember { Animatable(0.2f) }
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        visible = true
+        scale.animateTo(1f, spring(dampingRatio = 0.35f, stiffness = 500f))
+        delay(1600L)
+        onDone()
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 72.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Box(
+                Modifier
+                    .size(150.dp)
+                    .graphicsLayer {
+                        scaleX = scale.value * 1.1f
+                        scaleY = scale.value * 1.1f
+                        alpha = if (visible) 1f else 0f
+                    }
+                    .background(WheatGold.copy(alpha = 0.16f), CircleShape)
+            )
+            Image(
+                painter = painterResource(R.drawable.ic_scruple_logo),
+                contentDescription = "Scruple",
+                modifier = Modifier
+                    .size(92.dp)
+                    .graphicsLayer {
+                        scaleX = scale.value
+                        scaleY = scale.value
+                        alpha = if (visible) 1f else 0f
+                    }
+            )
+        }
+        Spacer(Modifier.height(28.dp))
+        Text(
+            "Claimed!",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            formatGrains(amountGrains),
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            color = WheatGoldDark
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "Adding to your balance",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
 
 /** Simple title/message screen with retry + back, used for Scruple connection errors. */
 @Composable
@@ -214,7 +312,11 @@ private fun ScrupleMessageScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            WheatGlyph(modifier = Modifier.size(40.dp))
+            Image(
+                painter = painterResource(R.drawable.ic_scruple_logo),
+                contentDescription = "Scruple",
+                modifier = Modifier.size(44.dp)
+            )
             Spacer(Modifier.height(16.dp))
             Text(
                 message,
@@ -247,12 +349,15 @@ private fun ScrupleHomeContent(
     pendingSendGrains: Long,
     pendingMeltGrains: Long,
     federationCount: Int,
+    history: List<ScrupleTx>,
+    eventRepo: EventRepository?,
     onSend: () -> Unit,
     onReceive: () -> Unit,
     onDeposit: () -> Unit,
     onWithdraw: () -> Unit,
     onFederations: () -> Unit,
-    onShowBackup: () -> Unit
+    onShowBackup: () -> Unit,
+    onHistory: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
 
@@ -269,10 +374,14 @@ private fun ScrupleHomeContent(
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        WheatGlyph(modifier = Modifier.size(36.dp))
+        Image(
+            painter = painterResource(R.drawable.ic_scruple_logo),
+            contentDescription = "Scruple",
+            modifier = Modifier.size(44.dp)
+        )
         Spacer(Modifier.height(8.dp))
         Text(
-            formatGrainsXsl(balanceGrains),
+            formatGrains(balanceGrains),
             style = MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface
@@ -280,7 +389,7 @@ private fun ScrupleHomeContent(
         if (pendingSendGrains > 0 || pendingMeltGrains > 0) {
             Spacer(Modifier.height(4.dp))
             Text(
-                "${formatGrainsXsl(pendingSendGrains + pendingMeltGrains)} pending",
+                "${formatGrains(pendingSendGrains + pendingMeltGrains)} pending",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -341,6 +450,28 @@ private fun ScrupleHomeContent(
     }
 
     Spacer(Modifier.height(24.dp))
+    Text(
+        "Recent activity",
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold
+    )
+    Spacer(Modifier.height(4.dp))
+    if (history.isEmpty()) {
+        Text(
+            "No transactions yet. Sent, claimed, tipped, deposited and withdrawn eCash will show up here.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    } else {
+        history.take(5).forEach { tx -> ScrupleTxRow(tx, eventRepo) }
+        if (history.size > 5) {
+            TextButton(onClick = onHistory) {
+                Text("View all ${history.size} transactions", color = WheatGoldDark)
+            }
+        }
+    }
+
+    Spacer(Modifier.height(24.dp))
     ScrupleSettingsRow("Federations", "Join or inspect mints", onClick = onFederations)
     ScrupleSettingsRow("Recovery phrase", "Show your 24-word backup", onClick = onShowBackup)
     ScrupleSettingsRow(
@@ -354,6 +485,121 @@ private fun ScrupleHomeContent(
         destructive = true,
         onClick = { viewModel.deleteWallet() }
     )
+}
+
+// ---------------------------------------------------------------------------
+// Transaction history
+// ---------------------------------------------------------------------------
+
+private fun ScrupleTxKind.label(): String = when (this) {
+    ScrupleTxKind.SENT -> "Sent"
+    ScrupleTxKind.RECEIVED -> "Received"
+    ScrupleTxKind.DEPOSIT -> "L1 deposit"
+    ScrupleTxKind.WITHDRAW -> "Withdrawal"
+    ScrupleTxKind.TIP_SENT -> "Tip sent"
+    ScrupleTxKind.TIP_RECEIVED -> "Tip received"
+}
+
+private fun relativeTime(timestampSec: Long): String {
+    val delta = System.currentTimeMillis() / 1000 - timestampSec
+    return when {
+        delta < 60 -> "Just now"
+        delta < 3600 -> "${delta / 60}m ago"
+        delta < 86400 -> "${delta / 3600}h ago"
+        delta < 604800 -> "${delta / 86400}d ago"
+        else -> java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM)
+            .format(java.util.Date(timestampSec * 1000))
+    }
+}
+
+@Composable
+private fun ScrupleTxRow(tx: ScrupleTx, eventRepo: EventRepository?) {
+    val incoming = tx.kind.incoming
+    // Tips carry the other party's Nostr pubkey; resolve their profile (fetched
+    // on demand, recomposed when it arrives) so history reads like a conversation.
+    val profile = rememberProfile(eventRepo, tx.counterpartyPubkey)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .background(
+                    if (incoming) WheatGold.copy(alpha = 0.18f)
+                    else MaterialTheme.colorScheme.surfaceVariant,
+                    CircleShape
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            val picture = profile?.picture
+            if (!picture.isNullOrBlank()) {
+                AsyncImage(
+                    model = picture,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(36.dp).clip(CircleShape)
+                )
+            } else {
+                Icon(
+                    if (incoming) Icons.Default.ArrowDownward else Icons.Default.ArrowUpward,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = if (incoming) WheatGoldDark else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                profile?.displayString ?: tx.kind.label(),
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+            val detail = listOfNotNull(
+                tx.kind.label().takeIf { profile != null },
+                relativeTime(tx.timestampSec),
+                tx.memo.takeIf { it.isNotBlank() }
+            ).joinToString(" · ")
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            (if (incoming) "+" else "−") + formatGrains(tx.amountGrains),
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = if (incoming) WheatGoldDark else MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Composable
+private fun ScrupleHistoryContent(history: List<ScrupleTx>, eventRepo: EventRepository?) {
+    Spacer(Modifier.height(8.dp))
+    if (history.isEmpty()) {
+        Text(
+            "No transactions yet.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    } else {
+        Text(
+            "Recorded on this device, newest first.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        history.forEach { tx -> ScrupleTxRow(tx, eventRepo) }
+    }
 }
 
 @Composable
@@ -404,7 +650,7 @@ private fun ScrupleSendContent(repo: ScrupleRepository) {
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
-    val amountGrains = amountText.toLongOrNull()?.times(GRAINS_PER_XSL)
+    val amountGrains = amountText.toLongOrNull()
 
     if (token != null) {
         Spacer(Modifier.height(16.dp))
@@ -415,7 +661,7 @@ private fun ScrupleSendContent(repo: ScrupleRepository) {
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            formatGrainsXsl(amountGrains ?: 0L),
+            formatGrains(amountGrains ?: 0L),
             style = MaterialTheme.typography.headlineSmall,
             color = WheatGoldDark
         )
@@ -473,7 +719,7 @@ private fun ScrupleSendContent(repo: ScrupleRepository) {
     OutlinedTextField(
         value = amountText,
         onValueChange = { amountText = it.filter { c -> c.isDigit() } },
-        label = { Text("Amount (XSL)") },
+        label = { Text("Amount (grains)") },
         singleLine = true,
         modifier = Modifier.fillMaxWidth()
     )
@@ -524,14 +770,43 @@ private fun ScrupleSendContent(repo: ScrupleRepository) {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun ScrupleReceiveContent(repo: ScrupleRepository) {
+private fun ScrupleReceiveContent(repo: ScrupleRepository, onDone: () -> Unit) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
 
     var tokenText by rememberSaveable { mutableStateOf("") }
-    var result by remember { mutableStateOf<String?>(null) }
+    var claimedGrains by rememberSaveable { mutableStateOf<Long?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var showScanner by remember { mutableStateOf(false) }
+
+    fun claim(raw: String) {
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                val token = repo.extractToken(raw)
+                if (token == null) {
+                    error = "No valid token found"
+                } else {
+                    val receipt = repo.receive(token)
+                    claimedGrains = receipt.note.amount.value
+                    tokenText = ""
+                    repo.refresh()
+                }
+            } catch (e: Exception) {
+                error = e.message ?: "Claim failed"
+            }
+            busy = false
+        }
+    }
+
+    // Success takes over the page: animated wheat pop, then back to the
+    // wallet home where the refreshed balance is already showing.
+    claimedGrains?.let { grains ->
+        ClaimSuccessView(amountGrains = grains, onDone = onDone)
+        return
+    }
 
     Spacer(Modifier.height(16.dp))
     Text(
@@ -544,6 +819,15 @@ private fun ScrupleReceiveContent(repo: ScrupleRepository) {
         value = tokenText,
         onValueChange = { tokenText = it },
         label = { Text("Token") },
+        trailingIcon = {
+            IconButton(onClick = { showScanner = true }, enabled = !busy) {
+                Icon(
+                    Icons.Default.QrCodeScanner,
+                    contentDescription = "Scan QR code",
+                    tint = WheatGoldDark
+                )
+            }
+        },
         modifier = Modifier
             .fillMaxWidth()
             .height(120.dp)
@@ -554,27 +838,7 @@ private fun ScrupleReceiveContent(repo: ScrupleRepository) {
     }
     Spacer(Modifier.height(12.dp))
     Button(
-        onClick = {
-            busy = true
-            error = null
-            result = null
-            scope.launch {
-                try {
-                    val token = repo.extractToken(tokenText)
-                    if (token == null) {
-                        error = "No valid token found"
-                    } else {
-                        val receipt = repo.receive(token)
-                        result = "Claimed ${formatGrainsXsl(receipt.note.amount.value)}"
-                        tokenText = ""
-                        repo.refresh()
-                    }
-                } catch (e: Exception) {
-                    error = e.message ?: "Claim failed"
-                }
-                busy = false
-            }
-        },
+        onClick = { claim(tokenText) },
         enabled = !busy && tokenText.isNotBlank(),
         modifier = Modifier
             .fillMaxWidth()
@@ -588,9 +852,45 @@ private fun ScrupleReceiveContent(repo: ScrupleRepository) {
         if (busy) CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.Black)
         else Text("Claim token", fontWeight = FontWeight.SemiBold)
     }
-    if (result != null) {
-        Spacer(Modifier.height(8.dp))
-        Text(result.orEmpty(), color = WheatGoldDark, fontWeight = FontWeight.SemiBold)
+
+    if (showScanner) {
+        // Same dialog pattern as the NWC connect scanner: a successful scan
+        // claims the token immediately, no paste step needed.
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { showScanner = false }
+        ) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        "Scan token QR code",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    com.scroop.app.ui.component.QrScanner(
+                        onResult = { value ->
+                            showScanner = false
+                            claim(value)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(320.dp),
+                        promptText = "Point the camera at a scash token QR code"
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    TextButton(onClick = { showScanner = false }) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        }
     }
 
     Spacer(Modifier.height(28.dp))
@@ -644,7 +944,7 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
-    val amountGrains = amountText.toLongOrNull()?.times(GRAINS_PER_XSL)
+    val amountGrains = amountText.toLongOrNull()
 
     // Stream mint progress while a quote is open.
     LaunchedEffect(quoteId) {
@@ -659,7 +959,7 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
                     is MintProgress.Paid -> status = "Paid — minting…"
                     is MintProgress.Minting -> status = "Minting notes…"
                     is MintProgress.Minted -> {
-                        status = "Credited ${formatGrainsXsl(progress.receipt.note.amount.value)}"
+                        status = "Credited ${formatGrains(progress.receipt.note.amount.value)}"
                         done = true
                         repo.refresh()
                     }
@@ -696,7 +996,7 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
         OutlinedTextField(
             value = amountText,
             onValueChange = { amountText = it.filter { c -> c.isDigit() } },
-            label = { Text("Amount (XSL)") },
+            label = { Text("Amount (grains)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
@@ -738,7 +1038,7 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
     }
 
     Text(
-        "Deposit ${formatGrainsXsl(amountGrains ?: 0L)}",
+        "Deposit ${formatGrains(amountGrains ?: 0L)}",
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.SemiBold
     )
@@ -807,7 +1107,7 @@ private fun ScrupleWithdrawContent(repo: ScrupleRepository) {
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
-    val amountGrains = amountText.toLongOrNull()?.times(GRAINS_PER_XSL)
+    val amountGrains = amountText.toLongOrNull()
     val addressOk = address.isNotBlank() && repo.isValidL1Address(address)
 
     Spacer(Modifier.height(16.dp))
@@ -829,7 +1129,7 @@ private fun ScrupleWithdrawContent(repo: ScrupleRepository) {
     OutlinedTextField(
         value = amountText,
         onValueChange = { amountText = it.filter { c -> c.isDigit() } },
-        label = { Text("Amount (XSL)") },
+        label = { Text("Amount (grains)") },
         singleLine = true,
         modifier = Modifier.fillMaxWidth()
     )
@@ -847,8 +1147,8 @@ private fun ScrupleWithdrawContent(repo: ScrupleRepository) {
             scope.launch {
                 try {
                     val submission = repo.melt(address, Grains(amount))
-                    result = "Withdrawn ${formatGrainsXsl(submission.meltAmount.value)} " +
-                        "(fee ${formatGrainsXsl(submission.feeReserve.value)})"
+                    result = "Withdrawn ${formatGrains(submission.meltAmount.value)} " +
+                        "(fee ${formatGrains(submission.feeReserve.value)})"
                     repo.refresh()
                 } catch (e: Exception) {
                     error = e.message ?: "Withdraw failed"
@@ -917,7 +1217,7 @@ private fun ScrupleFederationsContent(repo: ScrupleRepository) {
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        formatGrainsXsl(fed.unspent.value),
+                        formatGrains(fed.unspent.value),
                         fontWeight = FontWeight.SemiBold,
                         color = WheatGoldDark
                     )
@@ -991,14 +1291,11 @@ private fun ScrupleBackupContent(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Spacer(Modifier.height(48.dp))
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(56.dp)
-                .background(WheatGold, CircleShape)
-        ) {
-            WheatGlyph(modifier = Modifier.size(32.dp), tint = Color.Black)
-        }
+        Image(
+            painter = painterResource(R.drawable.ic_scruple_logo),
+            contentDescription = "Scruple",
+            modifier = Modifier.size(56.dp)
+        )
         Spacer(Modifier.height(16.dp))
         Text(
             "Back up your recovery phrase",

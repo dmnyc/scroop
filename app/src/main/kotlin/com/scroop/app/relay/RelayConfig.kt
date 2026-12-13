@@ -45,9 +45,16 @@ data class RelayConfig(
             "wss://indexer.coracle.social",
             "wss://relay.nos.social",
             "wss://nos.lol",
-            "wss://indexer.nostrarchives.com",
             "wss://relay.damus.io",
             "wss://relay.primal.net"
+        )
+
+        /** Default NIP-50 search relays used when the user hasn't configured search relays (kind 10007). */
+        val DEFAULT_SEARCH_RELAYS = listOf(
+            "wss://search.nos.today",
+            "wss://relay.ditto.pub",
+            "wss://relay.noswhere.com",
+            "wss://nostr.wine"
         )
 
         private val IP_HOST_REGEX = Regex("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$")

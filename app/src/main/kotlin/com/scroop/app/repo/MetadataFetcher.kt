@@ -2,6 +2,7 @@ package com.scroop.app.repo
 
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.Nip19
 import com.scroop.app.nostr.Nip22
 import com.scroop.app.nostr.NostrUriData
@@ -457,7 +458,7 @@ class MetadataFetcher(
         val subId = "zap-count-${zapCountBatchCounter++}"
         val eventIds = pendingZapCountIds.toList()
         pendingZapCountIds.clear()
-        val filter = Filter(kinds = listOf(9735), eTags = eventIds)
+        val filter = Filter(kinds = listOf(9735, NipScrupleTips.KIND), eTags = eventIds)
         relayPool.sendToReadRelays(ClientMessage.req(subId, filter))
         scope.launch {
             subManager.awaitEoseWithTimeout(subId)

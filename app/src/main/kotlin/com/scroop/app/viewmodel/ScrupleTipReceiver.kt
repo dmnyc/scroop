@@ -85,7 +85,7 @@ class ScrupleTipReceiver(
         }
 
         // SDK swaps every note in the token into our HD keychain in one STARK swap.
-        scrupleRepo.receive(tip.token)
+        scrupleRepo.receive(tip.token, isTip = true, tipperPubkey = tip.senderPubkey)
 
         mutex.withLock {
             val claimedSet = readClaimed(myPubkey).toMutableSet()

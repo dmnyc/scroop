@@ -115,10 +115,6 @@ import com.scroop.app.viewmodel.FeedViewModel
 import com.scroop.app.viewmodel.InitLoadingState
 import com.scroop.app.viewmodel.PowStatus
 import com.scroop.app.viewmodel.RelayFeedStatus
-import com.scroop.app.viewmodel.TrendingMetric
-import com.scroop.app.viewmodel.TrendingMode
-import com.scroop.app.viewmodel.TrendingTimeframe
-import com.scroop.app.viewmodel.buildTrendingRelayUrl
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.graphicsLayer
@@ -143,8 +139,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import com.scroop.app.nostr.ProfileData
 import com.scroop.app.repo.AccountInfo
-import com.scroop.app.ui.component.FollowButton
-import com.scroop.app.viewmodel.TRENDING_USERS_RELAY_URL
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -205,6 +199,8 @@ fun FeedScreen(
     // startIfConfigured analog fired each time the drawer opens.
     walletConfigured: Boolean = false,
     walletBalanceMsats: Long? = null,
+    isScrupleWallet: Boolean = false,
+    scrupleBalanceGrains: Long? = null,
     onWalletRefresh: () -> Unit = {},
 ) {
     val feed by viewModel.feed.collectAsState()
@@ -231,38 +227,24 @@ fun FeedScreen(
     }
     val userPubkey = viewModel.getUserPubkey()
     val selectedList by viewModel.selectedList.collectAsState()
-    val trendingMetric by viewModel.trendingMetric.collectAsState()
-    val trendingTimeframe by viewModel.trendingTimeframe.collectAsState()
-    val trendingMode by viewModel.trendingMode.collectAsState()
-    val trendingUsers by viewModel.trendingUsers.collectAsState()
-    val trendingUsersLoading by viewModel.trendingUsersLoading.collectAsState()
-    // Jump to top only when feed type, selected list, selected relay, or trending filters actually change
+    // Jump to top only when feed type, selected list, or selected relay actually change
     // (not on recomposition after back-navigation from thread/compose)
     var prevFeedType by rememberSaveable { mutableStateOf(feedType.name) }
     var prevSelectedListId by rememberSaveable { mutableStateOf(selectedList?.dTag) }
     var prevSelectedRelay by rememberSaveable { mutableStateOf(selectedRelay) }
     var prevSelectedRelaySet by rememberSaveable { mutableStateOf(selectedRelaySet?.name) }
-    var prevTrendingMetric by rememberSaveable { mutableStateOf(trendingMetric.name) }
-    var prevTrendingTimeframe by rememberSaveable { mutableStateOf(trendingTimeframe.name) }
-    var prevTrendingMode by rememberSaveable { mutableStateOf(trendingMode.name) }
 
-    LaunchedEffect(feedType, selectedList, selectedRelay, selectedRelaySet, trendingMetric, trendingTimeframe, trendingMode) {
+    LaunchedEffect(feedType, selectedList, selectedRelay, selectedRelaySet) {
         val feedTypeChanged = feedType.name != prevFeedType
         val listChanged = selectedList?.dTag != prevSelectedListId
         val relayChanged = selectedRelay != prevSelectedRelay
         val relaySetChanged = selectedRelaySet?.name != prevSelectedRelaySet
-        val metricChanged = trendingMetric.name != prevTrendingMetric
-        val timeframeChanged = trendingTimeframe.name != prevTrendingTimeframe
-        val modeChanged = trendingMode.name != prevTrendingMode
 
-        if (feedTypeChanged || listChanged || relayChanged || relaySetChanged || metricChanged || timeframeChanged || modeChanged) {
+        if (feedTypeChanged || listChanged || relayChanged || relaySetChanged) {
             prevFeedType = feedType.name
             prevSelectedListId = selectedList?.dTag
             prevSelectedRelay = selectedRelay
             prevSelectedRelaySet = selectedRelaySet?.name
-            prevTrendingMetric = trendingMetric.name
-            prevTrendingTimeframe = trendingTimeframe.name
-            prevTrendingMode = trendingMode.name
             listState.scrollToItem(0)
         }
     }
@@ -281,7 +263,6 @@ fun FeedScreen(
     var showRelayDropdown by remember { mutableStateOf(false) }
     var showOnlineSheet by remember { mutableStateOf(false) }
     val onlinePubkeys by viewModel.eventRepo.onlinePubkeys.collectAsState()
-    val globalOnlineCount by viewModel.globalOnlineCount.collectAsState()
     var showFeedTypeDropdown by remember { mutableStateOf(false) }
     var showSocialGraphDialog by remember { mutableStateOf(false) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -457,20 +438,6 @@ fun FeedScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                }
-                if (globalOnlineCount != null) {
-                    Spacer(Modifier.height(4.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        androidx.compose.foundation.Canvas(modifier = Modifier.size(8.dp)) {
-                            drawCircle(color = greenColor)
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            stringResource(R.string.online_all_nostr, globalOnlineCount ?: 0),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
                 }
                 Spacer(Modifier.height(16.dp))
                 FlowRow(
@@ -862,6 +829,8 @@ fun FeedScreen(
                 hasEmbeddedWallet = hasEmbeddedWallet,
                 walletConfigured = walletConfigured,
                 walletBalanceMsats = walletBalanceMsats,
+                isScrupleWallet = isScrupleWallet,
+                scrupleBalanceGrains = scrupleBalanceGrains,
                 isWatchOnly = isWatchOnly,
                 userStatus = statusVersion.let { userPubkey?.let { viewModel.eventRepo.getUserStatus(it) } },
                 onUpdateStatus = { status ->
@@ -908,7 +877,6 @@ fun FeedScreen(
                                                 FeedType.LIST -> if (selectedList != null) {
                                                     selectedList!!.name
                                                 } else stringResource(R.string.tab_list)
-                                                FeedType.TRENDING -> stringResource(R.string.tab_trending)
                                             }
                                             Text(
                                                 feedLabel,
@@ -961,16 +929,6 @@ fun FeedScreen(
                                             }
                                         },
                                         trailingIcon = if (feedType == FeedType.EXTENDED_FOLLOWS) {{
-                                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        }} else null
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(R.string.tab_trending)) },
-                                        onClick = {
-                                            showFeedTypeDropdown = false
-                                            viewModel.setFeedType(FeedType.TRENDING)
-                                        },
-                                        trailingIcon = if (feedType == FeedType.TRENDING) {{
                                             Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                                         }} else null
                                     )
@@ -1178,31 +1136,10 @@ fun FeedScreen(
                     relayFeedStatus = relayFeedStatus
                 )
             }
-            if (feedType == FeedType.TRENDING) {
-                TrendingFilterBar(
-                    metric = trendingMetric,
-                    timeframe = trendingTimeframe,
-                    mode = trendingMode,
-                    onMetricChange = { viewModel.setTrendingMetric(it) },
-                    onTimeframeChange = { viewModel.setTrendingTimeframe(it) },
-                    onModeChange = { viewModel.setTrendingMode(it) }
-                )
-            }
             Box(
                 modifier = Modifier.fillMaxSize()
             ) {
-                if (feedType == FeedType.TRENDING && trendingMode == TrendingMode.USERS) {
-                    TrendingUsersContent(
-                        users = trendingUsers,
-                        isLoading = trendingUsersLoading,
-                        relayFeedStatus = relayFeedStatus,
-                        contactRepo = viewModel.contactRepo,
-                        onProfileClick = onProfileClick,
-                        onToggleFollow = { viewModel.toggleFollow(it) },
-                        onFollowAll = { viewModel.followAll(it) },
-                        onRetry = { viewModel.setTrendingMode(TrendingMode.USERS) }
-                    )
-                } else if (feed.isEmpty()) {
+                if (feed.isEmpty()) {
                     Box(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
@@ -1246,13 +1183,6 @@ fun FeedScreen(
                                     status = relayFeedStatus,
                                     relayUrl = selectedRelay ?: "",
                                     onRetry = { viewModel.retryRelayFeed() }
-                                )
-                            }
-                            feedType == FeedType.TRENDING -> {
-                                RelayFeedEmptyState(
-                                    status = relayFeedStatus,
-                                    relayUrl = buildTrendingRelayUrl(trendingMetric, trendingTimeframe),
-                                    onRetry = { viewModel.setFeedType(FeedType.TRENDING) }
                                 )
                             }
                             initLoadingState != InitLoadingState.Done -> {
@@ -1412,8 +1342,7 @@ fun FeedScreen(
                         // Keys exclude headers/loaders and stay correct when the displayed feed changes.
                         LaunchedEffect(
                             listState, viewModel, feed, feedType, contentFilter,
-                            selectedList, selectedRelay, selectedRelaySet,
-                            trendingMetric, trendingTimeframe, trendingMode
+                            selectedList, selectedRelay, selectedRelaySet
                         ) {
                             val eventIds = feed.mapTo(HashSet()) { it.id }
                             snapshotFlow {
@@ -1740,6 +1669,8 @@ private fun FeedArticleItem(
     val likeCount = remember(viewModel, engagement, event.id) { viewModel.eventRepo.getReactionCount(event.id) }
     val replyCount = remember(viewModel, engagement, event.id) { viewModel.eventRepo.getReplyCount(event.id) }
     val zapSats = remember(viewModel, engagement, event.id) { viewModel.eventRepo.getZapSats(event.id) }
+    val scrupleTipGrains = remember(viewModel, engagement, event.id) { viewModel.eventRepo.getScrupleTipGrains(event.id) }
+    val hasUserScrupleTipped = remember(viewModel, engagement, event.id, userPubkey) { viewModel.eventRepo.hasUserScrupleTipped(event.id) }
     val userEmojis = remember(viewModel, engagement, event.id, userPubkey) {
         userPubkey?.let { viewModel.eventRepo.getUserReactionEmojis(event.id, it) } ?: emptySet()
     }
@@ -1862,6 +1793,10 @@ private fun FeedArticleItem(
                 resolvedEmojis = resolvedEmojis,
                 unicodeEmojis = unicodeEmojis,
                 onOpenEmojiLibrary = onOpenEmojiLibrary,
+                isScrupleTip = profileData?.supportsScrupleTips == true,
+                scrupleTargetId = event.id,
+                scrupleTipGrains = scrupleTipGrains,
+                hasUserScrupleTipped = hasUserScrupleTipped,
                 modifier = Modifier.padding(horizontal = 4.dp)
             )
         }
@@ -2755,259 +2690,6 @@ private fun NewNotesButton(
                     }
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun TrendingFilterBar(
-    metric: TrendingMetric,
-    timeframe: TrendingTimeframe,
-    mode: TrendingMode,
-    onMetricChange: (TrendingMetric) -> Unit,
-    onTimeframeChange: (TrendingTimeframe) -> Unit,
-    onModeChange: (TrendingMode) -> Unit
-) {
-    val metricIcon = @Composable { m: TrendingMetric ->
-        when (m) {
-            TrendingMetric.REACTIONS -> Icon(Icons.Outlined.FavoriteBorder, contentDescription = m.label, modifier = Modifier.size(16.dp))
-            TrendingMetric.REPLIES -> Icon(Icons.AutoMirrored.Outlined.Reply, contentDescription = m.label, modifier = Modifier.size(16.dp))
-            TrendingMetric.REPOSTS -> Icon(Icons.Outlined.Repeat, contentDescription = m.label, modifier = Modifier.size(16.dp))
-            TrendingMetric.ZAPS -> Icon(painter = androidx.compose.ui.res.painterResource(com.scroop.app.R.drawable.ic_bolt), contentDescription = m.label, modifier = Modifier.size(14.dp))
-        }
-    }
-
-    var showTimeframeDropdown by remember { mutableStateOf(false) }
-
-    Surface(color = MaterialTheme.colorScheme.surface) {
-        Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilterChip(
-                    selected = mode == TrendingMode.USERS,
-                    onClick = { onModeChange(TrendingMode.USERS) },
-                    label = { Icon(Icons.Outlined.Person, contentDescription = "People", modifier = Modifier.size(16.dp)) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MaterialTheme.colorScheme.primary,
-                        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                        selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
-                    )
-                )
-                // Vertical divider
-                Box(
-                    modifier = Modifier
-                        .width(1.dp)
-                        .height(20.dp)
-                        .padding(vertical = 2.dp)
-                ) {
-                    Surface(
-                        modifier = Modifier.fillMaxSize(),
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                    ) {}
-                }
-                TrendingMetric.entries.forEach { m ->
-                    FilterChip(
-                        selected = mode == TrendingMode.NOTES && m == metric,
-                        onClick = { onMetricChange(m) },
-                        label = { metricIcon(m) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.primary,
-                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
-                            selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary
-                        )
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                AnimatedVisibility(visible = mode == TrendingMode.NOTES) {
-                    Box {
-                        Surface(
-                            onClick = { showTimeframeDropdown = true },
-                            shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    timeframe.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(Modifier.width(2.dp))
-                                Icon(
-                                    Icons.Default.ArrowDropDown,
-                                    contentDescription = "Change timeframe",
-                                    modifier = Modifier.size(18.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        DropdownMenu(
-                            expanded = showTimeframeDropdown,
-                            onDismissRequest = { showTimeframeDropdown = false }
-                        ) {
-                            TrendingTimeframe.entries.forEach { t ->
-                                DropdownMenuItem(
-                                    text = { Text(t.label) },
-                                    onClick = {
-                                        showTimeframeDropdown = false
-                                        onTimeframeChange(t)
-                                    },
-                                    trailingIcon = if (t == timeframe) {{
-                                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    }} else null
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-        }
-    }
-}
-
-@Composable
-private fun TrendingUsersContent(
-    users: List<ProfileData>,
-    isLoading: Boolean,
-    relayFeedStatus: RelayFeedStatus,
-    contactRepo: com.scroop.app.repo.ContactRepository,
-    onProfileClick: (String) -> Unit,
-    onToggleFollow: (String) -> Unit,
-    onFollowAll: (Set<String>) -> Unit,
-    onRetry: () -> Unit
-) {
-    if (isLoading && users.isEmpty()) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-        }
-        return
-    }
-
-    if (users.isEmpty()) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            RelayFeedEmptyState(
-                status = relayFeedStatus,
-                relayUrl = TRENDING_USERS_RELAY_URL,
-                onRetry = onRetry
-            )
-        }
-        return
-    }
-
-    val followList by contactRepo.followList.collectAsState()
-    val followingPubkeys = remember(followList) {
-        followList.map { it.pubkey }.toSet()
-    }
-    val unfollowedPubkeys = remember(users, followingPubkeys) {
-        users.map { it.pubkey }.filter { it !in followingPubkeys }.toSet()
-    }
-
-    LazyColumn(modifier = Modifier.fillMaxSize()) {
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    "Up & Coming",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                if (unfollowedPubkeys.isNotEmpty()) {
-                    FilledTonalButton(
-                        onClick = { onFollowAll(unfollowedPubkeys) }
-                    ) {
-                        Text("Follow All (${unfollowedPubkeys.size})")
-                    }
-                }
-            }
-        }
-
-        itemsIndexed(
-            items = users,
-            key = { _, profile -> profile.pubkey }
-        ) { index, profile ->
-            AnimatedVisibility(
-                visible = true,
-                enter = fadeIn(tween(300, delayMillis = index * 50)) +
-                        slideInVertically(tween(300, delayMillis = index * 50)) { it / 2 }
-            ) {
-                val isFollowing = profile.pubkey in followingPubkeys
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .clickable { onProfileClick(profile.pubkey) },
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        ProfilePicture(
-                            url = profile.picture,
-                            size = 56,
-                            onClick = { onProfileClick(profile.pubkey) }
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                profile.displayString,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (!profile.nip05.isNullOrBlank()) {
-                                Text(
-                                    profile.nip05,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            if (!profile.about.isNullOrBlank()) {
-                                Text(
-                                    profile.about,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(top = 2.dp)
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        FollowButton(
-                            isFollowing = isFollowing,
-                            onClick = { onToggleFollow(profile.pubkey) }
-                        )
-                    }
-                }
-            }
-        }
-
-        item {
-            Spacer(Modifier.height(80.dp).navigationBarsPadding())
         }
     }
 }

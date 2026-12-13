@@ -22,7 +22,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.layout.navigationBarsPadding
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -423,9 +426,7 @@ fun UserProfileScreen(
     val notesSortMode by viewModel.notesSortMode.collectAsState()
     val repliesSortMode by viewModel.repliesSortMode.collectAsState()
     val sortedNotes by viewModel.sortedNotes.collectAsState()
-    val sortedNotesLoading by viewModel.sortedNotesLoading.collectAsState()
     val sortedReplies by viewModel.sortedReplies.collectAsState()
-    val sortedRepliesLoading by viewModel.sortedRepliesLoading.collectAsState()
     val followers by viewModel.followers.collectAsState()
     val followersLoading by viewModel.followersLoading.collectAsState()
     val groups by viewModel.groups.collectAsState()
@@ -811,15 +812,7 @@ fun UserProfileScreen(
                     }
 
                     val displayNotes = if (notesSortMode == ProfileSortMode.RECENCY) rootNotes else sortedNotes
-                    if (notesSortMode != ProfileSortMode.RECENCY && sortedNotes.isEmpty() && sortedNotesLoading) {
-                        item {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxWidth().padding(32.dp)) {
-                                CircularProgressIndicator()
-                            }
-                        }
-                    } else if (notesSortMode != ProfileSortMode.RECENCY && sortedNotes.isEmpty() && !sortedNotesLoading) {
-                        item { FeedCrawlingMessage() }
-                    } else if (displayNotes.isEmpty() && pinnedEvents.isEmpty()) {
+                    if (displayNotes.isEmpty() && pinnedEvents.isEmpty()) {
                         item { EmptyTabContent(stringResource(R.string.profile_no_notes)) }
                     } else {
                         items(items = displayNotes, key = { it.id }) { event ->
@@ -931,7 +924,7 @@ fun UserProfileScreen(
                                 noteActions = invoiceNoteActions
                             )
                         }
-                        if (rootNotes.isNotEmpty() && notesSortMode == ProfileSortMode.RECENCY) {
+                        if (rootNotes.isNotEmpty()) {
                             item {
                                 LoadMoreButton(onClick = { viewModel.loadMoreNotes() })
                             }
@@ -1010,15 +1003,7 @@ fun UserProfileScreen(
                     item { BlockedContentOverlay(onReveal = { blockedContentRevealed = true }) }
                 } else {
                     val displayReplies = if (repliesSortMode == ProfileSortMode.RECENCY) replies else sortedReplies
-                    if (repliesSortMode != ProfileSortMode.RECENCY && sortedReplies.isEmpty() && sortedRepliesLoading) {
-                        item {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxWidth().padding(32.dp)) {
-                                CircularProgressIndicator()
-                            }
-                        }
-                    } else if (repliesSortMode != ProfileSortMode.RECENCY && sortedReplies.isEmpty() && !sortedRepliesLoading) {
-                        item { FeedCrawlingMessage() }
-                    } else if (displayReplies.isEmpty()) {
+                    if (displayReplies.isEmpty()) {
                         item { EmptyTabContent(stringResource(R.string.profile_no_replies)) }
                     } else {
                         items(items = displayReplies, key = { it.id }) { event ->
@@ -1115,7 +1100,7 @@ fun UserProfileScreen(
                                 noteActions = invoiceNoteActions
                             )
                         }
-                        if (repliesSortMode == ProfileSortMode.RECENCY) {
+                        if (replies.isNotEmpty()) {
                             item {
                                 LoadMoreButton(onClick = { viewModel.loadMoreReplies() })
                             }
@@ -1255,6 +1240,7 @@ private fun ProfileHeader(
     onPaymentTargetClick: (NipA3.PaymentTarget) -> Unit = {}
 ) {
     var fullScreenImageUrl by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
 
     if (fullScreenImageUrl != null) {
         FullScreenImageViewer(
@@ -1320,30 +1306,69 @@ private fun ProfileHeader(
                             )
                         }
                     }
-                    // Zap button (lud16). The CLINK offer, if any, gets its own
-                    // explicit "Pay CLINK Offer" row in the payment section below
-                    // rather than sharing this button.
-                    if (profile?.lud16 != null && onZapClick != null) {
-                        Surface(
-                            onClick = onZapClick,
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier.size(40.dp)
-                        ) {
-                            if (com.scroop.app.ui.util.useBoltIcon()) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_bolt),
-                                    contentDescription = stringResource(R.string.profile_pay_zap),
-                                    tint = Color(0xFFFFC107),
-                                    modifier = Modifier.padding(11.dp)
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Outlined.CurrencyBitcoin,
-                                    contentDescription = stringResource(R.string.profile_pay_zap),
-                                    tint = Color(0xFFFFC107),
-                                    modifier = Modifier.padding(10.dp)
-                                )
+                    // Zap / Scruple Tip button (lud16 or advertised scruple_pk + scruple_mints).
+                    // The CLINK offer, if any, gets its own explicit "Pay CLINK Offer" row
+                    // in the payment section below rather than sharing this button.
+                    val isProfileScrupleTip = profile?.supportsScrupleTips == true
+                    if ((profile?.lud16 != null || isProfileScrupleTip) && onZapClick != null) {
+                        val scrupleTipUi = com.scroop.app.ui.component.LocalScrupleTipUi.current
+                        val isProfileTipInProgress by remember(scrupleTipUi, pubkey, isProfileScrupleTip) {
+                            if (scrupleTipUi != null && isProfileScrupleTip) {
+                                scrupleTipUi.manager.tipInProgress.map { pubkey in it }.distinctUntilChanged()
+                            } else null
+                        }?.collectAsState(initial = false) ?: remember { mutableStateOf(false) }
+                        val isProfileTipAnimating by remember(scrupleTipUi, pubkey, isProfileScrupleTip) {
+                            if (scrupleTipUi != null && isProfileScrupleTip) {
+                                scrupleTipUi.manager.tipAnimating.map { pubkey in it }.distinctUntilChanged()
+                            } else null
+                        }?.collectAsState(initial = false) ?: remember { mutableStateOf(false) }
+                        Box(contentAlignment = Alignment.Center) {
+                            Surface(
+                                onClick = { if (!isProfileTipInProgress) onZapClick() },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    if (isProfileTipInProgress) {
+                                        com.scroop.app.ui.component.ScruplePulseAnimation(
+                                            modifier = Modifier.size(width = 18.dp, height = 22.dp)
+                                        )
+                                    } else if (isProfileScrupleTip) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_scruple_symbol),
+                                            contentDescription = stringResource(R.string.cd_scruple_tip),
+                                            tint = com.scroop.app.ui.component.scrupleAccentColor(),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    } else if (com.scroop.app.ui.util.useBoltIcon()) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_bolt),
+                                            contentDescription = stringResource(R.string.profile_pay_zap),
+                                            tint = Color(0xFFFFC107),
+                                            modifier = Modifier.padding(11.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Outlined.CurrencyBitcoin,
+                                            contentDescription = stringResource(R.string.profile_pay_zap),
+                                            tint = Color(0xFFFFC107),
+                                            modifier = Modifier.padding(10.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (isProfileScrupleTip) {
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .wrapContentSize(unbounded = true, align = Alignment.Center)
+                                ) {
+                                    com.scroop.app.ui.component.ScrupleBurstEffect(
+                                        isActive = isProfileTipAnimating,
+                                        modifier = Modifier.size(160.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1476,7 +1501,7 @@ private fun ProfileHeader(
         // row layout: a fixed-width leading icon/symbol column so labels align,
         // generous vertical padding so each is an easy, well-separated tap
         // target. Tapping opens the relevant pay/zap flow.
-        val hasAnyPaymentRow = profile?.lud16 != null || onPayOffer != null || paymentTargets.any {
+        val hasAnyPaymentRow = profile?.lud16 != null || profile?.scruplePk != null || onPayOffer != null || paymentTargets.any {
             !it.type.equals("clink", ignoreCase = true) && !it.authority.startsWith("noffer1", ignoreCase = true)
         }
         if (hasAnyPaymentRow) Spacer(Modifier.height(8.dp))
@@ -1515,6 +1540,41 @@ private fun ProfileHeader(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = lightning,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // Scruple wallet: show the advertised SQIsign tip key with the Scruple
+        // symbol so it's obvious the wallet is set up (and tip-able). Tapping
+        // copies the full key.
+        profile?.scruplePk?.let { scruplePk ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("scruple_pk", scruplePk))
+                        Toast.makeText(context, "Scruple key copied", Toast.LENGTH_SHORT).show()
+                    }
+                    .padding(vertical = 10.dp)
+            ) {
+                Box(modifier = Modifier.width(24.dp), contentAlignment = Alignment.Center) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_scruple_logo),
+                        contentDescription = "Scruple",
+                        tint = Color.Unspecified,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Scruple · ${scruplePk.take(8)}…${scruplePk.takeLast(4)}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
@@ -2022,28 +2082,6 @@ private fun FollowerRow(
         )
         Spacer(Modifier.width(8.dp))
         FollowButton(isFollowing = isFollowing, onClick = onToggleFollow)
-    }
-}
-
-@Composable
-private fun FeedCrawlingMessage() {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 32.dp, vertical = 40.dp)
-    ) {
-        Text(
-            text = stringResource(R.string.profile_crawling_still),
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-        Text(
-            text = stringResource(R.string.profile_crawling_no_results),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }
 

@@ -7,8 +7,10 @@ import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
 import com.scroop.app.nostr.Nip10
 import com.scroop.app.nostr.Nip22
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.relay.OutboxRouter
+import com.scroop.app.relay.RelayConfig
 import com.scroop.app.relay.RelayPool
 import com.scroop.app.relay.RelayScoreBoard
 import com.scroop.app.repo.EventRepository
@@ -126,12 +128,13 @@ class HashtagFeedViewModel(app: Application) : AndroidViewModel(app) {
                             current.add(event)
                             current.sortByDescending { it.created_at }
                             _notes.value = current
+                            _isLoading.value = false
                         }
                     }
                     if (relayEvent.subscriptionId.startsWith(engagePrefix)) {
                         val e = relayEvent.event
                         when (e.kind) {
-                            6, 7, 1018, 9735 -> eventRepo.addEvent(e)
+                            6, 7, 1018, 9735, NipScrupleTips.KIND -> eventRepo.addEvent(e)
                             1, Nip22.KIND_COMMENT -> {
                                 val parentId = Nip10.getReplyTarget(e)
                                 if (parentId != null) eventRepo.addReplyCount(parentId, e.id)
@@ -142,16 +145,29 @@ class HashtagFeedViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
-            // Send REQs after collectors are active — use #t filter, not search query
+            // Send REQs after collectors are active — use standard #t filter on read + top relays
             val noteFilter = Filter(kinds = listOf(1), tTags = tags, limit = 100)
             val noteReq = ClientMessage.req(currentNoteSub, noteFilter)
             activeSubIds.add(currentNoteSub)
 
-            relayPool.sendToRelayOrEphemeral(SearchViewModel.DEFAULT_SEARCH_RELAY, noteReq)
+            relayPool.sendToReadRelays(noteReq)
+            val readUrls = relayPool.getReadRelayUrls().toSet()
+            val extraRelays = (relayScoreBoardRef?.getScoredRelays()?.take(5)?.map { it.url }.orEmpty() +
+                RelayConfig.DEFAULT_INDEXER_RELAYS)
+                .distinct()
+                .filter { it !in readUrls }
+            for (url in extraRelays) {
+                relayPool.sendToRelayOrEphemeral(url, noteReq)
+            }
 
-            // Wait for EOSE or timeout, then subscribe engagement
+            // Wait for EOSE or timeout, then give slower relays a brief window before subscribing engagement
             withTimeoutOrNull(5_000) {
                 relayPool.eoseSignals.first { it == currentNoteSub }
+            }
+            if (_notes.value.isEmpty()) {
+                delay(1_500)
+            } else {
+                delay(500)
             }
             _isLoading.value = false
 
@@ -182,13 +198,13 @@ class HashtagFeedViewModel(app: Application) : AndroidViewModel(app) {
             val safetyNet = relayScoreBoardRef?.getScoredRelays()?.take(5)?.map { it.url } ?: emptyList()
             router.subscribeEngagementByAuthors(engagePrefix, eventsByAuthor, activeSubIds, safetyNet)
         } else {
-            // Fallback: query search relay directly
+            // Fallback: query connected read relays directly
             val eventIds = notes.map { it.id }.distinct()
             eventIds.chunked(50).forEachIndexed { index, batch ->
                 val subId = if (index == 0) engagePrefix else "$engagePrefix-$index"
                 activeSubIds.add(subId)
-                val filter = Filter(kinds = listOf(1, Nip22.KIND_COMMENT, 5, 6, 7, 1018, 9735), eTags = batch, limit = 500)
-                relayPool.sendToRelayOrEphemeral(SearchViewModel.DEFAULT_SEARCH_RELAY, ClientMessage.req(subId, filter))
+                val filter = Filter(kinds = listOf(1, Nip22.KIND_COMMENT, 5, 6, 7, 1018, 9735, NipScrupleTips.KIND), eTags = batch, limit = 500)
+                relayPool.sendToReadRelays(ClientMessage.req(subId, filter))
             }
         }
     }

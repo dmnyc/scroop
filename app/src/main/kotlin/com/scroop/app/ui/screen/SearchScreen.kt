@@ -161,7 +161,7 @@ fun SearchScreen(
     LaunchedEffect(Unit) {
         try { focusRequester.requestFocus() } catch (_: IllegalStateException) {}
         // Seed search refs so debounced auto-search works before first manual search
-        viewModel.initSearchRefs(relayPool, eventRepo, muteRepo)
+        viewModel.initSearchRefs(relayPool, eventRepo, muteRepo, contactRepo)
     }
 
     Scaffold(
@@ -230,7 +230,7 @@ fun SearchScreen(
                             shape = RoundedCornerShape(50),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(
-                                onSearch = { viewModel.search(query, relayPool, eventRepo, muteRepo) }
+                                onSearch = { viewModel.search(query, relayPool, eventRepo, muteRepo, contactRepo) }
                             ),
                             modifier = Modifier
                                 .weight(1f)
@@ -260,7 +260,6 @@ fun SearchScreen(
                         searchRelays = searchRelays,
                         selectedOption = selectedRelayOption,
                         selectedRelayUrl = selectedRelayUrl,
-                        onSelectDefault = { viewModel.selectDefaultRelay() },
                         onSelectAllRelays = { viewModel.selectAllRelays() },
                         onSelectRelay = { viewModel.selectRelay(it) },
                         onAddRelay = { viewModel.addSearchRelay(it) },
@@ -272,7 +271,7 @@ fun SearchScreen(
                             authorFilter = authorFilter,
                             authorSearchResults = authorSearchResults,
                             isAuthorSearching = isAuthorSearching,
-                            onSearchAuthors = { viewModel.searchAuthors(it, relayPool, eventRepo) },
+                            onSearchAuthors = { viewModel.searchAuthors(it, relayPool, eventRepo, contactRepo) },
                             onSelectAuthor = { viewModel.setAuthorFilter(it) },
                             onClearAuthor = { viewModel.clearAuthorFilter() }
                         )
@@ -542,7 +541,6 @@ private fun RelaySelector(
     searchRelays: List<String>,
     selectedOption: RelayOption,
     selectedRelayUrl: String?,
-    onSelectDefault: () -> Unit,
     onSelectAllRelays: () -> Unit,
     onSelectRelay: (String) -> Unit,
     onAddRelay: (String) -> Boolean,
@@ -552,7 +550,6 @@ private fun RelaySelector(
     var showAddDialog by remember { mutableStateOf(false) }
 
     val displayText = when (selectedOption) {
-        RelayOption.DEFAULT -> SearchViewModel.DEFAULT_SEARCH_RELAY.removePrefix("wss://")
         RelayOption.ALL_RELAYS -> stringResource(R.string.tab_all_relays)
         RelayOption.INDIVIDUAL -> selectedRelayUrl?.removePrefix("wss://") ?: ""
     }
@@ -577,21 +574,21 @@ private fun RelaySelector(
             expanded = expanded,
             onDismissRequest = { expanded = false }
         ) {
-            // Default search relay
+            // All search relays option
             DropdownMenuItem(
-                text = { Text(SearchViewModel.DEFAULT_SEARCH_RELAY.removePrefix("wss://")) },
+                text = { Text(stringResource(R.string.tab_all_relays)) },
                 onClick = {
-                    onSelectDefault()
+                    onSelectAllRelays()
                     expanded = false
                 }
             )
 
-            if (searchRelays.isNotEmpty()) {
-                HorizontalDivider()
-            }
+            HorizontalDivider()
 
-            // User's search relays
-            searchRelays.forEach { url ->
+            val selectableRelays = searchRelays.ifEmpty { com.scroop.app.relay.RelayConfig.DEFAULT_SEARCH_RELAYS }
+            val canRemove = searchRelays.isNotEmpty()
+
+            selectableRelays.forEach { url ->
                 DropdownMenuItem(
                     text = {
                         Text(
@@ -600,7 +597,7 @@ private fun RelaySelector(
                             overflow = TextOverflow.Ellipsis
                         )
                     },
-                    trailingIcon = {
+                    trailingIcon = if (canRemove) {{
                         IconButton(
                             onClick = { onRemoveRelay(url) },
                             modifier = Modifier.size(24.dp)
@@ -611,24 +608,13 @@ private fun RelaySelector(
                                 modifier = Modifier.size(16.dp)
                             )
                         }
-                    },
+                    }} else null,
                     onClick = {
                         onSelectRelay(url)
                         expanded = false
                     }
                 )
             }
-
-            HorizontalDivider()
-
-            // All relays option
-            DropdownMenuItem(
-                text = { Text(stringResource(R.string.tab_all_relays)) },
-                onClick = {
-                    onSelectAllRelays()
-                    expanded = false
-                }
-            )
 
             HorizontalDivider()
 

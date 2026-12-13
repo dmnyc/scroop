@@ -119,7 +119,7 @@ class ZapSender(
         }
 
         val allExtraTags = buildList {
-            if (interfacePrefs.isClientTagEnabled()) add(listOf("client", "Dark Wisp"))
+            if (interfacePrefs.isClientTagEnabled()) add(listOf("client", "Scroop"))
             addAll(extraTags)
         }
 

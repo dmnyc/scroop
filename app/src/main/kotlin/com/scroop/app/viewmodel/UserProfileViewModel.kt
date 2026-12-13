@@ -10,6 +10,7 @@ import com.scroop.app.nostr.Nip02
 import com.scroop.app.nostr.Nip09
 import com.scroop.app.nostr.Nip10
 import com.scroop.app.nostr.Nip22
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.Nip51
 import com.scroop.app.nostr.Nip65
 import com.scroop.app.nostr.NipA3
@@ -44,14 +45,6 @@ enum class ProfileSortMode(val labelResId: Int) {
     REPOSTS(com.scroop.app.R.string.profile_sort_reposts),
     ZAPS(com.scroop.app.R.string.profile_sort_zaps),
     REPLIES(com.scroop.app.R.string.profile_sort_replies)
-}
-
-private fun ProfileSortMode.relaySlug() = when (this) {
-    ProfileSortMode.LIKES -> "likes"
-    ProfileSortMode.REPOSTS -> "reposts"
-    ProfileSortMode.ZAPS -> "zaps"
-    ProfileSortMode.REPLIES -> "replies"
-    ProfileSortMode.RECENCY -> error("No relay URL for recency")
 }
 
 class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
@@ -110,14 +103,8 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
     private val _sortedNotes = MutableStateFlow<List<NostrEvent>>(emptyList())
     val sortedNotes: StateFlow<List<NostrEvent>> = _sortedNotes
 
-    private val _sortedNotesLoading = MutableStateFlow(false)
-    val sortedNotesLoading: StateFlow<Boolean> = _sortedNotesLoading
-
     private val _sortedReplies = MutableStateFlow<List<NostrEvent>>(emptyList())
     val sortedReplies: StateFlow<List<NostrEvent>> = _sortedReplies
-
-    private val _sortedRepliesLoading = MutableStateFlow(false)
-    val sortedRepliesLoading: StateFlow<Boolean> = _sortedRepliesLoading
 
     private val _followers = MutableStateFlow<List<ProfileData>>(emptyList())
     val followers: StateFlow<List<ProfileData>> = _followers
@@ -148,12 +135,10 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
     private var extendedNetworkRepoRef: ExtendedNetworkRepository? = null
     private var isLoadingMoreNotes = false
     private var isLoadingMoreReplies = false
-    private var profileFeedNotesGen = 0
-    private var profileFeedRepliesGen = 0
     private var profileFollowersGen = 0
-    private var profileFeedNotesJob: Job? = null
-    private var profileFeedRepliesJob: Job? = null
     private var profileFollowersJob: Job? = null
+    private var resortJob: Job? = null
+    private val activeFollowerSubIds = mutableListOf<String>()
     // Track oldest event timestamps from the target user (kind 1/6) for pagination.
     // rootNotes contains repost inner events with different authors/timestamps,
     // so we track the user's own event timestamps separately.
@@ -201,9 +186,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
         _notesSortMode.value = ProfileSortMode.RECENCY
         _repliesSortMode.value = ProfileSortMode.RECENCY
         _sortedNotes.value = emptyList()
-        _sortedNotesLoading.value = false
         _sortedReplies.value = emptyList()
-        _sortedRepliesLoading.value = false
         _followers.value = emptyList()
         _followersLoading.value = false
         _galleryPosts.value = emptyList()
@@ -308,16 +291,19 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                 if (subscriptionId !in SUB_IDS && !subscriptionId.startsWith("followprofiles") && !subscriptionId.startsWith("user-engage") && subscriptionId != "userposts-more" && subscriptionId != "userreplies-more") return@collect
                 if (event.id in _deletedRepostEventIds) return@collect
 
-                // Route engagement events — reactions, zaps, reply counts
+                // Route engagement events — reactions, reposts, zaps, reply counts
                 if (subscriptionId.startsWith("user-engage")) {
                     when (event.kind) {
+                        6 -> eventRepo.addEvent(event)
                         7 -> eventRepo.addEvent(event)
                         9735 -> eventRepo.addEvent(event)
+                        NipScrupleTips.KIND -> eventRepo.addEvent(event)
                         1, Nip22.KIND_COMMENT -> {
                             val parentId = Nip10.getReplyTarget(event)
                             if (parentId != null) eventRepo.addReplyCount(parentId, event.id)
                         }
                     }
+                    scheduleResortIfNeeded()
                     return@collect
                 }
 
@@ -347,6 +333,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                                     current.add(event)
                                     current.sortByDescending { _repostSortTime[it.id] ?: it.created_at }
                                     _rootNotes.value = current
+                                    scheduleResortIfNeeded()
                                 }
                             } else {
                                 if (event.created_at < oldestReplyTimestamp) oldestReplyTimestamp = event.created_at
@@ -355,6 +342,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                                     current.add(event)
                                     current.sortByDescending { it.created_at }
                                     _replies.value = current
+                                    scheduleResortIfNeeded()
                                 }
                             }
                         }
@@ -366,6 +354,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                                 current.add(event)
                                 current.sortByDescending { _repostSortTime[it.id] ?: it.created_at }
                                 _rootNotes.value = current
+                                scheduleResortIfNeeded()
                             }
                         }
                         20, 21, 22 -> {
@@ -384,6 +373,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                                 current.add(event)
                                 current.sortByDescending { _repostSortTime[it.id] ?: it.created_at }
                                 _rootNotes.value = current
+                                scheduleResortIfNeeded()
                             }
                         }
                         5 -> {
@@ -428,8 +418,12 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                             if (rootsChanged) {
                                 currentRoots.sortByDescending { _repostSortTime[it.id] ?: it.created_at }
                                 _rootNotes.value = currentRoots
+                                recomputeSortedNotes()
                             }
-                            if (repliesChanged) _replies.value = currentReplies
+                            if (repliesChanged) {
+                                _replies.value = currentReplies
+                                recomputeSortedReplies()
+                            }
                         }
                         6 -> {
                             if (event.id in _deletedRepostEventIds) return@collect
@@ -452,6 +446,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                                     current.add(inner)
                                     current.sortByDescending { _repostSortTime[it.id] ?: it.created_at }
                                     _rootNotes.value = current
+                                    scheduleResortIfNeeded()
                                 } catch (_: Exception) {}
                             }
                         }
@@ -534,9 +529,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
         activeEngagementSubIds.clear()
 
         val eventIds = (_rootNotes.value.map { it.id } +
-            _replies.value.map { it.id } +
-            _sortedNotes.value.map { it.id } +
-            _sortedReplies.value.map { it.id }).distinct()
+            _replies.value.map { it.id }).distinct()
         if (eventIds.isEmpty()) return
 
         // All events belong to targetPubkey — route to their inbox relays
@@ -552,7 +545,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
                 val filters = listOf(
                     Filter(kinds = listOf(7), eTags = batch),
                     Filter(kinds = listOf(6), eTags = batch),
-                    Filter(kinds = listOf(9735), eTags = batch),
+                    Filter(kinds = listOf(9735, NipScrupleTips.KIND), eTags = batch),
                     Filter(kinds = listOf(1, Nip22.KIND_COMMENT), eTags = batch)
                 )
                 relayPool.sendToReadRelays(ClientMessage.req(subId, filters))
@@ -565,7 +558,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
             val filters = listOf(
                 Filter(kinds = listOf(7), eTags = batch),
                 Filter(kinds = listOf(6), eTags = batch),
-                Filter(kinds = listOf(9735), eTags = batch),
+                Filter(kinds = listOf(9735, NipScrupleTips.KIND), eTags = batch),
                 Filter(kinds = listOf(1, Nip22.KIND_COMMENT), eTags = batch)
             )
             for (url in topRelayUrls) {
@@ -588,10 +581,12 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
             relayPool.closeOnAllRelays(subId)
         }
         activeEngagementSubIds.clear()
-        profileFeedNotesJob?.cancel()
-        profileFeedNotesJob = null
-        profileFeedRepliesJob?.cancel()
-        profileFeedRepliesJob = null
+        for (subId in activeFollowerSubIds) {
+            relayPool.closeOnAllRelays(subId)
+        }
+        activeFollowerSubIds.clear()
+        resortJob?.cancel()
+        resortJob = null
         profileFollowersJob?.cancel()
         profileFollowersJob = null
     }
@@ -625,6 +620,8 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
             }
             pool.closeOnAllRelays("userposts-more")
             isLoadingMoreNotes = false
+            subscribeEngagementForProfile(pool)
+            recomputeSortedNotes()
         }
     }
 
@@ -652,32 +649,81 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
             }
             pool.closeOnAllRelays("userreplies-more")
             isLoadingMoreReplies = false
+            subscribeEngagementForProfile(pool)
+            recomputeSortedReplies()
         }
     }
 
     fun setNotesSortMode(mode: ProfileSortMode) {
         _notesSortMode.value = mode
         if (mode == ProfileSortMode.RECENCY) {
-            profileFeedNotesJob?.cancel()
-            profileFeedNotesJob = null
             _sortedNotes.value = emptyList()
-            _sortedNotesLoading.value = false
         } else {
-            val url = "wss://feeds.nostrarchives.com/profiles/root/${mode.relaySlug()}"
-            subscribeProfileRelayFeed(url, isReplies = false)
+            recomputeSortedNotes()
+            if (activeEngagementSubIds.isEmpty()) {
+                relayPoolRef?.let { subscribeEngagementForProfile(it) }
+            }
         }
     }
 
     fun setRepliesSortMode(mode: ProfileSortMode) {
         _repliesSortMode.value = mode
         if (mode == ProfileSortMode.RECENCY) {
-            profileFeedRepliesJob?.cancel()
-            profileFeedRepliesJob = null
             _sortedReplies.value = emptyList()
-            _sortedRepliesLoading.value = false
         } else {
-            val url = "wss://feeds.nostrarchives.com/profiles/replies/${mode.relaySlug()}"
-            subscribeProfileRelayFeed(url, isReplies = true)
+            recomputeSortedReplies()
+            if (activeEngagementSubIds.isEmpty()) {
+                relayPoolRef?.let { subscribeEngagementForProfile(it) }
+            }
+        }
+    }
+
+    private fun scheduleResortIfNeeded() {
+        if (_notesSortMode.value == ProfileSortMode.RECENCY && _repliesSortMode.value == ProfileSortMode.RECENCY) return
+        resortJob?.cancel()
+        resortJob = viewModelScope.launch {
+            delay(350)
+            recomputeSortedNotes()
+            recomputeSortedReplies()
+        }
+    }
+
+    private fun recomputeSortedNotes() {
+        val mode = _notesSortMode.value
+        if (mode == ProfileSortMode.RECENCY) return
+        _sortedNotes.value = sortEvents(_rootNotes.value, mode, eventRepoRef)
+    }
+
+    private fun recomputeSortedReplies() {
+        val mode = _repliesSortMode.value
+        if (mode == ProfileSortMode.RECENCY) return
+        _sortedReplies.value = sortEvents(_replies.value, mode, eventRepoRef)
+    }
+
+    private fun sortEvents(
+        events: List<NostrEvent>,
+        mode: ProfileSortMode,
+        repo: EventRepository?
+    ): List<NostrEvent> {
+        if (repo == null || mode == ProfileSortMode.RECENCY) return events
+        return when (mode) {
+            ProfileSortMode.RECENCY -> events
+            ProfileSortMode.LIKES -> events.sortedWith(
+                compareByDescending<NostrEvent> { repo.getReactionCount(it.id) }
+                    .thenByDescending { it.created_at }
+            )
+            ProfileSortMode.REPOSTS -> events.sortedWith(
+                compareByDescending<NostrEvent> { repo.getRepostCount(it.id) }
+                    .thenByDescending { it.created_at }
+            )
+            ProfileSortMode.ZAPS -> events.sortedWith(
+                compareByDescending<NostrEvent> { repo.getZapSats(it.id) }
+                    .thenByDescending { it.created_at }
+            )
+            ProfileSortMode.REPLIES -> events.sortedWith(
+                compareByDescending<NostrEvent> { repo.getReplyCount(it.id) }
+                    .thenByDescending { it.created_at }
+            )
         }
     }
 
@@ -686,134 +732,136 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
         if (_followersLoading.value && _followers.value.isNotEmpty()) return
 
         profileFollowersJob?.cancel()
-        _followers.value = emptyList()
-        _followersLoading.value = true
+        for (subId in activeFollowerSubIds) pool.closeOnAllRelays(subId)
+        activeFollowerSubIds.clear()
 
         val pubkey = targetPubkey
         profileFollowersGen++
         val gen = profileFollowersGen
         val subId = "profile-followers-$gen"
+        activeFollowerSubIds.add(subId)
+
+        // Seed immediately from local social graph (known followers in network)
+        val seenPubkeys = LinkedHashSet<String>()
+        val initialProfiles = mutableListOf<ProfileData>()
+        for (pk in extendedNetworkRepoRef?.getFollowedBy(pubkey).orEmpty()) {
+            if (seenPubkeys.add(pk)) {
+                initialProfiles.add(eventRepoRef?.getProfileData(pk) ?: stubProfile(pk))
+            }
+        }
+        _followers.value = initialProfiles
+        _followersLoading.value = true
 
         profileFollowersJob = viewModelScope.launch {
-            val filter = Filter(kinds = listOf(0), authors = listOf(pubkey), limit = 500)
-            var connected = false
-            val url = "wss://feeds.nostrarchives.com/profiles/followers"
-            for (attempt in 0..2) {
-                if (profileFollowersGen != gen) { _followersLoading.value = false; return@launch }
-                if (attempt > 0) { pool.disconnectRelay(url); delay(1500L) }
-                pool.sendToRelayOrEphemeral(url, ClientMessage.req(subId, filter), skipBadCheck = true)
-                val deadline = System.currentTimeMillis() + 5_000
-                while (System.currentTimeMillis() < deadline) {
-                    if (profileFollowersGen != gen) { _followersLoading.value = false; return@launch }
-                    if (pool.isRelayConnected(url)) { connected = true; break }
-                    delay(200)
-                }
-                if (connected) break
-            }
-            if (!connected) { _followersLoading.value = false; return@launch }
+            val filter = Filter(kinds = listOf(3), pTags = listOf(pubkey), limit = 500)
+            val reqMsg = ClientMessage.req(subId, filter)
 
-            val seenPubkeys = mutableSetOf<String>()
             val collectJob = launch {
                 pool.relayEvents.collect { (event, _, subscriptionId) ->
                     if (subscriptionId != subId) return@collect
                     if (profileFollowersGen != gen) return@collect
-                    if (event.kind == 0 && seenPubkeys.add(event.pubkey)) {
-                        eventRepoRef?.cacheEvent(event)
-                        val profileData = ProfileData.fromEvent(event) ?: return@collect
-                        val current = _followers.value.toMutableList()
-                        current.add(profileData)
-                        _followers.value = current
+                    if (event.kind == 3 &&
+                        event.tags.any { it.size >= 2 && it[0] == "p" && it[1] == pubkey } &&
+                        seenPubkeys.add(event.pubkey)
+                    ) {
+                        val profileData = eventRepoRef?.getProfileData(event.pubkey)
+                            ?: stubProfile(event.pubkey)
+                        _followers.value = _followers.value + profileData
                     }
                 }
             }
 
-            val sm = subManagerRef
-            if (sm != null) sm.awaitEoseCount(subId, 1)
-            else withTimeoutOrNull(15_000) { pool.eoseSignals.first { it == subId } }
+            pool.sendToReadRelays(reqMsg)
+            val readUrls = pool.getReadRelayUrls().toSet()
+            val extraRelays = (topRelayUrls + RelayConfig.DEFAULT_INDEXER_RELAYS)
+                .distinct()
+                .filter { it !in readUrls }
+            for (url in extraRelays) {
+                pool.sendToRelayOrEphemeral(url, reqMsg)
+            }
+
+            // Wait for up to 3 relays to EOSE or timeout
+            var eoseCount = 0
+            val targetEose = (readUrls.size + extraRelays.size).coerceIn(1, 3)
+            withTimeoutOrNull(6_000) {
+                pool.eoseSignals.first { id ->
+                    if (id == subId) eoseCount++
+                    eoseCount >= targetEose
+                }
+            }
+            delay(500)
             collectJob.cancel()
             pool.closeOnAllRelays(subId)
+            activeFollowerSubIds.remove(subId)
             _followersLoading.value = false
-        }
-    }
 
-    private fun subscribeProfileRelayFeed(url: String, isReplies: Boolean) {
-        val pool = relayPoolRef ?: return
-        if (isReplies) {
-            profileFeedRepliesGen++
-            val gen = profileFeedRepliesGen
-            val subId = "profile-feed-replies-$gen"
-            profileFeedRepliesJob?.cancel()
-            _sortedReplies.value = emptyList()
-            _sortedRepliesLoading.value = true
-            profileFeedRepliesJob = viewModelScope.launch { runProfileFeedSub(pool, url, subId, gen, isReplies = true) }
-        } else {
-            profileFeedNotesGen++
-            val gen = profileFeedNotesGen
-            val subId = "profile-feed-notes-$gen"
-            profileFeedNotesJob?.cancel()
-            _sortedNotes.value = emptyList()
-            _sortedNotesLoading.value = true
-            profileFeedNotesJob = viewModelScope.launch { runProfileFeedSub(pool, url, subId, gen, isReplies = false) }
-        }
-    }
+            if (profileFollowersGen != gen) return@launch
 
-    private suspend fun runProfileFeedSub(pool: RelayPool, url: String, subId: String, gen: Int, isReplies: Boolean) {
-        val genCheck = { if (isReplies) profileFeedRepliesGen == gen else profileFeedNotesGen == gen }
-        val setLoading = { v: Boolean -> if (isReplies) _sortedRepliesLoading.value = v else _sortedNotesLoading.value = v }
-        val pubkey = targetPubkey
-        val filter = if (isReplies) Filter(kinds = listOf(1, Nip22.KIND_COMMENT), authors = listOf(pubkey), limit = 100)
-        else Filter(kinds = listOf(1), authors = listOf(pubkey), limit = 100)
+            // Batch-fetch kind-0 metadata for any discovered followers not yet cached
+            val missingProfilePubkeys = seenPubkeys.filter { eventRepoRef?.getProfileData(it) == null }
+            if (missingProfilePubkeys.isEmpty()) return@launch
 
-        var connected = false
-        for (attempt in 0..2) {
-            if (!genCheck()) { setLoading(false); return }
-            if (attempt > 0) { pool.disconnectRelay(url); delay(1500L) }
-            pool.sendToRelayOrEphemeral(url, ClientMessage.req(subId, filter), skipBadCheck = true)
-            val deadline = System.currentTimeMillis() + 5_000
-            while (System.currentTimeMillis() < deadline) {
-                if (!genCheck()) { setLoading(false); return }
-                if (pool.isRelayConnected(url)) { connected = true; break }
-                delay(200)
-            }
-            if (connected) break
-        }
-        if (!connected) { setLoading(false); return }
-
-        val seenIds = mutableSetOf<String>()
-        val collectJob = viewModelScope.launch {
-            pool.relayEvents.collect { (event, _, subscriptionId) ->
-                if (subscriptionId != subId) return@collect
-                if (!genCheck()) return@collect
-                if ((event.kind == 1 || (isReplies && event.kind == Nip22.KIND_COMMENT)) && seenIds.add(event.id)) {
-                    eventRepoRef?.cacheEvent(event)
-                    if (isReplies) {
-                        val current = _sortedReplies.value.toMutableList()
-                        current.add(event)
-                        _sortedReplies.value = current
-                    } else {
-                        val current = _sortedNotes.value.toMutableList()
-                        current.add(event)
-                        _sortedNotes.value = current
+            val profileSubPrefix = "profile-follower-meta-$gen-"
+            val profileSubIds = mutableListOf<String>()
+            val profileCollectJob = launch {
+                pool.relayEvents.collect { (event, _, subscriptionId) ->
+                    if (!subscriptionId.startsWith(profileSubPrefix)) return@collect
+                    if (profileFollowersGen != gen) return@collect
+                    if (event.kind == 0 && event.pubkey in seenPubkeys) {
+                        eventRepoRef?.cacheEvent(event)
+                        val updated = ProfileData.fromEvent(event) ?: return@collect
+                        val current = _followers.value
+                        val idx = current.indexOfFirst { it.pubkey == event.pubkey }
+                        if (idx >= 0) {
+                            val mutable = current.toMutableList()
+                            mutable[idx] = updated
+                            _followers.value = mutable
+                        }
                     }
                 }
             }
-        }
 
-        // After 5 seconds with no events, stop showing the spinner so the empty message appears
-        val timeoutJob = viewModelScope.launch {
-            delay(5_000)
-            if (genCheck()) setLoading(false)
-        }
+            missingProfilePubkeys.chunked(50).forEachIndexed { index, batch ->
+                val metaSubId = "$profileSubPrefix$index"
+                profileSubIds.add(metaSubId)
+                activeFollowerSubIds.add(metaSubId)
+                val metaReq = ClientMessage.req(
+                    metaSubId,
+                    Filter(kinds = listOf(0), authors = batch, limit = batch.size)
+                )
+                pool.sendToAll(metaReq)
+                for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
+                    if (url !in readUrls) pool.sendToRelayOrEphemeral(url, metaReq)
+                }
+            }
 
-        val sm = subManagerRef
-        if (sm != null) sm.awaitEoseCount(subId, 1)
-        else withTimeoutOrNull(15_000) { pool.eoseSignals.first { it == subId } }
-        collectJob.cancel()
-        timeoutJob.cancel()
-        setLoading(false)
-        pool.closeOnAllRelays(subId)
-        subscribeEngagementForProfile(pool)
+            withTimeoutOrNull(8_000) {
+                var metaEose = 0
+                pool.eoseSignals.first { id ->
+                    if (id in profileSubIds) metaEose++
+                    metaEose >= profileSubIds.size
+                }
+            }
+            delay(500)
+            profileCollectJob.cancel()
+            for (metaSubId in profileSubIds) {
+                pool.closeOnAllRelays(metaSubId)
+                activeFollowerSubIds.remove(metaSubId)
+            }
+        }
     }
+
+    private fun stubProfile(pubkey: String) = ProfileData(
+        pubkey = pubkey,
+        name = null,
+        displayName = null,
+        about = null,
+        picture = null,
+        banner = null,
+        nip05 = null,
+        lud16 = null,
+        updatedAt = 0L
+    )
 
     fun toggleFollow(
         contactRepo: ContactRepository,

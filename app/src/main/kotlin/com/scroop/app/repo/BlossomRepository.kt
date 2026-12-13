@@ -2,6 +2,7 @@ package com.scroop.app.repo
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import com.scroop.app.nostr.Blossom
 import com.scroop.app.nostr.EncryptedMedia
 import com.scroop.app.nostr.NostrEvent
@@ -113,6 +114,12 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
             } else url
         }
         val candidates = (serverList + Blossom.DEFAULT_SERVER).distinct()
+        Log.i(
+            "Blossom",
+            "upload ${fileBytes.size}B $mimeType sha=$sha256Hex " +
+                "signer=${signer?.pubkeyHex?.take(16) ?: keyRepo.getPubkeyHex()?.take(16)} " +
+                "servers=$candidates"
+        )
 
         var lastException: Exception? = null
         for (server in candidates) {
@@ -135,14 +142,19 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
         getUploadAuthHeader: suspend () -> String
     ): String {
         // BUD-05 uses a distinct kind 24242 action (t=media) from BUD-02 (t=upload).
-        // If the server does not implement /media, fall back to /upload with its own token.
+        // If the server does not implement /media, fall back to /upload with its own
+        // token. Servers disagree on how to signal that: spec-clean ones answer
+        // 404/405/501, but e.g. blossom.primal.net rejects the unknown `media` action
+        // with 401 "invalid action in auth event" and relay.utxo.one with 403 — so
+        // those codes also count as "no /media here". A genuinely bad key still fails
+        // on the /upload retry, which uses its own t=upload token.
         val mediaUrl = server.trimEnd('/') + "/media"
         val mediaResult = uploadToEndpoint(
             mediaUrl,
             body,
             mediaAuthHeader,
             mimeType,
-            unsupportedStatusCodes = setOf(404, 405, 501)
+            unsupportedStatusCodes = setOf(401, 403, 404, 405, 501)
         )
         if (mediaResult != null) return mediaResult
 
@@ -177,7 +189,13 @@ class BlossomRepository(private val context: Context, pubkeyHex: String? = null)
                         ?: throw Exception("No url in response")
                 }
                 response.code in unsupportedStatusCodes -> null
-                else -> throw Exception("Upload failed: ${response.code} ${response.message}")
+                else -> {
+                    // Surface the server's own reason (BUD-01 4xx bodies explain the
+                    // rejection: bad signature, expired auth, oversized file, …).
+                    val reason = runCatching { response.body?.string()?.take(300) }.getOrNull()
+                    Log.w("Blossom", "Upload rejected $url -> ${response.code} ${response.message} body=$reason")
+                    throw Exception("Upload failed: ${response.code} ${response.message}")
+                }
             }
         }
     }

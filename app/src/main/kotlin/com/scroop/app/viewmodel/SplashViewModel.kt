@@ -17,8 +17,6 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
@@ -27,18 +25,12 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 
-data class LiveMetrics(val online: Int, val notes: Int)
-
 class SplashViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _profilePictures = MutableStateFlow<List<String>>(emptyList())
     val profilePictures: StateFlow<List<String>> = _profilePictures
 
-    private val _liveMetrics = MutableStateFlow<LiveMetrics?>(null)
-    val liveMetrics: StateFlow<LiveMetrics?> = _liveMetrics
-
     private var fetchJob: Job? = null
-    private var metricsJob: Job? = null
     private var okHttpClient: OkHttpClient? = null
 
     companion object {
@@ -51,9 +43,9 @@ class SplashViewModel(app: Application) : AndroidViewModel(app) {
         startNetworkJobs()
 
         // The splash screen is where a pre-login Tor toggle happens: rerun the
-        // collage fetch and metrics socket when Tor finishes bootstrapping (On)
-        // or is turned off, so they recover on the new route. The factory has
-        // already killed the previous client's connections at that point.
+        // collage fetch when Tor finishes bootstrapping (On) or is turned off,
+        // so it recovers on the new route. The factory has already killed the
+        // previous client's connections at that point.
         viewModelScope.launch {
             TorManager.state
                 .filter { it is TorManager.State.On || it is TorManager.State.Off }
@@ -61,7 +53,6 @@ class SplashViewModel(app: Application) : AndroidViewModel(app) {
                 .drop(1)
                 .collect {
                     fetchJob?.cancel()
-                    metricsJob?.cancel()
                     startNetworkJobs()
                 }
         }
@@ -73,9 +64,6 @@ class SplashViewModel(app: Application) : AndroidViewModel(app) {
 
         fetchJob = viewModelScope.launch(Dispatchers.IO) {
             fetchProfilePictures(client)
-        }
-        metricsJob = viewModelScope.launch(Dispatchers.IO) {
-            connectLiveMetrics(client)
         }
     }
 
@@ -163,27 +151,8 @@ class SplashViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun connectLiveMetrics(client: OkHttpClient) {
-        val req = Request.Builder()
-            .url("wss://api.nostrarchives.com/v1/ws/live-metrics")
-            .build()
-        client.newWebSocket(req, object : WebSocketListener() {
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                try {
-                    val obj = json.parseToJsonElement(text) as? JsonObject ?: return
-                    val online = obj["online"]?.jsonPrimitive?.intOrNull ?: return
-                    val notes = obj["notes"]?.jsonPrimitive?.intOrNull ?: return
-                    _liveMetrics.value = LiveMetrics(online = online, notes = notes)
-                } catch (_: Exception) {}
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {}
-        })
-    }
-
     override fun onCleared() {
         fetchJob?.cancel()
-        metricsJob?.cancel()
         okHttpClient?.let {
             it.dispatcher.cancelAll()
             it.connectionPool.evictAll()

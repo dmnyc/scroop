@@ -56,7 +56,6 @@ import com.scroop.app.ui.component.BottomTab
 import com.scroop.app.ui.component.WispBottomBar
 import com.scroop.app.ui.component.ZapDialog
 import com.scroop.app.ui.component.LocalScrupleTipUi
-import com.scroop.app.ui.component.WheatTipAnimation
 import com.scroop.app.ui.component.pendingEmojiReactCallback
 import com.scroop.app.ui.component.AuthApprovalDialog
 import com.scroop.app.ui.screen.BlossomServersScreen
@@ -514,17 +513,16 @@ fun WispNavHost(
         }
     }
 
-    // Scruple Tips: ambient handle for ZapDialog's tip-mode swap, plus the
-    // wheat-grow animation on send and toasts for claims/errors.
+    // Scruple Tips: ambient handle for ZapDialog's tip-mode swap and per-note
+    // pulse/burst animations, plus haptics and toasts for claims/errors.
     val scrupleTipUi = remember {
         com.scroop.app.ui.component.ScrupleTipUi(feedViewModel.scrupleTips) {
             feedViewModel.scrupleRepo.isConnected.value
         }
     }
-    var wheatTipLabel by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
-        feedViewModel.scrupleTips.tipSent.collect { success ->
-            wheatTipLabel = com.scroop.app.repo.scruple.formatGrainsXsl(success.amountGrains)
+        feedViewModel.scrupleTips.tipSent.collect {
+            HapticHelper.zapBuzz()
         }
     }
     LaunchedEffect(Unit) {
@@ -536,7 +534,7 @@ fun WispNavHost(
         feedViewModel.scrupleTipReceiver.claimed.collect { claimed ->
             android.widget.Toast.makeText(
                 context,
-                "Received a ${com.scroop.app.repo.scruple.formatGrainsXsl(claimed.amountGrains)} tip",
+                "Received a ${com.scroop.app.repo.scruple.formatGrains(claimed.amountGrains)} tip",
                 android.widget.Toast.LENGTH_LONG
             ).show()
             walletViewModel.refreshState()
@@ -929,6 +927,9 @@ fun WispNavHost(
                 // than a bogus "0".
                 walletConfigured = walletViewModel.walletMode.collectAsState().value != com.scroop.app.repo.WalletMode.NONE,
                 walletBalanceMsats = (walletViewModel.walletState.collectAsState().value as? com.scroop.app.viewmodel.WalletState.Connected)?.balanceMsats,
+                isScrupleWallet = walletViewModel.walletMode.collectAsState().value == com.scroop.app.repo.WalletMode.SCRUPLE,
+                scrupleBalanceGrains = feedViewModel.scrupleRepo.snapshot.collectAsState().value?.totalUnspent?.value
+                    ?: (walletViewModel.walletState.collectAsState().value as? com.scroop.app.viewmodel.WalletState.ConnectedScruple)?.balanceGrains,
                 onWalletRefresh = { walletViewModel.refreshState() },
                 onLogout = {
                     var hasRemaining = false
@@ -1084,7 +1085,6 @@ fun WispNavHost(
         composable(Routes.DRAFTS) {
             LaunchedEffect(Unit) {
                 draftsViewModel.loadDrafts(feedViewModel.relayPool, activeSigner, feedViewModel.deletedEventsRepo)
-                draftsViewModel.loadScheduledPosts(feedViewModel.relayPool, activeSigner)
             }
             val profileVersion by feedViewModel.eventRepo.profileVersion.collectAsState()
             val userPubkey = feedViewModel.getUserPubkey()
@@ -1126,9 +1126,6 @@ fun WispNavHost(
                 },
                 onDeleteDraft = { dTag ->
                     draftsViewModel.deleteDraft(dTag, feedViewModel.relayPool, activeSigner, feedViewModel.deletedEventsRepo)
-                },
-                onDeleteScheduled = { eventId ->
-                    draftsViewModel.deleteScheduledPost(eventId, feedViewModel.relayPool, activeSigner)
                 },
                 userProfile = userProfile
             )
@@ -3449,7 +3446,7 @@ fun WispNavHost(
                         val hint = feedViewModel.outboxRouter?.getRelayHint(replyToEvent.pubkey) ?: ""
                         val tags = com.scroop.app.nostr.Nip10.buildReplyTags(replyToEvent, hint) +
                             com.scroop.app.nostr.Nip30.buildEmojiTagsForContent(content, notifResolvedEmojis) +
-                            if (notifInterfacePrefs.isClientTagEnabled()) listOf(listOf("client", "Dark Wisp")) else emptyList()
+                            if (notifInterfacePrefs.isClientTagEnabled()) listOf(listOf("client", "Scroop")) else emptyList()
 
                         // If the parent is a private reply we received, keep the thread encrypted
                         // by gift-wrapping this reply too. Otherwise fall through to the public path.
@@ -3664,15 +3661,6 @@ fun WispNavHost(
             .padding(bottom = 16.dp)
     )
     NsecPasteWarningOverlay()
-
-    // --- Scruple Tips: send animation + receive feedback ---------------------
-    if (wheatTipLabel != null) {
-        WheatTipAnimation(
-            amountLabel = wheatTipLabel,
-            onFinished = { wheatTipLabel = null },
-            modifier = Modifier.matchParentSize()
-        )
-    }
     } // CompositionLocalProvider(LocalScrupleTipUi)
     } // Box
 

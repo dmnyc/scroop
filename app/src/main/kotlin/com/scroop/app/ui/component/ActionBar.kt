@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.scroop.app.R
 import com.scroop.app.repo.FiatPreferences
+import com.scroop.app.repo.scruple.formatGrainsShort
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.ui.util.AmountFormatter
 import androidx.compose.runtime.collectAsState
@@ -63,6 +64,8 @@ import androidx.compose.ui.graphics.drawscope.translate
 import coil3.compose.AsyncImage
 import com.scroop.app.nostr.Nip30
 import androidx.compose.ui.platform.LocalDensity
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.sin
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -92,6 +95,10 @@ fun ActionBar(
     isPrivate: Boolean = false,
     zapEnabled: Boolean = true,
     onZapDisabledTap: () -> Unit = {},
+    isScrupleTip: Boolean = false,
+    scrupleTargetId: String? = null,
+    scrupleTipGrains: Long = 0,
+    hasUserScrupleTipped: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -99,6 +106,18 @@ fun ActionBar(
     val fiatMode = com.scroop.app.ui.util.isFiatMode()
     var showEmojiPicker by remember { mutableStateOf(false) }
     var showRepostMenu by remember { mutableStateOf(false) }
+
+    val scrupleTipUi = LocalScrupleTipUi.current
+    val isScrupleTipInProgress by remember(scrupleTipUi, scrupleTargetId) {
+        if (scrupleTipUi != null && scrupleTargetId != null) {
+            scrupleTipUi.manager.tipInProgress.map { scrupleTargetId in it }.distinctUntilChanged()
+        } else null
+    }?.collectAsState(initial = false) ?: remember { mutableStateOf(false) }
+    val isScrupleTipAnimating by remember(scrupleTipUi, scrupleTargetId) {
+        if (scrupleTipUi != null && scrupleTargetId != null) {
+            scrupleTipUi.manager.tipAnimating.map { scrupleTargetId in it }.distinctUntilChanged()
+        } else null
+    }?.collectAsState(initial = false) ?: remember { mutableStateOf(false) }
 
     Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onReply) {
@@ -213,8 +232,10 @@ fun ActionBar(
             }
         }
         Spacer(Modifier.width(8.dp))
+        val effectiveZapInProgress = isZapInProgress || isScrupleTipInProgress
+        val scrupleAccent = scrupleAccentColor()
         Box {
-            val zapClickable = !isZapInProgress
+            val zapClickable = !effectiveZapInProgress
             // combinedClickable lets the zap glyph distinguish tap
             // (open composer) from long-press (fire instant zap when
             // enabled). Pin a fired-flag so the tap handler doesn't
@@ -239,7 +260,7 @@ fun ActionBar(
                                 onZapDisabledTap()
                             }
                         },
-                        onLongClick = if (zapEnabled && onZapLongPress != null) {
+                        onLongClick = if (zapEnabled && !isScrupleTip && onZapLongPress != null) {
                             {
                                 longPressFired.value = true
                                 // Confirms the long-press registered before
@@ -257,8 +278,22 @@ fun ActionBar(
                     hasUserZapped -> WispThemeColors.zapColor
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
-                if (isZapInProgress) {
+                val scrupleTint = when {
+                    !zapEnabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                    hasUserScrupleTipped || isScrupleTipAnimating -> scrupleAccent
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                if (isScrupleTipInProgress) {
+                    ScruplePulseAnimation(modifier = Modifier.size(width = 18.dp, height = 22.dp))
+                } else if (isZapInProgress) {
                     LightningAnimation(modifier = Modifier.size(width = 14.dp, height = 22.dp))
+                } else if (isScrupleTip) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_scruple_symbol),
+                        contentDescription = stringResource(R.string.cd_scruple_tip),
+                        tint = scrupleTint,
+                        modifier = Modifier.size(21.dp)
+                    )
                 } else if (fiatMode) {
                     Icon(
                         painter = painterResource(R.drawable.ic_coin_stack),
@@ -282,7 +317,7 @@ fun ActionBar(
                     )
                 }
             }
-            // Lightning burst — zero layout footprint, draws above the icon
+            // Lightning / Scruple burst — zero layout footprint, draws above the icon
             Box(
                 modifier = Modifier
                     .matchParentSize()
@@ -292,9 +327,22 @@ fun ActionBar(
                     isActive = isZapAnimating,
                     modifier = Modifier.size(160.dp)
                 )
+                ScrupleBurstEffect(
+                    isActive = isScrupleTipAnimating,
+                    modifier = Modifier.size(160.dp)
+                )
             }
         }
-        if (!isZapInProgress && zapSats > 0) {
+        val showScrupleCount = !effectiveZapInProgress && scrupleTipGrains > 0L && (isScrupleTip || zapSats == 0L)
+        if (showScrupleCount) {
+            Text(
+                text = formatGrainsShort(scrupleTipGrains),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (hasUserScrupleTipped || isScrupleTipAnimating) scrupleAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        } else if (!effectiveZapInProgress && zapSats > 0) {
             val context = LocalContext.current
             val fiatPrefs = remember { FiatPreferences.get(context) }
             fiatPrefs.fiatMode.collectAsState().value

@@ -10,6 +10,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -17,6 +18,7 @@ import money.scruple.ecash.FederationInfo
 import money.scruple.ecash.Grains
 import money.scruple.ecash.MeltSpeed
 import money.scruple.ecash.MeltSubmission
+import money.scruple.ecash.MintProgress
 import money.scruple.ecash.MintQuote
 import money.scruple.ecash.OpenOrCreateResult
 import money.scruple.ecash.ReceiveReceipt
@@ -33,11 +35,36 @@ import money.scruple.ecash.android.ScrupleAndroidWallet
 /** 1 XSL = 100,000,000 grains (the federation's default unit scale). */
 const val GRAINS_PER_XSL = 100_000_000L
 
-/** Format a grain amount as a compact XSL string, e.g. 150000000 -> "1.50 XSL". */
-fun formatGrainsXsl(grains: Long): String {
-    val whole = grains / GRAINS_PER_XSL
-    val frac = ((grains % GRAINS_PER_XSL) + GRAINS_PER_XSL / 200) / (GRAINS_PER_XSL / 100)
-    return if (frac == 0L) "$whole XSL" else "%d.%02d XSL".format(whole, frac)
+/**
+ * Format a grain amount for display with thousands separators, e.g.
+ * 1000000 -> "1,000,000 grains". Scroop shows raw grains rather than XSL
+ * decimals: testnet amounts are tiny fractions of an XSL and read far
+ * better as whole grains.
+ */
+fun formatGrains(grains: Long): String =
+    "%,d".format(grains) + if (grains == 1L) " grain" else " grains"
+
+/**
+ * Compact grain count for note action bars, e.g. 500 -> "500 gr",
+ * 1_000 -> "1k gr", 1_500 -> "1.5k gr", 100_000 -> "100k gr", 1_000_000 -> "1M gr".
+ */
+fun formatGrainsShort(grains: Long): String {
+    val compact = when {
+        grains >= 1_000_000_000L -> formatCompactScaled(grains / 1_000_000_000.0, "B")
+        grains >= 1_000_000L -> formatCompactScaled(grains / 1_000_000.0, "M")
+        grains >= 1_000L -> formatCompactScaled(grains / 1_000.0, "k")
+        else -> grains.toString()
+    }
+    return "$compact gr"
+}
+
+private fun formatCompactScaled(scaled: Double, suffix: String): String {
+    val rounded = kotlin.math.round(scaled * 10.0) / 10.0
+    return if (rounded % 1.0 == 0.0) {
+        "${rounded.toLong()}$suffix"
+    } else {
+        String.format(java.util.Locale.US, "%.1f%s", rounded, suffix)
+    }
 }
 
 /**
@@ -77,6 +104,9 @@ class ScrupleRepository(
     private val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var snapshotJob: Job? = null
 
+    /** Quote ids already recorded as deposits, so a re-watched flow doesn't double-log. */
+    private val mintedRecorded = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
     @Volatile
     private var wallet: ScrupleWallet? = null
 
@@ -90,6 +120,16 @@ class ScrupleRepository(
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    /** App-side transaction log (the SDK keeps none): see [ScrupleTxHistory]. */
+    val history = ScrupleTxHistory(context)
+
+    /** Recorded wallet operations, newest first. */
+    val transactions: StateFlow<List<ScrupleTx>> get() = history.entries
+
+    init {
+        history.reload(pubkeyHex)
+    }
+
     /** This wallet's SQIsign Round-3 L1 public key (166 hex chars) — published as `scruple_pk`. */
     val sqisignPubkeyHex: String? get() = wallet?.sqisignPubkeyHex
 
@@ -101,6 +141,7 @@ class ScrupleRepository(
     fun reload(pubkeyHex: String?) {
         if (_isConnected.value) return
         prefsName = pubkeyHex?.let { PREFS_BASE + it } ?: PREFS_BASE
+        history.reload(pubkeyHex)
     }
 
     /** True when a wallet directory already exists on this device for the current account. */
@@ -154,29 +195,71 @@ class ScrupleRepository(
     }
 
     /** Send a bearer `scashA...` token worth [amount] (recipient claims with no key setup). */
-    suspend fun send(amount: Grains, memo: String = "", federationId: String? = null): SendReceipt =
-        requireWallet().send(amount, memo, federationId)
+    suspend fun send(amount: Grains, memo: String = "", federationId: String? = null): SendReceipt {
+        val receipt = requireWallet().send(amount, memo, federationId)
+        history.record(ScrupleTxKind.SENT, amount.value, memo, federationId)
+        return receipt
+    }
 
     /** Lock [amount] to a recipient SQIsign pubkey — the payment half of a Scruple Tip. */
     suspend fun sendP2pk(
         amount: Grains,
         receiverPubkeyHex: String,
-        federationId: String? = null
-    ): SendReceipt = requireWallet().sendP2pk(amount, receiverPubkeyHex, federationId = federationId)
+        federationId: String? = null,
+        nostrRecipient: String? = null
+    ): SendReceipt {
+        val receipt = requireWallet().sendP2pk(amount, receiverPubkeyHex, federationId = federationId)
+        history.record(
+            ScrupleTxKind.TIP_SENT,
+            amount.value,
+            federationId = federationId,
+            counterpartyPubkey = nostrRecipient
+        )
+        return receipt
+    }
 
     /** Claim an incoming token (bearer or P2PK-locked to this wallet) with mandatory swap-on-receipt. */
-    suspend fun receive(token: String): ReceiveReceipt = requireWallet().receive(token)
+    suspend fun receive(token: String, isTip: Boolean = false, tipperPubkey: String? = null): ReceiveReceipt {
+        Log.i(TAG, "receive: token prefix=${token.take(12)}… len=${token.length} tip=$isTip")
+        return try {
+            val receipt = requireWallet().receive(token)
+            Log.i(TAG, "receive ok: ${receipt.note.amount.value} grains (fed=${receipt.note.federationId.take(12)})")
+            history.record(
+                if (isTip) ScrupleTxKind.TIP_RECEIVED else ScrupleTxKind.RECEIVED,
+                receipt.note.amount.value,
+                federationId = receipt.note.federationId,
+                counterpartyPubkey = if (isTip) tipperPubkey else null
+            )
+            receipt
+        } catch (e: Exception) {
+            Log.e(TAG, "receive failed", e)
+            throw e
+        }
+    }
 
     suspend fun requestMintQuote(amount: Grains, federationId: String? = null): MintQuote =
         requireWallet().requestMintQuote(amount, federationId)
 
     /** Stream deposit progress for a mint quote; the note is minted automatically when paid. */
     fun watchMintQuote(quoteId: String, federationId: String? = null) =
-        requireWallet().watchMintQuote(quoteId, federationId)
+        requireWallet().watchMintQuote(quoteId, federationId).onEach { progress ->
+            // Record the deposit exactly once, when the notes land.
+            if (progress is MintProgress.Minted && mintedRecorded.add(quoteId)) {
+                history.record(
+                    ScrupleTxKind.DEPOSIT,
+                    progress.receipt.note.amount.value,
+                    "L1 deposit",
+                    federationId
+                )
+            }
+        }
 
     /** Withdraw eCash to a Scruple L1 Bech32m address. */
-    suspend fun melt(address: String, amount: Grains, federationId: String? = null): MeltSubmission =
-        requireWallet().melt(address.trim(), amount, MeltSpeed.BATCHED, federationId = federationId)
+    suspend fun melt(address: String, amount: Grains, federationId: String? = null): MeltSubmission {
+        val submission = requireWallet().melt(address.trim(), amount, MeltSpeed.BATCHED, federationId = federationId)
+        history.record(ScrupleTxKind.WITHDRAW, amount.value, address.trim(), federationId)
+        return submission
+    }
 
     fun isValidL1Address(address: String): Boolean = ScrupleAddress.isValid(address.trim(), NETWORK)
 
@@ -215,6 +298,7 @@ class ScrupleRepository(
         val dir = ScrupleAndroidWallet.walletDir(context, walletName())
         runCatching { dir.deleteRecursively() }.onFailure { Log.e(TAG, "Failed to delete wallet dir", it) }
         prefs.edit().clear().apply()
+        history.clear()
     }
 
     fun isSeedBackupAcknowledged(): Boolean = prefs.getBoolean("seed_backup_acked", false)
@@ -244,7 +328,15 @@ class ScrupleRepository(
         _lastError.value = null
         // Mirror the SDK's reactive snapshot into our nullable flow.
         snapshotJob?.cancel()
-        snapshotJob = mirrorScope.launch { w.state.collect { _snapshot.value = it } }
+        snapshotJob = mirrorScope.launch {
+            w.state.collect {
+                val prev = _snapshot.value?.totalUnspent?.value
+                if (prev != it.totalUnspent.value) {
+                    Log.i(TAG, "snapshot balance ${prev} -> ${it.totalUnspent.value} grains")
+                }
+                _snapshot.value = it
+            }
+        }
     }
 
     private suspend fun ensureDefaultFederation(w: ScrupleWallet) {

@@ -257,7 +257,7 @@ class SocialActionManager(
                     val hint = outboxRouter.getRelayHint(event.pubkey)
                     val tags = Nip18.buildRepostTags(event, hint).toMutableList()
                     if (interfacePrefs.isClientTagEnabled()) {
-                        tags.add(listOf("client", "Dark Wisp"))
+                        tags.add(listOf("client", "Scroop"))
                     }
                     val repostEvent = s.signEvent(kind = 6, content = event.toJson(), tags = tags)
                     val msg = ClientMessage.event(repostEvent)
@@ -338,7 +338,7 @@ class SocialActionManager(
                     }
 
                     if (interfacePrefs.isClientTagEnabled()) {
-                        tags = tags + listOf(listOf("client", "Dark Wisp"))
+                        tags = tags + listOf(listOf("client", "Scroop"))
                     }
 
                     val createdAt: Long
@@ -589,7 +589,7 @@ class SocialActionManager(
             try {
                 val tags = Nip88.buildResponseTags(pollEventId, optionIds).toMutableList()
                 if (interfacePrefs.isClientTagEnabled()) {
-                    tags.add(listOf("client", "Dark Wisp"))
+                    tags.add(listOf("client", "Scroop"))
                 }
                 val event = s.signEvent(kind = Nip88.KIND_POLL_RESPONSE, content = "", tags = tags)
                 val msg = ClientMessage.event(event)

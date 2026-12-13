@@ -703,7 +703,7 @@ class SparkRepository(
 
                 val amountSats = (amountMsats / 1000).toULong()
                 val method = ReceivePaymentMethod.Bolt11Invoice(
-                    description = description.ifEmpty { "Wisp wallet" },
+                    description = description.ifEmpty { "Scroop wallet" },
                     amountSats = amountSats,
                     expirySecs = expirySecs.toUInt(),
                     paymentHash = null,
@@ -867,7 +867,7 @@ class SparkRepository(
                         // On-chain payments made outside this app instance (another
                         // wallet on the same seed) aren't tracked by this SDK session,
                         // so PaymentStatus can stay stuck at PENDING long after the
-                        // underlying transaction is confirmed. Since dark-wisp doesn't
+                        // underlying transaction is confirmed. Since Scroop doesn't
                         // initiate on-chain send/receive itself, don't trust that flag
                         // for on-chain rows — the mempool.space link lets users verify.
                         status = if (onchain) TransactionStatus.COMPLETED else when (payment.status) {
@@ -925,7 +925,7 @@ class SparkRepository(
 
     suspend fun registerLightningAddress(
         username: String,
-        description: String = "Wisp wallet"
+        description: String = "Scroop wallet"
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             val instance = sdk ?: return@withContext Result.failure(Exception("Not connected"))

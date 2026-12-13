@@ -7,6 +7,7 @@ import com.scroop.app.nostr.Filter
 import com.scroop.app.nostr.Nip09
 import com.scroop.app.nostr.Nip10
 import com.scroop.app.nostr.Nip22
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.relay.OutboxRouter
 import com.scroop.app.relay.RelayPool
@@ -260,7 +261,7 @@ class ThreadViewModel : ViewModel() {
             relayPool.relayEvents.collect { (event, _, subscriptionId) ->
                 if (!subscriptionId.startsWith("thread-reactions")) return@collect
                 when (event.kind) {
-                    5, 7, 6, 1018 -> eventRepo.addEvent(event)
+                    5, 7, 6, 1018, NipScrupleTips.KIND -> eventRepo.addEvent(event)
                     9735 -> {
                         eventRepo.addEvent(event)
                         val zapperPubkey = eventRepo.resolveZapSender(event).first
@@ -387,7 +388,7 @@ class ThreadViewModel : ViewModel() {
         val rootSubId = "thread-reactions"
         activeMetadataSubs.add(rootSubId)
         // Include kind 5 so reply deletions (which reference the reply id, not the root) also arrive here.
-        val rootFilter = Filter(kinds = listOf(5, 7, 6, 1018, 9735), eTags = listOf(rootId))
+        val rootFilter = Filter(kinds = listOf(5, 7, 6, 1018, 9735, NipScrupleTips.KIND), eTags = listOf(rootId))
         sendToEngagementRelays(relayPool, rootSubId, rootFilter, rootAuthorPubkey)
         subManager.awaitEoseWithTimeout(rootSubId, 3_500)
 
@@ -397,7 +398,7 @@ class ThreadViewModel : ViewModel() {
             replyIds.chunked(50).forEachIndexed { index, batch ->
                 val subId = "thread-reactions-${index + 1}"
                 activeMetadataSubs.add(subId)
-                val filter = Filter(kinds = listOf(5, 7, 6, 1018, 9735), eTags = batch)
+                val filter = Filter(kinds = listOf(5, 7, 6, 1018, 9735, NipScrupleTips.KIND), eTags = batch)
                 sendToEngagementRelays(relayPool, subId, filter, rootAuthorPubkey)
             }
         }
@@ -423,7 +424,7 @@ class ThreadViewModel : ViewModel() {
                 metadataBatchIndex++
                 val subId = "thread-reactions-b$metadataBatchIndex"
                 activeMetadataSubs.add(subId)
-                val filter = Filter(kinds = listOf(5, 7, 6, 1018, 9735), eTags = batch)
+                val filter = Filter(kinds = listOf(5, 7, 6, 1018, 9735, NipScrupleTips.KIND), eTags = batch)
                 sendToEngagementRelays(relayPool, subId, filter, _rootEvent.value?.pubkey)
             }
         }

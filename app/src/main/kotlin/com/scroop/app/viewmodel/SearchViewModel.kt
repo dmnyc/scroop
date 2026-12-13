@@ -5,10 +5,14 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
+import com.scroop.app.nostr.Nip19
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.NostrEvent
+import com.scroop.app.nostr.NostrUriData
 import com.scroop.app.nostr.ProfileData
 import com.scroop.app.relay.RelayConfig
 import com.scroop.app.relay.RelayPool
+import com.scroop.app.repo.ContactRepository
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.KeyRepository
 import com.scroop.app.repo.MuteRepository
@@ -21,7 +25,6 @@ import kotlinx.coroutines.launch
 enum class SearchFilter { PEOPLE, NOTES }
 
 enum class RelayOption {
-    DEFAULT,
     ALL_RELAYS,
     INDIVIDUAL
 }
@@ -36,7 +39,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     val filter: StateFlow<SearchFilter> = _filter
 
     // Relay selection
-    private val _selectedRelayOption = MutableStateFlow(RelayOption.DEFAULT)
+    private val _selectedRelayOption = MutableStateFlow(RelayOption.ALL_RELAYS)
     val selectedRelayOption: StateFlow<RelayOption> = _selectedRelayOption
 
     private val _selectedRelayUrl = MutableStateFlow<String?>(null)
@@ -71,6 +74,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     private var relayPool: RelayPool? = null
     private var eventRepoRef: EventRepository? = null
     private var muteRepoRef: MuteRepository? = null
+    private var contactRepoRef: ContactRepository? = null
     private var autoSearchJob: Job? = null
     private var searchCounter = 0
 
@@ -83,11 +87,6 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         _filter.value = filter
     }
 
-    fun selectDefaultRelay() {
-        _selectedRelayOption.value = RelayOption.DEFAULT
-        _selectedRelayUrl.value = null
-    }
-
     fun selectAllRelays() {
         _selectedRelayOption.value = RelayOption.ALL_RELAYS
         _selectedRelayUrl.value = null
@@ -97,6 +96,9 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         _selectedRelayOption.value = RelayOption.INDIVIDUAL
         _selectedRelayUrl.value = url
     }
+
+    private fun effectiveSearchRelays(): List<String> =
+        _searchRelays.value.ifEmpty { RelayConfig.DEFAULT_SEARCH_RELAYS }
 
     fun addSearchRelay(url: String): Boolean {
         val trimmed = url.trim().trimEnd('/')
@@ -113,14 +115,20 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         keyRepo.saveSearchRelays(updated)
         _searchRelays.value = updated
         if (_selectedRelayOption.value == RelayOption.INDIVIDUAL && _selectedRelayUrl.value == url) {
-            selectDefaultRelay()
+            selectAllRelays()
         }
     }
 
-    fun initSearchRefs(relayPool: RelayPool, eventRepo: EventRepository, muteRepo: MuteRepository?) {
+    fun initSearchRefs(
+        relayPool: RelayPool,
+        eventRepo: EventRepository,
+        muteRepo: MuteRepository?,
+        contactRepo: ContactRepository? = null
+    ) {
         if (this.relayPool == null) this.relayPool = relayPool
         if (this.eventRepoRef == null) this.eventRepoRef = eventRepo
         if (this.muteRepoRef == null) this.muteRepoRef = muteRepo
+        if (contactRepo != null) this.contactRepoRef = contactRepo
     }
 
     fun updateQuery(newQuery: String) {
@@ -133,7 +141,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         if (trimmed.length < 2) return
         autoSearchJob = viewModelScope.launch {
             delay(500)
-            search(newQuery, pool, repo, muteRepoRef)
+            search(newQuery, pool, repo, muteRepoRef, contactRepoRef)
         }
     }
 
@@ -152,22 +160,32 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         _authorSearchResults.value = emptyList()
     }
 
-    fun searchAuthors(query: String, relayPool: RelayPool, eventRepo: EventRepository) {
+    fun searchAuthors(
+        query: String,
+        relayPool: RelayPool,
+        eventRepo: EventRepository,
+        contactRepo: ContactRepository? = contactRepoRef
+    ) {
         val trimmed = query.trim().removePrefix("nostr:")
         if (trimmed.isEmpty()) {
             _authorSearchResults.value = emptyList()
             return
         }
+        if (contactRepo != null) this.contactRepoRef = contactRepo
+        val activeContactRepo = contactRepo ?: contactRepoRef
 
         authorSearchJob?.cancel()
         searchCounter++
         authorSubId = "search-author-$searchCounter"
-        _isAuthorSearching.value = true
-        _authorSearchResults.value = emptyList()
+
+        val followPubkeys = activeContactRepo?.getFollowList()?.mapTo(HashSet()) { it.pubkey }.orEmpty()
+        val localMatches = findMatchingFollows(trimmed, eventRepo, activeContactRepo, muteRepoRef)
+        val seenPubkeys = localMatches.mapTo(mutableSetOf()) { it.pubkey }
+        _authorSearchResults.value = localMatches
+        _isAuthorSearching.value = localMatches.isEmpty()
 
         val relaysToQuery = when (_selectedRelayOption.value) {
-            RelayOption.DEFAULT -> listOf(DEFAULT_SEARCH_RELAY)
-            RelayOption.ALL_RELAYS -> _searchRelays.value
+            RelayOption.ALL_RELAYS -> effectiveSearchRelays()
             RelayOption.INDIVIDUAL -> listOfNotNull(_selectedRelayUrl.value)
         }
 
@@ -178,7 +196,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val activeSubId = authorSubId
-        val seenPubkeys = mutableSetOf<String>()
+        val targetEose = relaysToQuery.size.coerceAtLeast(1)
 
         authorSearchJob = viewModelScope.launch {
             val eventJob = launch {
@@ -190,16 +208,23 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
                         eventRepo.cacheEvent(event)
                         val profile = ProfileData.fromEvent(event)
                         if (profile != null) {
-                            _authorSearchResults.value = _authorSearchResults.value + profile
+                            _authorSearchResults.value = insertUserPrioritizingFollows(
+                                _authorSearchResults.value, profile, followPubkeys
+                            )
+                            _isAuthorSearching.value = false
                         }
                     }
                 }
             }
 
             val eoseJob = launch {
+                var eoseCount = 0
                 relayPool.eoseSignals.collect { subId ->
                     if (subId == activeSubId) {
-                        _isAuthorSearching.value = false
+                        eoseCount++
+                        if (eoseCount >= targetEose || seenPubkeys.isNotEmpty()) {
+                            _isAuthorSearching.value = false
+                        }
                     }
                 }
             }
@@ -212,7 +237,13 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun search(query: String, relayPool: RelayPool, eventRepo: EventRepository, muteRepo: MuteRepository? = null) {
+    fun search(
+        query: String,
+        relayPool: RelayPool,
+        eventRepo: EventRepository,
+        muteRepo: MuteRepository? = null,
+        contactRepo: ContactRepository? = contactRepoRef
+    ) {
         val trimmed = query.trim().removePrefix("nostr:")
         if (trimmed.isEmpty()) {
             clear()
@@ -224,6 +255,8 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         this.relayPool = relayPool
         this.eventRepoRef = eventRepo
         this.muteRepoRef = muteRepo
+        if (contactRepo != null) this.contactRepoRef = contactRepo
+        val activeContactRepo = contactRepo ?: contactRepoRef
 
         closeSubscriptions(relayPool)
 
@@ -233,14 +266,23 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         metricsSubId = "engage-search-$searchCounter"
 
         _query.value = trimmed
-        _isSearching.value = true
-        _users.value = emptyList()
         _notes.value = emptyList()
 
         val activeFilter = _filter.value
+        val followPubkeys = activeContactRepo?.getFollowList()?.mapTo(HashSet()) { it.pubkey }.orEmpty()
+        val seenUserPubkeys = mutableSetOf<String>()
+        if (activeFilter == SearchFilter.PEOPLE) {
+            val localMatches = findMatchingFollows(trimmed, eventRepo, activeContactRepo, muteRepo)
+            seenUserPubkeys.addAll(localMatches.map { it.pubkey })
+            _users.value = localMatches
+            _isSearching.value = localMatches.isEmpty()
+        } else {
+            _users.value = emptyList()
+            _isSearching.value = true
+        }
+
         val relaysToQuery = when (_selectedRelayOption.value) {
-            RelayOption.DEFAULT -> listOf(DEFAULT_SEARCH_RELAY)
-            RelayOption.ALL_RELAYS -> _searchRelays.value
+            RelayOption.ALL_RELAYS -> effectiveSearchRelays()
             RelayOption.INDIVIDUAL -> listOfNotNull(_selectedRelayUrl.value)
         }
 
@@ -269,8 +311,26 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        val seenUserPubkeys = mutableSetOf<String>()
         val seenNoteIds = mutableSetOf<String>()
+        val engagedNoteIds = mutableSetOf<String>()
+        val targetEose = relaysToQuery.size.coerceAtLeast(1)
+        var engageChunkCounter = 0
+
+        fun fetchMissingEngagement() {
+            if (activeFilter != SearchFilter.NOTES) return
+            val newIds = seenNoteIds.filter { engagedNoteIds.add(it) }
+            if (newIds.isEmpty()) return
+            newIds.chunked(100).forEach { chunk ->
+                val chunkSubId = if (engageChunkCounter == 0) metricsSubId else "$metricsSubId-$engageChunkCounter"
+                engageChunkCounter++
+                val engageFilter = Filter(
+                    kinds = listOf(7, 6, 9735, NipScrupleTips.KIND),
+                    eTags = chunk,
+                    limit = 500
+                )
+                relayPool.sendToReadRelays(ClientMessage.req(chunkSubId, engageFilter))
+            }
+        }
 
         searchJob = viewModelScope.launch {
             val eventJob = launch {
@@ -285,7 +345,10 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
                                 eventRepo.cacheEvent(event)
                                 val profile = ProfileData.fromEvent(event)
                                 if (profile != null) {
-                                    _users.value = _users.value + profile
+                                    _users.value = insertUserPrioritizingFollows(
+                                        _users.value, profile, followPubkeys
+                                    )
+                                    _isSearching.value = false
                                 }
                             }
                         }
@@ -297,6 +360,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
                                 seenNoteIds.add(event.id)
                                 _notes.value = _notes.value + event
                                 eventRepo.cacheEvent(event)
+                                _isSearching.value = false
                             }
                         }
                     }
@@ -304,31 +368,23 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             val eoseJob = launch {
+                var eoseCount = 0
                 relayPool.eoseSignals.collect { subId ->
                     if (subId == activeSubId) {
-                        _isSearching.value = false
+                        eoseCount++
+                        if (eoseCount >= targetEose || seenUserPubkeys.isNotEmpty() || seenNoteIds.isNotEmpty()) {
+                            _isSearching.value = false
+                        }
                         // After notes arrive, fetch reactions + reposts from read relays.
                         // Search relays (NIP-50) only store notes, not engagement events,
                         // so we must query the user's regular read relay pool.
-                        if (activeFilter == SearchFilter.NOTES) {
-                            val noteIds = seenNoteIds.toList()
-                            if (noteIds.isNotEmpty()) {
-                                noteIds.chunked(100).forEachIndexed { i, chunk ->
-                                    val chunkSubId = if (i == 0) metricsSubId else "$metricsSubId-$i"
-                                    val engageFilter = Filter(
-                                        kinds = listOf(7, 6, 9735),
-                                        eTags = chunk,
-                                        limit = 500
-                                    )
-                                    relayPool.sendToReadRelays(ClientMessage.req(chunkSubId, engageFilter))
-                                }
-                            }
-                        }
+                        fetchMissingEngagement()
                     }
                 }
             }
 
             delay(5000)
+            fetchMissingEngagement()
             _isSearching.value = false
             closeSubscriptions(relayPool)
             eventJob.cancel()
@@ -349,8 +405,56 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         _isAuthorSearching.value = false
     }
 
-    companion object {
-        const val DEFAULT_SEARCH_RELAY = "wss://search.nostrarchives.com"
+    private fun findMatchingFollows(
+        query: String,
+        eventRepo: EventRepository,
+        contactRepo: ContactRepository?,
+        muteRepo: MuteRepository?
+    ): List<ProfileData> {
+        val follows = contactRepo?.getFollowList() ?: return emptyList()
+        if (follows.isEmpty()) return emptyList()
+        val lower = query.lowercase()
+        val decodedPubkey = try {
+            when (val ref = Nip19.decodeNostrUri("nostr:$query")) {
+                is NostrUriData.ProfileRef -> ref.pubkey
+                else -> null
+            }
+        } catch (_: Exception) { null }
+
+        data class Scored(val profile: ProfileData, val score: Int)
+        val matches = mutableListOf<Scored>()
+        for (entry in follows) {
+            if (muteRepo?.isBlocked(entry.pubkey) == true) continue
+            val profile = eventRepo.getProfileData(entry.pubkey) ?: continue
+            val name = profile.name?.lowercase()
+            val display = profile.displayName?.lowercase()
+            val nip05 = profile.nip05?.lowercase()
+            val score = when {
+                decodedPubkey != null && entry.pubkey == decodedPubkey -> 0
+                name == lower || display == lower -> 0
+                name?.startsWith(lower) == true || display?.startsWith(lower) == true -> 1
+                name?.contains(lower) == true || display?.contains(lower) == true -> 2
+                nip05?.contains(lower) == true || entry.pubkey.startsWith(lower) -> 3
+                else -> continue
+            }
+            matches.add(Scored(profile, score))
+        }
+        return matches
+            .sortedWith(compareBy<Scored> { it.score }.thenBy { it.profile.displayString.lowercase() })
+            .map { it.profile }
+    }
+
+    private fun insertUserPrioritizingFollows(
+        current: List<ProfileData>,
+        profile: ProfileData,
+        followPubkeys: Set<String>
+    ): List<ProfileData> {
+        if (profile.pubkey !in followPubkeys) return current + profile
+        val insertIdx = current.indexOfFirst { it.pubkey !in followPubkeys }
+        if (insertIdx < 0) return current + profile
+        val mutable = current.toMutableList()
+        mutable.add(insertIdx, profile)
+        return mutable
     }
 
     private fun closeSubscriptions(relayPool: RelayPool) {

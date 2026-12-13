@@ -129,7 +129,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import com.scroop.app.ui.component.WithdrawOnchainSheet
-import com.scroop.app.ui.component.WheatGlyph
+import com.scroop.app.ui.component.ScrupleGreen
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -3541,14 +3541,23 @@ private fun WalletModeSelectionContent(
 
         Spacer(Modifier.weight(2f))
 
-        // Scruple — primary, full-bleed wheat-gold with glowing shadow stack.
+        // Scruple — primary row with official Scruple sage green + icon.
         // Default wallet: zero-config eCash, tips recipients on Nostr.
         WalletPrimaryRow(
             leadingIcon = {
-                WheatGlyph(modifier = Modifier.size(30.dp))
+                Image(
+                    painter = painterResource(R.drawable.ic_scruple_logo),
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.25f), CircleShape)
+                        .padding(1.5.dp)
+                )
             },
             title = stringResource(R.string.wallet_scruple_title),
             subtitle = stringResource(R.string.wallet_scruple_subtitle_recommended),
+            accentColor = Color(0xFF5A8A5E),
             onClick = onSelectScruple
         )
         Spacer(Modifier.height(12.dp))
@@ -3597,9 +3606,10 @@ private fun WalletPrimaryRow(
     leadingIcon: @Composable () -> Unit,
     title: String,
     subtitle: String,
+    accentColor: Color = WispThemeColors.zapColor,
     onClick: () -> Unit
 ) {
-    val accent = WispThemeColors.zapColor
+    val accent = accentColor
     val shape = RoundedCornerShape(14.dp)
     Box(
         modifier = Modifier
@@ -4454,7 +4464,7 @@ private fun WalletSettingsContent(
             )
         ) {
             Text(
-                "IMPORTANT: Wisp never holds user funds. You manage your own wallet and are responsible for securing it properly.",
+                "IMPORTANT: Scroop never holds user funds. You manage your own wallet and are responsible for securing it properly.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(16.dp)

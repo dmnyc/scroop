@@ -82,29 +82,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-enum class FeedType { FOR_YOU, FOLLOWS, EXTENDED_FOLLOWS, RELAY, LIST, TRENDING }
-
-enum class TrendingMode { NOTES, USERS }
-
-enum class TrendingMetric(val slug: String, val label: String) {
-    REACTIONS("reactions", "Reactions"),
-    REPLIES("replies", "Replies"),
-    REPOSTS("reposts", "Reposts"),
-    ZAPS("zaps", "Zaps")
-}
-
-enum class TrendingTimeframe(val slug: String, val label: String) {
-    TODAY("today", "Today"),
-    WEEK("7d", "7d"),
-    MONTH("30d", "30d"),
-    YEAR("1y", "1y"),
-    ALL("all", "All")
-}
-
-const val TRENDING_USERS_RELAY_URL = "wss://feeds.nostrarchives.com/users/upandcoming"
-
-fun buildTrendingRelayUrl(metric: TrendingMetric, timeframe: TrendingTimeframe): String =
-    "wss://feeds.nostrarchives.com/notes/trending/${metric.slug}/${timeframe.slug}"
+enum class FeedType { FOR_YOU, FOLLOWS, EXTENDED_FOLLOWS, RELAY, LIST }
 
 sealed interface RelayFeedStatus {
     data object Idle : RelayFeedStatus
@@ -352,7 +330,6 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         getSigner = { signer },
         getFeedSubId = { feedSub.feedSubId },
         getRelayFeedSubId = { feedSub.relayFeedSubId },
-        getIsTrendingFeed = { feedSub.feedType.value == FeedType.TRENDING },
         onRelayFeedEventReceived = { feedSub.onRelayFeedEventReceived() },
         scrupleTipReceiver = scrupleTipReceiver
     )
@@ -393,40 +370,12 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         scrupleRepo = scrupleRepo
     )
 
-    // -- Global online count from nostrarchives live-metrics --
-    private val _globalOnlineCount = MutableStateFlow<Int?>(null)
-    val globalOnlineCount: StateFlow<Int?> = _globalOnlineCount
-    private var liveMetricsSocket: okhttp3.WebSocket? = null
-
-    init {
-        viewModelScope.launch(Dispatchers.IO) {
-            connectLiveMetrics()
-        }
-    }
-
-    private fun connectLiveMetrics() {
-        val client = HttpClientFactory.createRelayClient()
-        val req = okhttp3.Request.Builder()
-            .url("wss://api.nostrarchives.com/v1/ws/live-metrics")
-            .build()
-        liveMetricsSocket = client.newWebSocket(req, object : okhttp3.WebSocketListener() {
-            override fun onMessage(webSocket: okhttp3.WebSocket, text: String) {
-                try {
-                    val obj = kotlinx.serialization.json.Json.parseToJsonElement(text)
-                        as? kotlinx.serialization.json.JsonObject ?: return
-                    val online = obj["online"]?.jsonPrimitive?.intOrNull ?: return
-                    _globalOnlineCount.value = online
-                } catch (_: Exception) {}
-            }
-        })
-    }
-
     // -- Exposed state --
     val feed: StateFlow<List<NostrEvent>> = combine(
         feedSub.feedType, eventRepo.feed, eventRepo.relayFeed, accountSwitching
     ) { type, main, relay, switching ->
         if (switching) emptyList()
-        else if (type == FeedType.RELAY || type == FeedType.TRENDING) relay else main
+        else if (type == FeedType.RELAY) relay else main
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val liveNowStreams: StateFlow<List<com.scroop.app.repo.LiveStream>> = liveStreamRepo.liveStreams
@@ -466,11 +415,6 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val isRefreshing: StateFlow<Boolean> = feedSub.isRefreshing
     val relayFeedStatus: StateFlow<RelayFeedStatus> = feedSub.relayFeedStatus
     val loadingScreenComplete: StateFlow<Boolean> = feedSub.loadingScreenComplete
-    val trendingMetric: StateFlow<TrendingMetric> = feedSub.trendingMetric
-    val trendingTimeframe: StateFlow<TrendingTimeframe> = feedSub.trendingTimeframe
-    val trendingMode: StateFlow<TrendingMode> = feedSub.trendingMode
-    val trendingUsers: StateFlow<List<com.scroop.app.nostr.ProfileData>> = feedSub.trendingUsers
-    val trendingUsersLoading: StateFlow<Boolean> = feedSub.trendingUsersLoading
     val feedContentFilter: StateFlow<FeedContentFilter> = feedSub.feedContentFilter
     val selectedList: StateFlow<com.scroop.app.nostr.FollowSet?> = listRepo.selectedList
     val zapInProgress: StateFlow<Set<String>> = socialActions.zapInProgress
@@ -581,9 +525,6 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     fun loadMore() = feedSub.loadMore()
     fun onVisibleRangeChanged(first: Int, last: Int) = feedSub.onViewportChanged(first, last)
     fun onViewportChanged(visibleEventIds: List<String>) = feedSub.onViewportChanged(visibleEventIds)
-    fun setTrendingMetric(metric: TrendingMetric) = feedSub.setTrendingMetric(metric)
-    fun setTrendingTimeframe(timeframe: TrendingTimeframe) = feedSub.setTrendingTimeframe(timeframe)
-    fun setTrendingMode(mode: TrendingMode) = feedSub.setTrendingMode(mode)
     fun setFeedContentFilter(filter: FeedContentFilter) = feedSub.setFeedContentFilter(filter)
     fun pauseEngagement() = feedSub.pauseEngagement()
     fun resumeEngagement() = feedSub.resumeEngagement()
@@ -937,7 +878,6 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         nwcRepo.disconnect()
         sparkRepo.disconnect()
         relayPool.disconnectAll()
-        liveMetricsSocket?.close(1000, null)
         notifRepo.shutdown()
         eventRepo.shutdown()
         // viewModelScope is already cancelled here, so drain writers on a detached IO scope.

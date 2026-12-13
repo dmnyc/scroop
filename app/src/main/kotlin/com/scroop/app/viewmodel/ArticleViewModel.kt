@@ -7,6 +7,7 @@ import com.scroop.app.nostr.CustomNip
 import com.scroop.app.nostr.Filter
 import com.scroop.app.nostr.Nip10
 import com.scroop.app.nostr.Nip22
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.Nip57
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.relay.OutboxRouter
@@ -161,7 +162,7 @@ class ArticleViewModel : ViewModel() {
             relayPool.relayEvents.collect { (event, _, subId) ->
                 if (!subId.startsWith("article-engage")) return@collect
                 when (event.kind) {
-                    7, 6 -> eventRepo.addEvent(event)
+                    7, 6, NipScrupleTips.KIND -> eventRepo.addEvent(event)
                     9735 -> {
                         eventRepo.addEvent(event)
                         val zapperPubkey = eventRepo.resolveZapSender(event).first
@@ -241,7 +242,7 @@ class ArticleViewModel : ViewModel() {
         if (articleEventId != null) {
             val eTagSubId = "article-engage"
             activeSubIds.add(eTagSubId)
-            val eTagFilter = Filter(kinds = listOf(7, 6, 9735), eTags = listOf(articleEventId))
+            val eTagFilter = Filter(kinds = listOf(7, 6, 9735, NipScrupleTips.KIND), eTags = listOf(articleEventId))
             sendToEngagementRelays(relayPool, eTagSubId, eTagFilter, authorPubkey)
             subManager.awaitEoseWithTimeout(eTagSubId, 3_500)
         }
@@ -250,7 +251,7 @@ class ArticleViewModel : ViewModel() {
         // addressable events by coordinate ("30023:<pubkey>:<dtag>") instead of event ID
         val aTagSubId = "article-engage-a"
         activeSubIds.add(aTagSubId)
-        val aTagFilter = Filter(kinds = listOf(7, 6, 9735), aTags = listOf(coordinate))
+        val aTagFilter = Filter(kinds = listOf(7, 6, 9735, NipScrupleTips.KIND), aTags = listOf(coordinate))
         sendToEngagementRelays(relayPool, aTagSubId, aTagFilter, authorPubkey)
         subManager.awaitEoseWithTimeout(aTagSubId, 3_500)
 
@@ -260,7 +261,7 @@ class ArticleViewModel : ViewModel() {
             commentIds.chunked(50).forEachIndexed { index, batch ->
                 val subId = "article-engage-${index + 1}"
                 activeSubIds.add(subId)
-                val filter = Filter(kinds = listOf(7, 6, 9735), eTags = batch)
+                val filter = Filter(kinds = listOf(7, 6, 9735, NipScrupleTips.KIND), eTags = batch)
                 sendToEngagementRelays(relayPool, subId, filter, authorPubkey)
             }
         }
@@ -286,7 +287,7 @@ class ArticleViewModel : ViewModel() {
                 metadataBatchIndex++
                 val subId = "article-engage-b$metadataBatchIndex"
                 activeSubIds.add(subId)
-                val filter = Filter(kinds = listOf(7, 6, 9735), eTags = batch)
+                val filter = Filter(kinds = listOf(7, 6, 9735, NipScrupleTips.KIND), eTags = batch)
                 sendToEngagementRelays(relayPool, subId, filter, authorPubkey)
             }
         }

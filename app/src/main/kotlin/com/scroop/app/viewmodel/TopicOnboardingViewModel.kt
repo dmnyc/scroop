@@ -8,6 +8,7 @@ import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
 import com.scroop.app.nostr.Nip51
 import com.scroop.app.nostr.NostrEvent
+import com.scroop.app.relay.RelayConfig
 import com.scroop.app.relay.RelayPool
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -17,10 +18,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * UI state for the onboarding topics step. Loads curated "trending" and
- * "all" hashtag sets (kind 30015) from feeds.nostrarchives.com and tracks
- * the user's selections. Publishing is delegated to the existing
- * FeedViewModel.followHashtag / createInterestSet APIs once the user
+ * UI state for the onboarding topics step. Discovers active hashtags from
+ * standard Nostr relays (recent kind 1 notes and kind 30015 interest sets),
+ * ranked by unique author frequency, and tracks the user's selections.
+ * Publishing is delegated to FeedViewModel.followHashtags once the user
  * continues — this class only owns the pick-list UI state.
  */
 class TopicOnboardingViewModel(app: Application) : AndroidViewModel(app) {
@@ -31,7 +32,7 @@ class TopicOnboardingViewModel(app: Application) : AndroidViewModel(app) {
     private val _loadingPopular = MutableStateFlow(true)
     val loadingPopular: StateFlow<Boolean> = _loadingPopular
 
-    private var allTopics: List<String> = emptyList()
+    private var allTopics: List<String> = FALLBACK_TOPICS
 
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query
@@ -47,73 +48,86 @@ class TopicOnboardingViewModel(app: Application) : AndroidViewModel(app) {
     fun load(relayPool: RelayPool) {
         if (loadJob != null) return
         loadJob = viewModelScope.launch {
-            launch { loadTopicsFor(relayPool, TRENDING_RELAY, "trending", "topics-trending") }
-            launch { loadTopicsFor(relayPool, ALL_RELAY, "all", "topics-all") }
+            discoverTopicsFromRelays(relayPool)
         }
     }
 
-    private suspend fun loadTopicsFor(
-        relayPool: RelayPool,
-        relayUrl: String,
-        dTag: String,
-        subId: String
-    ) {
+    private suspend fun discoverTopicsFromRelays(relayPool: RelayPool) {
+        val subId = "topics-discover"
         try {
-            val filter = Filter(kinds = listOf(Nip51.KIND_INTEREST_SET), dTags = listOf(dTag))
-            relayPool.sendToRelayOrEphemeral(relayUrl, ClientMessage.req(subId, filter))
+            val authorsByTag = LinkedHashMap<String, MutableSet<String>>()
+            val seenEvents = mutableSetOf<String>()
 
-            var newest: NostrEvent? = null
-            collectUntilEose(relayPool, subId, 1, 6_000) { event ->
-                if (event.kind != Nip51.KIND_INTEREST_SET) return@collectUntilEose
-                val curr = newest
-                if (curr == null || event.created_at > curr.created_at) newest = event
+            val filters = listOf(
+                Filter(kinds = listOf(1), limit = 300),
+                Filter(kinds = listOf(Nip51.KIND_INTEREST_SET), limit = 50)
+            )
+            val reqMsg = ClientMessage.req(subId, filters)
+
+            val done = CompletableDeferred<Unit>()
+            val readUrls = relayPool.getReadRelayUrls().toSet()
+            val extraRelays = RelayConfig.DEFAULT_INDEXER_RELAYS.filter { it !in readUrls }
+            val expectedEose = (readUrls.size + extraRelays.size).coerceIn(1, 3)
+            var eoseCount = 0
+
+            val collectJob = viewModelScope.launch {
+                relayPool.relayEvents.collect { relayEvent ->
+                    if (relayEvent.subscriptionId != subId) return@collect
+                    val event = relayEvent.event
+                    if (!seenEvents.add(event.id)) return@collect
+                    extractHashtags(event, authorsByTag)
+                }
+            }
+            val eoseJob = viewModelScope.launch {
+                relayPool.eoseSignals.collect { id ->
+                    if (id == subId) {
+                        eoseCount++
+                        if (eoseCount >= expectedEose) done.complete(Unit)
+                    }
+                }
             }
 
-            val tags = newest?.let { Nip51.parseInterestSet(it)?.hashtags?.toList() } ?: emptyList()
-            when (dTag) {
-                "trending" -> {
-                    _popularTopics.value = tags
-                    _loadingPopular.value = false
-                }
-                "all" -> {
-                    allTopics = tags
-                    filterSuggestions(_query.value)
-                }
+            relayPool.sendToReadRelays(reqMsg)
+            for (url in extraRelays) {
+                relayPool.sendToRelayOrEphemeral(url, reqMsg)
             }
+
+            withTimeoutOrNull(6_000) { done.await() }
+            collectJob.cancel()
+            eoseJob.cancel()
+            relayPool.closeOnAllRelays(subId)
+
+            val ranked = authorsByTag.entries
+                .sortedWith(compareByDescending<Map.Entry<String, MutableSet<String>>> { it.value.size }.thenBy { it.key })
+                .map { it.key }
+
+            val popular = ranked.take(40).ifEmpty { FALLBACK_TOPICS }
+            allTopics = (ranked + FALLBACK_TOPICS).distinct()
+            _popularTopics.value = popular
+            _loadingPopular.value = false
+            filterSuggestions(_query.value)
         } catch (e: Exception) {
-            Log.e(TAG, "loadTopicsFor($dTag) failed: ${e.message}")
-            if (dTag == "trending") _loadingPopular.value = false
+            Log.e(TAG, "discoverTopicsFromRelays failed: ${e.message}")
+            relayPool.closeOnAllRelays(subId)
+            _popularTopics.value = FALLBACK_TOPICS
+            allTopics = FALLBACK_TOPICS
+            _loadingPopular.value = false
+            filterSuggestions(_query.value)
         }
     }
 
-    private suspend fun collectUntilEose(
-        relayPool: RelayPool,
-        subId: String,
-        expectedEose: Int,
-        timeoutMs: Long,
-        onEvent: (NostrEvent) -> Unit
+    private fun extractHashtags(
+        event: NostrEvent,
+        authorsByTag: MutableMap<String, MutableSet<String>>
     ) {
-        val done = CompletableDeferred<Unit>()
-        var eoseCount = 0
-
-        val collectJob = viewModelScope.launch {
-            relayPool.relayEvents.collect { relayEvent ->
-                if (relayEvent.subscriptionId == subId) onEvent(relayEvent.event)
-            }
-        }
-        val eoseJob = viewModelScope.launch {
-            relayPool.eoseSignals.collect { id ->
-                if (id == subId) {
-                    eoseCount++
-                    if (eoseCount >= expectedEose) done.complete(Unit)
+        for (tag in event.tags) {
+            if (tag.size >= 2 && tag[0] == "t") {
+                val clean = tag[1].trim().lowercase().removePrefix("#")
+                if (clean.length in 2..30 && VALID_TAG_REGEX.matches(clean)) {
+                    authorsByTag.getOrPut(clean) { mutableSetOf() }.add(event.pubkey)
                 }
             }
         }
-
-        withTimeoutOrNull(timeoutMs) { done.await() }
-        collectJob.cancel()
-        eoseJob.cancel()
-        relayPool.closeOnAllRelays(subId)
     }
 
     fun updateQuery(q: String) {
@@ -156,7 +170,7 @@ class TopicOnboardingViewModel(app: Application) : AndroidViewModel(app) {
         loadJob = null
         _popularTopics.value = emptyList()
         _loadingPopular.value = true
-        allTopics = emptyList()
+        allTopics = FALLBACK_TOPICS
         _query.value = ""
         _suggestions.value = emptyList()
         _selectedTopics.value = emptySet()
@@ -164,7 +178,12 @@ class TopicOnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val TAG = "TopicOnboarding"
-        private const val TRENDING_RELAY = "wss://feeds.nostrarchives.com/hashtags/trending"
-        private const val ALL_RELAY = "wss://feeds.nostrarchives.com/hashtags/all"
+        private val VALID_TAG_REGEX = Regex("^[\\p{L}\\p{N}_-]+$")
+        private val FALLBACK_TOPICS = listOf(
+            "nostr", "bitcoin", "grownostr", "photography", "art", "music",
+            "tech", "coffee", "memes", "foodstr", "bookstr", "dev",
+            "linux", "foss", "privacy", "freedom", "gaming", "travel",
+            "nature", "fitness", "science", "news", "plebchain", "design"
+        )
     }
 }

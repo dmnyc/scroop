@@ -81,7 +81,6 @@ class EventRouter(
     private val getSigner: () -> NostrSigner?,
     private val getFeedSubId: () -> String,
     private val getRelayFeedSubId: () -> String,
-    private val getIsTrendingFeed: () -> Boolean,
     private val onRelayFeedEventReceived: () -> Unit,
     private val scrupleTipReceiver: ScrupleTipReceiver? = null
 ) {
@@ -121,8 +120,12 @@ class EventRouter(
             return
         }
         if (subscriptionId == "tips") {
-            // Scruple Tips (kind:9322) addressed to us — validate + auto-claim.
-            if (event.kind == NipScrupleTips.KIND) scrupleTipReceiver?.handleTipEvent(event)
+            // Scruple Tips (kind:9322) addressed to us — record note totals + validate & auto-claim.
+            if (event.kind == NipScrupleTips.KIND) {
+                eventRepo.addEvent(event)
+                eventRepo.addEventRelay(event.id, relayUrl)
+                scrupleTipReceiver?.handleTipEvent(event)
+            }
             return
         }
         if (subscriptionId == "notif") {
@@ -150,6 +153,10 @@ class EventRouter(
                                 }
                             }
                         }
+                    }
+                    NipScrupleTips.KIND -> {
+                        eventRepo.addEvent(event)
+                        eventRepo.addEventRelay(event.id, relayUrl)
                     }
                     1, Nip22.KIND_COMMENT -> {
                         eventRepo.cacheEvent(event)
@@ -228,7 +235,10 @@ class EventRouter(
                 if (parentId != null) eventRepo.addReplyCount(parentId, event.id)
             }
         } else if (subscriptionId.startsWith("zap-count-") || subscriptionId.startsWith("zap-rcpt-")) {
-            if (event.kind == 9735) {
+            if (event.kind == NipScrupleTips.KIND) {
+                eventRepo.addEvent(event)
+                eventRepo.addEventRelay(event.id, relayUrl)
+            } else if (event.kind == 9735) {
                 eventRepo.addEvent(event)
                 eventRepo.addEventRelay(event.id, relayUrl)
                 val zapperPubkey = eventRepo.resolveZapSender(event).first
@@ -268,6 +278,11 @@ class EventRouter(
                     if (zapperPubkey != null && eventRepo.getProfileData(zapperPubkey) == null) {
                         metadataFetcher.addToPendingProfiles(zapperPubkey)
                     }
+                }
+                NipScrupleTips.KIND -> {
+                    eventRepo.addEvent(event)
+                    eventRepo.addEventRelay(event.id, relayUrl)
+                    scrupleTipReceiver?.handleTipEvent(event)
                 }
                 1, Nip22.KIND_COMMENT -> {
                     eventRepo.cacheEvent(event)
@@ -532,17 +547,9 @@ class EventRouter(
                 subscriptionId == "feed-backfill"
             val isRelayFeedSub = subscriptionId == relayFeedSubId ||
                 subscriptionId == "relay-loadmore"
-            if (isRelayFeedSub && subscriptionId.startsWith("trending-users-")) {
-                // Kind 0 events collected directly by subscribeTrendingUsers() — skip feed routing
-                return
-            }
             if (isRelayFeedSub) {
                 eventRepo.cacheEvent(event)
-                if (getIsTrendingFeed()) {
-                    eventRepo.addTrendingFeedEvent(event)
-                } else {
-                    eventRepo.addRelayFeedEvent(event)
-                }
+                eventRepo.addRelayFeedEvent(event)
                 onRelayFeedEventReceived()
                 eventRepo.addEventRelay(event.id, relayUrl)
                 if (event.kind == 1 || event.kind == 30023) {

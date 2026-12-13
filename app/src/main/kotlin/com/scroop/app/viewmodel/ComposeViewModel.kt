@@ -192,7 +192,6 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _uploadedMediaMeta[url]?.mimeType?.startsWith("image/") == true
 
     companion object {
-        val SCHEDULER_RELAYS = listOf("wss://scheduler.nostrarchives.com")
         const val MAX_GALLERY_IMAGES = 21
     }
 
@@ -221,21 +220,6 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     private val _zapPollConsensus = MutableStateFlow<Int?>(null)
     val zapPollConsensus: StateFlow<Int?> = _zapPollConsensus
-
-    private val _scheduleEnabled = MutableStateFlow(false)
-    val scheduleEnabled: StateFlow<Boolean> = _scheduleEnabled
-
-    private val _scheduleTimestamp = MutableStateFlow<Long?>(null)
-    val scheduleTimestamp: StateFlow<Long?> = _scheduleTimestamp
-
-    fun toggleSchedule() {
-        _scheduleEnabled.value = !_scheduleEnabled.value
-        if (!_scheduleEnabled.value) _scheduleTimestamp.value = null
-    }
-
-    fun setScheduleTimestamp(epochSeconds: Long) {
-        _scheduleTimestamp.value = epochSeconds
-    }
 
     fun togglePoll() {
         _pollEnabled.value = !_pollEnabled.value
@@ -571,18 +555,6 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             return
         }
 
-        if (_scheduleEnabled.value) {
-            val ts = _scheduleTimestamp.value
-            if (ts == null) {
-                _error.value = getApplication<Application>().getString(R.string.error_schedule_date_required)
-                return
-            }
-            if (ts <= System.currentTimeMillis() / 1000) {
-                _error.value = getApplication<Application>().getString(R.string.error_schedule_future)
-                return
-            }
-        }
-
         val interfacePrefs = InterfacePreferences(getApplication())
         val isReply = replyTo != null
         val useTimer = interfacePrefs.isPostUndoTimerEnabled() && (!isReply || interfacePrefs.isPostUndoTimerForReplies())
@@ -699,7 +671,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         if (replyTo != null && _privateReply.value) {
             for (hashtag in _hashtags.value) tags.add(listOf("t", hashtag))
             tags.addAll(Nip30.buildEmojiTagsForContent(content, resolvedEmojis))
-            if (interfacePrefs.isClientTagEnabled()) tags.add(listOf("client", "Dark Wisp"))
+            if (interfacePrefs.isClientTagEnabled()) tags.add(listOf("client", "Scroop"))
             return publishPrivateReply(content, replyTo, tags, signer, relayPool, powPrefs)
         }
 
@@ -810,44 +782,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         tags.addAll(Nip30.buildEmojiTagsForContent(content, resolvedEmojis))
 
         if (interfacePrefs.isClientTagEnabled()) {
-            tags.add(listOf("client", "Dark Wisp"))
-        }
-
-        // Scheduled post — sign with future created_at and send to scheduler relays
-        if (_scheduleEnabled.value && _scheduleTimestamp.value != null) {
-            val scheduledAt = _scheduleTimestamp.value!!
-            val event = signer.signEvent(kind = eventKind, content = finalContent, tags = tags, createdAt = scheduledAt)
-            val msg = ClientMessage.event(event)
-            var sentCount = 0
-            for (url in SCHEDULER_RELAYS) {
-                // Pre-approve auth so the relay auto-signs without prompting
-                relayPool.autoApproveRelayAuth(url)
-                // Connect without sending anything — relay will issue AUTH challenge on open
-                relayPool.connectEphemeralRelay(url)
-                // Wait for auth to complete before sending the EVENT (up to 5s)
-                withTimeoutOrNull(5_000) {
-                    relayPool.authCompleted.first { it == url }
-                }
-                if (relayPool.sendToRelayOrEphemeral(url, msg, skipBadCheck = true)) sentCount++
-            }
-            if (sentCount == 0) {
-                _error.value = getApplication<Application>().getString(R.string.error_scheduler_relay)
-                _publishing.value = false
-                return 0
-            }
-            deleteDraftOnPublish(relayPool, signer)
-            _content.value = TextFieldValue()
-            _mentions.value = emptyList()
-            savedStateHandle.remove<String>("draft_content")
-            savedStateHandle.remove<Array<String>>("draft_mentions")
-            _uploadedUrls.value = emptyList()
-            _uploadedMediaMeta.clear()
-            _altTexts.value = emptyMap()
-            _error.value = null
-            _publishing.value = false
-            _scheduleEnabled.value = false
-            _scheduleTimestamp.value = null
-            return sentCount
+            tags.add(listOf("client", "Scroop"))
         }
 
         // Pubkeys whose inbox relays should also receive this note: the reply target plus
@@ -1248,8 +1183,6 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _zapPollMinSats.value = null
         _zapPollMaxSats.value = null
         _zapPollConsensus.value = null
-        _scheduleEnabled.value = false
-        _scheduleTimestamp.value = null
         clearMentionState()
     }
 }

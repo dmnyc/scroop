@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.foundation.shape.CircleShape
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.EmojiEmotions
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.painterResource
 import com.scroop.app.R
 import androidx.compose.material.icons.outlined.TrackChanges
@@ -91,6 +93,7 @@ import com.scroop.app.relay.TorManager
 import com.scroop.app.repo.AccountInfo
 import com.scroop.app.repo.FiatPreferences
 import com.scroop.app.repo.WalletBalanceDisplayMode
+import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.ui.util.AmountFormatter
 
 private val TorPurple = Color(0xFF9C59D1)
@@ -142,6 +145,8 @@ fun WispDrawerContent(
     // the balance is unknown (never fetched / connecting / errored).
     walletConfigured: Boolean = false,
     walletBalanceMsats: Long? = null,
+    isScrupleWallet: Boolean = false,
+    scrupleBalanceGrains: Long? = null,
     isWatchOnly: Boolean = false,
 ) {
     ModalDrawerSheet(
@@ -472,6 +477,8 @@ fun WispDrawerContent(
                 pubkey = pubkey,
                 walletConfigured = walletConfigured,
                 balanceMsats = walletBalanceMsats,
+                isScrupleWallet = isScrupleWallet,
+                scrupleBalanceGrains = scrupleBalanceGrains,
                 onOpenWallet = onWallet
             )
         }
@@ -755,12 +762,14 @@ fun WispDrawerContent(
             Icon(
                 painter = painterResource(R.drawable.ic_wisp_logo),
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
-                modifier = Modifier.size(16.dp)
+                tint = androidx.compose.ui.graphics.Color.Unspecified,
+                modifier = Modifier
+                    .size(18.dp)
+                    .alpha(0.65f)
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = "wisp v$versionName",
+                text = "Scroop v$versionName",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
             )
@@ -784,6 +793,8 @@ private fun DrawerMiniWalletRow(
     pubkey: String?,
     walletConfigured: Boolean,
     balanceMsats: Long?,
+    isScrupleWallet: Boolean = false,
+    scrupleBalanceGrains: Long? = null,
     onOpenWallet: () -> Unit
 ) {
     val context = LocalContext.current
@@ -825,6 +836,7 @@ private fun DrawerMiniWalletRow(
     val balanceText = when {
         !walletConfigured -> stringResource(R.string.drawer_set_up_wallet)
         displayMode == WalletBalanceDisplayMode.HIDDEN -> "* * * * *"
+        isScrupleWallet -> scrupleBalanceGrains?.let { formatGrains(it) } ?: "\u2026"
         balanceMsats == null ->
             // Never render an unknown balance as "0" — see the matching
             // comment in WalletScreen's balance card.
@@ -860,12 +872,20 @@ private fun DrawerMiniWalletRow(
             // stripe is what sets the widget apart.
             .padding(start = 28.dp, end = 16.dp, top = 12.dp, bottom = 12.dp)
     ) {
-        Icon(
-            painter = painterResource(R.drawable.ic_wallet_outlined),
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(24.dp)
-        )
+        if (isScrupleWallet) {
+            Image(
+                painter = painterResource(R.drawable.ic_scruple_logo),
+                contentDescription = "Scruple",
+                modifier = Modifier.size(24.dp)
+            )
+        } else {
+            Icon(
+                painter = painterResource(R.drawable.ic_wallet_outlined),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(24.dp)
+            )
+        }
         Spacer(Modifier.width(12.dp))
         // One Text so TalkBack reads the figure as a unit.
         AnimatedContent(

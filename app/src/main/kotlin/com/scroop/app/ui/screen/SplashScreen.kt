@@ -14,9 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -48,7 +46,6 @@ import coil3.compose.AsyncImage
 import androidx.compose.foundation.layout.statusBarsPadding
 import com.scroop.app.R
 import com.scroop.app.ui.component.TorCornerButton
-import com.scroop.app.viewmodel.LiveMetrics
 import com.scroop.app.viewmodel.SplashViewModel
 
 private val AVATAR_SIZE = 44.dp
@@ -63,7 +60,6 @@ fun SplashScreen(
     onCancel: (() -> Unit)? = null
 ) {
     val profilePictures by viewModel.profilePictures.collectAsState()
-    val liveMetrics by viewModel.liveMetrics.collectAsState()
     val backgroundColor = MaterialTheme.colorScheme.background
     val surfaceVariant = MaterialTheme.colorScheme.surfaceVariant
 
@@ -195,7 +191,7 @@ fun SplashScreen(
                     }
             )
             Text(
-                text = "dark wisp",
+                text = "Scroop",
                 style = MaterialTheme.typography.titleLarge.copy(
                     fontFamily = FontFamily.SansSerif,
                     fontSize = 56.sp,
@@ -203,7 +199,6 @@ fun SplashScreen(
                 ),
                 color = Color.White
             )
-            liveMetrics?.let { OnlineCard(it) }
 
             Spacer(Modifier.height(32.dp))
 
@@ -232,34 +227,4 @@ fun SplashScreen(
                 .padding(8.dp)
         )
     }
-}
-
-@Composable
-private fun OnlineCard(metrics: LiveMetrics) {
-    Spacer(Modifier.height(16.dp))
-    Card(shape = RoundedCornerShape(24.dp)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF4CAF50))
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = stringResource(R.string.splash_people_online, metrics.online),
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-        }
-    }
-}
-
-private fun formatCount(n: Int): String = when {
-    n >= 1_000_000 -> "${"%.1f".format(n / 1_000_000f)}M"
-    n >= 1_000 -> "${"%.1f".format(n / 1_000f)}k"
-    else -> n.toString()
 }
