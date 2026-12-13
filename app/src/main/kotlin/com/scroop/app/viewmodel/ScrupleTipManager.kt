@@ -12,6 +12,7 @@ import com.scroop.app.relay.OutboxRouter
 import com.scroop.app.relay.RelayPool
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.scruple.ScrupleRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -55,11 +56,11 @@ class ScrupleTipManager(
     private val _tipError = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val tipError: SharedFlow<String> = _tipError
 
-    private val _tipInProgress = MutableStateFlow<Set<String>>(emptySet())
-    val tipInProgress: StateFlow<Set<String>> = _tipInProgress.asStateFlow()
+    private val inFlightTracker = ScrupleKeyTracker()
+    val tipInProgress: StateFlow<Set<String>> = inFlightTracker.activeKeys
 
-    private val _tipAnimating = MutableStateFlow<Set<String>>(emptySet())
-    val tipAnimating: StateFlow<Set<String>> = _tipAnimating.asStateFlow()
+    private val animatingTracker = ScrupleKeyTracker()
+    val tipAnimating: StateFlow<Set<String>> = animatingTracker.activeKeys
 
     /**
      * Locks [amountGrains] to the recipient's `scruple_pk` and publishes the tip event.
@@ -96,7 +97,7 @@ class ScrupleTipManager(
         }
         val inFlightKey = eventId ?: aTag ?: recipientPubkey
         scope.launch {
-            _tipInProgress.value = _tipInProgress.value + inFlightKey
+            inFlightTracker.acquire(inFlightKey)
             try {
                 val fed = pickFederation(mints)
                 val receipt = scrupleRepo.sendP2pk(
@@ -137,15 +138,20 @@ class ScrupleTipManager(
                 Log.i("ScrupleTips", "Sent tip ${amountGrains} grains to ${recipientPubkey.take(8)} event=${event.id.take(8)}")
                 _tipSent.tryEmit(TipSuccess(inFlightKey, recipientPubkey, amountGrains))
                 scope.launch {
-                    _tipAnimating.value = _tipAnimating.value + inFlightKey
-                    delay(1500L)
-                    _tipAnimating.value = _tipAnimating.value - inFlightKey
+                    animatingTracker.acquire(inFlightKey)
+                    try {
+                        delay(1500L)
+                    } finally {
+                        animatingTracker.release(inFlightKey)
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e("ScrupleTips", "Tip failed", e)
                 _tipError.tryEmit(e.message ?: "Tip failed")
             } finally {
-                _tipInProgress.value = _tipInProgress.value - inFlightKey
+                inFlightTracker.release(inFlightKey)
             }
         }
     }
@@ -160,7 +166,34 @@ class ScrupleTipManager(
         mints.firstOrNull { it.fedId in joined }?.let { return it }
         val target = mints.first()
         Log.i("ScrupleTips", "Joining recipient federation ${target.url}")
-        scrupleRepo.joinFederation(target.url)
+        scrupleRepo.ensureFederationJoined(target.fedId, target.url)
         return target
+    }
+}
+
+/**
+ * Thread-safe reference-counted set of active keys exposed as a [StateFlow].
+ * Prevents overlapping tips on the same target from prematurely clearing the active state
+ * when the first tip finishes while a second is still running.
+ */
+internal class ScrupleKeyTracker {
+    private val lock = Any()
+    private val counts = HashMap<String, Int>()
+    private val _activeKeys = MutableStateFlow<Set<String>>(emptySet())
+    val activeKeys: StateFlow<Set<String>> = _activeKeys.asStateFlow()
+
+    fun acquire(key: String) {
+        synchronized(lock) {
+            counts[key] = (counts[key] ?: 0) + 1
+            _activeKeys.value = counts.keys.toSet()
+        }
+    }
+
+    fun release(key: String) {
+        synchronized(lock) {
+            val remaining = (counts[key] ?: 0) - 1
+            if (remaining <= 0) counts.remove(key) else counts[key] = remaining
+            _activeKeys.value = counts.keys.toSet()
+        }
     }
 }
