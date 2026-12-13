@@ -53,6 +53,9 @@ sealed class WalletState {
     object NotConnected : WalletState()
     object Connecting : WalletState()
     data class Connected(val balanceMsats: Long) : WalletState()
+
+    /** Scruple eCash wallet connected; balance is in grains (1 XSL = 100,000,000 grains). */
+    data class ConnectedScruple(val balanceGrains: Long) : WalletState()
     data class Error(val message: String) : WalletState()
 }
 
@@ -144,7 +147,8 @@ class WalletViewModel(
     val keyRepo: KeyRepository,
     private val contentResolver: ContentResolver? = null,
     private val paymentTargetRepo: PaymentTargetRepository? = null,
-    private val getSigner: () -> NostrSigner? = { null }
+    private val getSigner: () -> NostrSigner? = { null },
+    val scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null
 ) : ViewModel() {
     private val accountScope = AccountSessionScope(viewModelScope)
     private var accountSuspended = false
@@ -358,6 +362,11 @@ class WalletViewModel(
             WalletMode.SPARK -> {
                 if (sparkRepo.hasMnemonic()) {
                     connectSparkWallet()
+                }
+            }
+            WalletMode.SCRUPLE -> {
+                if (scrupleRepo?.hasWallet() == true) {
+                    connectScrupleWallet()
                 }
             }
             WalletMode.NONE -> {}
@@ -898,6 +907,94 @@ class WalletViewModel(
         connectSparkWallet()
     }
 
+    // --- Scruple eCash Connection ---
+
+    private val _scrupleBackupMnemonic = MutableStateFlow<String?>(null)
+
+    /** True once the user created their Scruple wallet; drives the wallet screen branch. */
+    val scrupleBackupMnemonic: StateFlow<String?> = _scrupleBackupMnemonic
+
+    /**
+     * Create (or open) the account's Scruple wallet and make it the active wallet.
+     * Zero-config: the wallet auto-joins the default testnet federation, and the fresh
+     * mnemonic is surfaced once via [scrupleBackupMnemonic] for the backup prompt.
+     */
+    fun createScrupleWallet() {
+        val repo = scrupleRepo ?: run {
+            _walletState.value = WalletState.Error("Scruple wallet unavailable")
+            return
+        }
+        clearWalletDisplayState()
+        walletModeRepo.setMode(WalletMode.SCRUPLE)
+        _walletMode.value = WalletMode.SCRUPLE
+        skipAutoCreate = false
+        walletModeRepo.setAutoCreateSkipped(false)
+        _walletState.value = WalletState.Connecting
+        accountScope.launch {
+            try {
+                val mnemonic = repo.openOrCreate()
+                if (mnemonic != null) _scrupleBackupMnemonic.value = mnemonic
+                _walletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
+                rescanScrupleTips()
+                repo.recoverPending()
+            } catch (e: Exception) {
+                _walletState.value = WalletState.Error(e.message ?: "Failed to create Scruple wallet")
+            }
+        }
+    }
+
+    fun acknowledgeScrupleBackup() {
+        _scrupleBackupMnemonic.value = null
+        scrupleRepo?.setSeedBackupAcknowledged(true)
+    }
+
+    fun connectScrupleWallet(silent: Boolean = false) {
+        val repo = scrupleRepo ?: return
+        walletModeRepo.setMode(WalletMode.SCRUPLE)
+        _walletMode.value = WalletMode.SCRUPLE
+        if (!silent) _walletState.value = WalletState.Connecting
+        accountScope.launch {
+            try {
+                repo.openOrCreate()
+                _walletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
+                rescanScrupleTips()
+                repo.recoverPending()
+            } catch (e: Exception) {
+                if (!silent) _walletState.value = WalletState.Error(e.message ?: "Scruple wallet failed to connect")
+            }
+        }
+    }
+
+    private fun refreshScrupleState() {
+        val repo = scrupleRepo ?: run {
+            _walletState.value = WalletState.NotConnected
+            return
+        }
+        if (repo.isConnected.value) {
+            accountScope.launch { repo.refresh() }
+            _walletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
+        } else if (repo.hasWallet()) {
+            connectScrupleWallet(silent = true)
+        } else {
+            _walletState.value = WalletState.NotConnected
+        }
+    }
+
+    /**
+     * Re-run the `tips` REQ after the wallet opens: relays replay recent kind:9322 events,
+     * so tips that arrived while the wallet was closed get claimed now.
+     */
+    private fun rescanScrupleTips() {
+        val me = keyRepo.getPubkeyHex() ?: return
+        val filter = com.scroop.app.nostr.Filter(
+            kinds = listOf(com.scroop.app.nostr.NipScrupleTips.KIND),
+            pTags = listOf(me),
+            since = System.currentTimeMillis() / 1000 - 30L * 24 * 3600,
+            limit = 100
+        )
+        relayPool.sendToReadRelays(com.scroop.app.nostr.ClientMessage.req("tips", filter))
+    }
+
     private fun connectSparkWallet(silent: Boolean = false) {
         walletModeRepo.setMode(WalletMode.SPARK)
         _walletMode.value = WalletMode.SPARK
@@ -1030,6 +1127,9 @@ class WalletViewModel(
                 sparkRepo.disconnect()
                 sparkRepo.clearMnemonic()
             }
+            WalletMode.SCRUPLE -> {
+                scrupleRepo?.deleteWallet()
+            }
             WalletMode.NONE -> {}
         }
 
@@ -1067,6 +1167,9 @@ class WalletViewModel(
                 sparkRepo.disconnect()
                 sparkRepo.clearMnemonic()
             }
+            WalletMode.SCRUPLE -> {
+                scrupleRepo?.disconnect()
+            }
             WalletMode.NONE -> {}
         }
 
@@ -1090,6 +1193,7 @@ class WalletViewModel(
         accountScope.stop()
         nwcRepo.disconnectAndJoin()
         sparkRepo.disconnectAndJoin()
+        scrupleRepo?.disconnect()
 
         _walletMode.value = WalletMode.NONE
         _walletState.value = WalletState.NotConnected
@@ -1125,6 +1229,12 @@ class WalletViewModel(
         _seedBackupAcked.value = sparkRepo.isSeedBackupAcknowledged()
         skipAutoCreate = walletModeRepo.isAutoCreateSkipped()
         val mode = _walletMode.value
+
+        // Scruple is not a Lightning provider — its state comes from the SDK snapshot.
+        if (mode == WalletMode.SCRUPLE && scrupleRepo != null) {
+            refreshScrupleState()
+            return
+        }
         val provider = activeProvider
 
         if (!provider.hasConnection()) {
@@ -1140,12 +1250,14 @@ class WalletViewModel(
             when (mode) {
                 WalletMode.NWC -> connectNwcWallet(nwcRepo.getConnectionString() ?: "", silent = true)
                 WalletMode.SPARK -> connectSparkWallet(silent = true)
+                WalletMode.SCRUPLE -> connectScrupleWallet(silent = true)
                 WalletMode.NONE -> {}
             }
         } else {
             when (mode) {
                 WalletMode.NWC -> connectNwcWallet(nwcRepo.getConnectionString() ?: "")
                 WalletMode.SPARK -> connectSparkWallet()
+                WalletMode.SCRUPLE -> connectScrupleWallet()
                 WalletMode.NONE -> {}
             }
         }

@@ -12,6 +12,7 @@ import androidx.compose.material3.Scaffold
 import com.scroop.app.ui.screen.BroadcastStatusBar
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -54,6 +55,8 @@ import com.scroop.app.ui.component.NotifBlipSound
 import com.scroop.app.ui.component.BottomTab
 import com.scroop.app.ui.component.WispBottomBar
 import com.scroop.app.ui.component.ZapDialog
+import com.scroop.app.ui.component.LocalScrupleTipUi
+import com.scroop.app.ui.component.WheatTipAnimation
 import com.scroop.app.ui.component.pendingEmojiReactCallback
 import com.scroop.app.ui.component.AuthApprovalDialog
 import com.scroop.app.ui.screen.BlossomServersScreen
@@ -230,7 +233,8 @@ fun WispNavHost(
                     feedViewModel.keyRepo,
                     appContext.contentResolver,
                     paymentTargetRepo = feedViewModel.paymentTargetRepo,
-                    getSigner = { feedViewModel.signer }
+                    getSigner = { feedViewModel.signer },
+                    scrupleRepo = feedViewModel.scrupleRepo
                 ) as T
             }
         }
@@ -510,6 +514,35 @@ fun WispNavHost(
         }
     }
 
+    // Scruple Tips: ambient handle for ZapDialog's tip-mode swap, plus the
+    // wheat-grow animation on send and toasts for claims/errors.
+    val scrupleTipUi = remember {
+        com.scroop.app.ui.component.ScrupleTipUi(feedViewModel.scrupleTips) {
+            feedViewModel.scrupleRepo.isConnected.value
+        }
+    }
+    var wheatTipLabel by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        feedViewModel.scrupleTips.tipSent.collect { success ->
+            wheatTipLabel = com.scroop.app.repo.scruple.formatGrainsXsl(success.amountGrains)
+        }
+    }
+    LaunchedEffect(Unit) {
+        feedViewModel.scrupleTips.tipError.collect { message ->
+            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+    LaunchedEffect(Unit) {
+        feedViewModel.scrupleTipReceiver.claimed.collect { claimed ->
+            android.widget.Toast.makeText(
+                context,
+                "Received a ${com.scroop.app.repo.scruple.formatGrainsXsl(claimed.amountGrains)} tip",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+            walletViewModel.refreshState()
+        }
+    }
+
     var isReplyAnimating by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         notificationsViewModel.replyReceived.collect {
@@ -707,6 +740,9 @@ fun WispNavHost(
     var pipFullScreenAspectRatio by remember { mutableStateOf(16f / 9f) }
 
     Box(modifier = Modifier.padding(innerPadding)) {
+    CompositionLocalProvider(
+        LocalScrupleTipUi provides scrupleTipUi
+    ) {
     NavHost(
         navController = navController,
         startDestination = startDestination
@@ -1132,7 +1168,8 @@ fun WispNavHost(
                 viewModel = profileViewModel,
                 relayPool = feedViewModel.relayPool,
                 onBack = { navController.popBackStack() },
-                signer = activeSigner
+                signer = activeSigner,
+                scrupleRepo = feedViewModel.scrupleRepo
             )
         }
 
@@ -1333,6 +1370,7 @@ fun WispNavHost(
                     zapPrefsRepo = feedViewModel.zapPrefs,
                     canPrivateZap = feedViewModel.hasLocalKeypair && userHasDmRelays && recipientHasDmRelays,
                     recipientPubkey = searchZapTarget?.pubkey,
+                    tipTargetEventId = searchZapTarget?.id,
                     recipientHasLud16 = (searchZapTarget?.pubkey)?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     fetchPaymentTargets = feedViewModel::fetchPaymentTargets,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
@@ -1723,6 +1761,7 @@ fun WispNavHost(
                     canPrivateZap = feedViewModel.hasLocalKeypair && feedViewModel.relayPool.hasDmRelays() && recipientHasDmRelays,
                     initialSatsHint = groupRoomZapInitialSats,
                     recipientPubkey = groupRoomZapTarget?.pubkey,
+                    tipTargetEventId = groupRoomZapTarget?.id,
                     recipientHasLud16 = (groupRoomZapTarget?.pubkey)?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     fetchPaymentTargets = feedViewModel::fetchPaymentTargets,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
@@ -2006,6 +2045,7 @@ fun WispNavHost(
                     canPrivateZap = feedViewModel.hasLocalKeypair && threadUserHasDmRelays && threadRecipientHasDmRelays,
                     forcePrivate = threadZapTarget?.id?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     recipientPubkey = threadZapTarget?.pubkey,
+                    tipTargetEventId = threadZapTarget?.id,
                     recipientHasLud16 = (threadZapTarget?.pubkey)?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     fetchPaymentTargets = feedViewModel::fetchPaymentTargets,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
@@ -2189,6 +2229,7 @@ fun WispNavHost(
                     zapPrefsRepo = feedViewModel.zapPrefs,
                     canPrivateZap = feedViewModel.hasLocalKeypair && hashtagUserHasDmRelays && hashtagRecipientHasDmRelays,
                     recipientPubkey = hashtagZapTarget?.pubkey,
+                    tipTargetEventId = hashtagZapTarget?.id,
                     recipientHasLud16 = (hashtagZapTarget?.pubkey)?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     fetchPaymentTargets = feedViewModel::fetchPaymentTargets,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
@@ -2354,6 +2395,7 @@ fun WispNavHost(
                     zapPrefsRepo = feedViewModel.zapPrefs,
                     canPrivateZap = feedViewModel.hasLocalKeypair && setFeedUserHasDmRelays && setFeedRecipientHasDmRelays,
                     recipientPubkey = setFeedZapTarget?.pubkey,
+                    tipTargetEventId = setFeedZapTarget?.id,
                     recipientHasLud16 = (setFeedZapTarget?.pubkey)?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     fetchPaymentTargets = feedViewModel::fetchPaymentTargets,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
@@ -2533,6 +2575,7 @@ fun WispNavHost(
                     zapPrefsRepo = feedViewModel.zapPrefs,
                     canPrivateZap = feedViewModel.hasLocalKeypair && articleUserHasDmRelays && articleRecipientHasDmRelays,
                     recipientPubkey = articleZapTarget?.pubkey,
+                    tipTargetEventId = articleZapTarget?.id,
                     recipientHasLud16 = (articleZapTarget?.pubkey)?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     fetchPaymentTargets = feedViewModel::fetchPaymentTargets,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
@@ -2766,6 +2809,7 @@ fun WispNavHost(
                     // (the chat host is what's interesting to identify), else
                     // fall back to the post author.
                     recipientPubkey = liveZapRecipientOverride ?: liveZapTarget?.pubkey,
+                    tipTargetEventId = liveZapTarget?.id,
                     recipientHasLud16 = (liveZapRecipientOverride ?: liveZapTarget?.pubkey)?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     fetchPaymentTargets = feedViewModel::fetchPaymentTargets,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
@@ -3151,7 +3195,7 @@ fun WispNavHost(
             val scope = rememberCoroutineScope()
             BackHandler(onBack = onBack)
             LaunchedEffect(Unit) {
-                onboardingViewModel.startDiscovery(feedViewModel.sparkRepo, feedViewModel.walletModeRepo)
+                onboardingViewModel.startDiscovery(feedViewModel.sparkRepo, feedViewModel.walletModeRepo, feedViewModel.scrupleRepo)
             }
             OnboardingScreen(
                 viewModel = onboardingViewModel,
@@ -3161,7 +3205,8 @@ fun WispNavHost(
                                 feedViewModel.relayPool,
                                 sparkRepo = feedViewModel.sparkRepo,
                                 walletModeRepo = feedViewModel.walletModeRepo,
-                                signer = activeSigner
+                                signer = activeSigner,
+                                scrupleRepo = feedViewModel.scrupleRepo
                             )) {
                             navController.navigate(Routes.ONBOARDING_SUGGESTIONS) {
                                 popUpTo(Routes.ONBOARDING_PROFILE) { inclusive = true }
@@ -3347,6 +3392,7 @@ fun WispNavHost(
                     canPrivateZap = feedViewModel.hasLocalKeypair && notifUserHasDmRelays && notifRecipientHasDmRelays,
                     forcePrivate = notifZapTarget?.id?.let { feedViewModel.eventRepo.isPrivate(it) } == true,
                     recipientPubkey = notifZapTarget?.pubkey,
+                    tipTargetEventId = notifZapTarget?.id,
                     recipientHasLud16 = (notifZapTarget?.pubkey)?.let { zapRecipientHasLud16(feedViewModel, it) } ?: true,
                     fetchPaymentTargets = feedViewModel::fetchPaymentTargets,
                     profileLookup = { feedViewModel.profileRepo.get(it) }
@@ -3618,6 +3664,16 @@ fun WispNavHost(
             .padding(bottom = 16.dp)
     )
     NsecPasteWarningOverlay()
+
+    // --- Scruple Tips: send animation + receive feedback ---------------------
+    if (wheatTipLabel != null) {
+        WheatTipAnimation(
+            amountLabel = wheatTipLabel,
+            onFinished = { wheatTipLabel = null },
+            modifier = Modifier.matchParentSize()
+        )
+    }
+    } // CompositionLocalProvider(LocalScrupleTipUi)
     } // Box
 
     } // Scaffold

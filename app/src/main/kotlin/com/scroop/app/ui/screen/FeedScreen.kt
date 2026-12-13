@@ -583,6 +583,7 @@ fun FeedScreen(
             zapPrefsRepo = viewModel.zapPrefs,
             canPrivateZap = userHasDmRelays && recipientHasDmRelays,
             recipientPubkey = zapTargetEvent?.pubkey,
+            tipTargetEventId = zapTargetEvent?.id,
             // Unknown profile -> assume zappable; the send path surfaces the error.
             recipientHasLud16 = zapTargetEvent?.pubkey?.let { pk ->
                 viewModel.eventRepo.getProfileData(pk)?.let { !it.lud16.isNullOrBlank() }
@@ -619,6 +620,7 @@ fun FeedScreen(
             onGoToWallet = onWallet,
             zapPrefsRepo = viewModel.zapPrefs,
             recipientPubkey = pollEvent.pubkey,
+            tipTargetEventId = pollEvent.id,
             profileLookup = { viewModel.profileRepo.get(it) }
         )
     }

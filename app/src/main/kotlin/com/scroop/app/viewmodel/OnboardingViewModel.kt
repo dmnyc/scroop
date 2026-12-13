@@ -147,7 +147,11 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun startDiscovery(sparkRepo: SparkRepository? = null, walletModeRepo: WalletModeRepository? = null) {
+    fun startDiscovery(
+        sparkRepo: SparkRepository? = null,
+        walletModeRepo: WalletModeRepository? = null,
+        scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null
+    ) {
         // Reset state from any previous onboarding run (ViewModel survives logout)
         suggestionsJob?.cancel()
         suggestionsJob = null
@@ -175,6 +179,9 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         if (sparkRepo != null && realKeypair != null) {
             sparkRepo.reload(pubHex)
         }
+        if (scrupleRepo != null && realKeypair != null) {
+            scrupleRepo.reload(pubHex)
+        }
 
         viewModelScope.launch {
             val relays = RelayProber.discoverAndSelect(
@@ -195,6 +202,18 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
+            // Pre-open the Scruple eCash wallet (the default wallet): creates the
+            // wallet and joins the default federation so finishProfile can advertise
+            // `scruple_pk` in kind:0 without waiting on first open.
+            if (scrupleRepo != null) {
+                launch {
+                    try {
+                        scrupleRepo.openOrCreate()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Scruple wallet pre-open failed: ${e.message}")
+                    }
+                }
+            }
         }
     }
 
@@ -206,7 +225,8 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         relayPool: RelayPool,
         sparkRepo: SparkRepository? = null,
         walletModeRepo: WalletModeRepository? = null,
-        signer: NostrSigner? = null
+        signer: NostrSigner? = null,
+        scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null
     ): Boolean {
         val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return false
         val relays = _discoveredRelays.value ?: RelayConfig.DEFAULTS
@@ -245,6 +265,28 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
+            // Scruple eCash is Scroop's default wallet: open it (creating the wallet
+            // and joining the default federation if needed), make it the active mode,
+            // and collect the fields to advertise in kind:0.
+            var scruplePk: String? = null
+            var scrupleMints: List<Pair<String, String>> = emptyList()
+            if (scrupleRepo != null) {
+                try {
+                    scrupleRepo.openOrCreate()
+                    scruplePk = scrupleRepo.sqisignPubkeyHex
+                    if (scruplePk != null) {
+                        walletModeRepo?.setMode(WalletMode.SCRUPLE)
+                        scrupleMints = scrupleRepo.snapshot.value?.federations
+                            ?.mapNotNull { fed ->
+                                fed.guardianUrls.firstOrNull()?.let { url -> fed.federationId to url }
+                            }
+                            ?: emptyList()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Scruple wallet setup failed: ${e.message}")
+                }
+            }
+
             _phase.value = OnboardingPhase.BROADCASTING
 
             val relayTags = Nip65.buildRelayTags(relays)
@@ -260,6 +302,19 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 if (_about.value.isNotBlank()) put("about", JsonPrimitive(_about.value))
                 if (_picture.value.isNotBlank()) put("picture", JsonPrimitive(_picture.value))
                 if (lightningAddress != null) put("lud16", JsonPrimitive(lightningAddress))
+                if (scruplePk != null) {
+                    put("scruple_pk", JsonPrimitive(scruplePk))
+                    if (scrupleMints.isNotEmpty()) {
+                        put("scruple_mints", kotlinx.serialization.json.buildJsonArray {
+                            scrupleMints.forEach { (fedId, url) ->
+                                add(buildJsonObject {
+                                    put("fed_id", JsonPrimitive(fedId))
+                                    put("url", JsonPrimitive(url))
+                                })
+                            }
+                        })
+                    }
+                }
             }.toString()
 
             if (content != "{}") {

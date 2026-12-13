@@ -142,6 +142,16 @@ dependencies {
     implementation(libs.objectbox.android)
     implementation(libs.objectbox.kotlin)
     implementation(libs.breez.sdk.spark)
+    // Scruple eCash (SIP-0002) wallet engine. The SDK's core module is a JVM artifact that
+    // pulls the desktop JNA jar; Android needs the AAR variant, which carries
+    // libjnidispatch.so per ABI, so the JVM jar is excluded here the same way the SDK's own
+    // Android module excludes it.
+    implementation(libs.scruple.cash.android) {
+        exclude(group = "net.java.dev.jna", module = "jna")
+    }
+    implementation(libs.jna) {
+        artifact { type = "aar" }
+    }
     implementation(libs.kmp.tor.runtime)
     implementation(libs.kmp.tor.runtime.service.ui)
     implementation(libs.kmp.tor.resource.exec)

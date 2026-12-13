@@ -1,0 +1,158 @@
+package com.scroop.app.nostr
+
+import money.scruple.ecash.Grains
+import money.scruple.ecash.TokenInfo
+import money.scruple.ecash.TokenLockInfo
+import money.scruple.ecash.TokenNoteInfo
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Pure-codec tests for Scruple Tips (`kind:9322`): tag building, tolerant parsing,
+ * Mode-1 offline validation, claimable-amount filtering and the (fed_id, tree_id,
+ * leaf_index) dedupe keys. Token decoding itself is a native SDK call and is not
+ * exercised here — tests hand-construct [TokenInfo] instead.
+ */
+class NipScrupleTipsTest {
+
+    private val fedId = "a".repeat(64)
+    private val recipient = "b".repeat(64)
+    private val sender = "c".repeat(64)
+    private val scruplePk = "01".repeat(83) // SQIsign R3 L1 pubkey = 166 hex chars
+
+    private fun event(tags: List<List<String>>, content: String = "gm") = NostrEvent(
+        id = "d".repeat(64), pubkey = sender, created_at = 1_700_000_000L,
+        kind = NipScrupleTips.KIND, tags = tags, content = content, sig = "s"
+    )
+
+    private fun p2pkNote(treeId: Int, leafIndex: Long, amount: Long, locktime: Long = 0L) =
+        TokenNoteInfo(treeId, leafIndex, Grains.of(amount), TokenLockInfo.P2pk(scruplePk, locktime, ""))
+
+    private fun tokenInfo(notes: List<TokenNoteInfo>, fed: String = fedId) = TokenInfo(
+        version = 4, suiteId = 0, federationId = fed, gatewayUrl = "https://testmint.scruple.money",
+        memo = "", totalAmount = Grains.of(notes.sumOf { it.amount.value }),
+        noteCount = notes.size, notes = notes
+    )
+
+    @Test
+    fun `buildTags emits scash p u amount and lowercases ids`() {
+        val tags = NipScrupleTips.buildTags(
+            token = " scashA1abc ", recipientPubkey = recipient.uppercase(),
+            fedId = fedId.uppercase(), fedUrl = "https://testmint.scruple.money/",
+            amountGrains = 100_000_000L, targetEventId = "e".repeat(64).uppercase(),
+            targetRelayHint = "wss://relay.damus.io", targetKind = 1
+        )
+        assertEquals("scashA1abc", tags.first { it[0] == "scash" }[1])
+        assertEquals(recipient, tags.first { it[0] == "p" }[1])
+        val u = tags.first { it[0] == "u" }
+        assertEquals(fedId, u[1])
+        assertEquals("https://testmint.scruple.money", u[2])
+        assertEquals("100000000", tags.first { it[0] == "amount" }[1])
+        val e = tags.first { it[0] == "e" }
+        assertEquals("e".repeat(64), e[1])
+        assertEquals("wss://relay.damus.io", e[2])
+        assertEquals("1", tags.first { it[0] == "k" }[1])
+    }
+
+    @Test
+    fun `buildTags omits url when absent and target tags when untipped`() {
+        val tags = NipScrupleTips.buildTags(
+            token = "scashA1x", recipientPubkey = recipient,
+            fedId = fedId, fedUrl = null, amountGrains = 1L
+        )
+        assertEquals(listOf("u", fedId), tags.first { it[0] == "u" })
+        assertNull(tags.firstOrNull { it[0] == "e" })
+        assertNull(tags.firstOrNull { it[0] == "a" })
+        assertNull(tags.firstOrNull { it[0] == "k" })
+    }
+
+    @Test
+    fun `parse round-trips a full tip and rejects malformed events`() {
+        val tags = NipScrupleTips.buildTags(
+            token = "scashA1token", recipientPubkey = recipient, fedId = fedId,
+            fedUrl = "https://testmint.scruple.money", amountGrains = 5_000L,
+            targetEventId = "e".repeat(64), targetKind = 1
+        )
+        val tip = NipScrupleTips.parse(event(tags))
+        assertNotNull(tip)
+        assertEquals("scashA1token", tip!!.token)
+        assertEquals(recipient, tip.recipientPubkey)
+        assertEquals(fedId, tip.fedId)
+        assertEquals("https://testmint.scruple.money", tip.fedUrl)
+        assertEquals(5_000L, tip.amountGrains)
+        assertEquals("e".repeat(64), tip.targetEventId)
+        assertEquals(1, tip.targetKind)
+        assertEquals("gm", tip.message)
+
+        // Missing scash tag, bad p tag, wrong kind all parse to null.
+        assertNull(NipScrupleTips.parse(event(tags.filterNot { it[0] == "scash" })))
+        assertNull(NipScrupleTips.parse(event(tags.map { if (it[0] == "p") listOf("p", "nope") else it })))
+        assertNull(
+            NipScrupleTips.parse(
+                event(tags).copy(kind = 1)
+            )
+        )
+    }
+
+    @Test
+    fun `validateForRecipient enforces fed match, joined set and P2PK lock`() {
+        val tip = NipScrupleTips.parse(
+            event(NipScrupleTips.buildTags("scashA1t", recipient, fedId, null, 3L))
+        )!!
+        val good = tokenInfo(listOf(p2pkNote(3, 0, 1L), p2pkNote(3, 1, 2L)))
+
+        assertEquals(good, NipScrupleTips.validateForRecipient(tip, good, scruplePk.uppercase(), setOf(fedId)))
+        // Federation mismatch between token and u tag.
+        assertNull(NipScrupleTips.validateForRecipient(tip, tokenInfo(good.notes, fed = "f".repeat(64)), scruplePk, setOf(fedId)))
+        // Federation not joined.
+        assertNull(NipScrupleTips.validateForRecipient(tip, good, scruplePk, emptySet()))
+        // A bearer note is not claimable by this recipient.
+        val bearer = tokenInfo(listOf(p2pkNote(3, 0, 1L), TokenNoteInfo(3, 1, Grains.of(2L), TokenLockInfo.Bearer)))
+        assertNull(NipScrupleTips.validateForRecipient(tip, bearer, scruplePk, setOf(fedId)))
+        // Locked to someone else's SQIsign key.
+        val other = tokenInfo(listOf(p2pkNote(3, 0, 1L)).map {
+            TokenNoteInfo(it.treeId, it.leafIndex, it.amount, TokenLockInfo.P2pk("ff".repeat(83), 0L, ""))
+        })
+        assertNull(NipScrupleTips.validateForRecipient(tip, other, scruplePk, setOf(fedId)))
+        // Empty token.
+        assertNull(NipScrupleTips.validateForRecipient(tip, tokenInfo(emptyList()), scruplePk, setOf(fedId)))
+    }
+
+    @Test
+    fun `claimableGrains excludes locktime notes`() {
+        val info = tokenInfo(
+            listOf(
+                p2pkNote(3, 0, 100L),
+                p2pkNote(3, 1, 50L, locktime = 1_800_000_000L),
+                p2pkNote(3, 2, 25L)
+            )
+        )
+        assertEquals(125L, NipScrupleTips.claimableGrains(info))
+    }
+
+    @Test
+    fun `noteKeys produce fed-tree-leaf dedupe keys`() {
+        val info = tokenInfo(listOf(p2pkNote(3, 7, 1L), p2pkNote(4, 0, 2L)))
+        assertEquals(listOf("$fedId:3:7", "$fedId:4:0"), NipScrupleTips.noteKeys(fedId, info))
+    }
+
+    @Test
+    fun `targets matches e and a tags case-insensitively for event ids`() {
+        val tip = NipScrupleTips.parse(
+            event(
+                NipScrupleTips.buildTags(
+                    "scashA1t", recipient, fedId, null, 1L,
+                    targetEventId = "e".repeat(64), targetATag = "30023:$sender:post"
+                )
+            )
+        )!!
+        assertTrue(NipScrupleTips.targets(tip, eventId = "E".repeat(64)))
+        assertTrue(NipScrupleTips.targets(tip, aTag = "30023:$sender:post"))
+        assertFalse(NipScrupleTips.targets(tip, eventId = "f".repeat(64)))
+        assertFalse(NipScrupleTips.targets(tip))
+    }
+}

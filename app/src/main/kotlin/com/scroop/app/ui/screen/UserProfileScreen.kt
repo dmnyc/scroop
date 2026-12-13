@@ -298,6 +298,7 @@ fun UserProfileScreen(
             zapPrefsRepo = zapPrefs,
             canPrivateZap = resolvedCanPrivateZap,
             recipientPubkey = zapTargetEvent?.pubkey,
+            tipTargetEventId = zapTargetEvent?.id,
             recipientHasLud16 = zapTargetEvent?.pubkey?.let { pk ->
                 eventRepo?.getProfileData(pk)?.let { !it.lud16.isNullOrBlank() }
             } ?: true,

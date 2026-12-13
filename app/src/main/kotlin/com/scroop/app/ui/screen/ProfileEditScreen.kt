@@ -71,7 +71,8 @@ fun ProfileEditScreen(
     viewModel: ProfileViewModel,
     relayPool: RelayPool,
     onBack: () -> Unit,
-    signer: com.scroop.app.nostr.NostrSigner? = null
+    signer: com.scroop.app.nostr.NostrSigner? = null,
+    scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null
 ) {
     val name by viewModel.name.collectAsState()
     val about by viewModel.about.collectAsState()
@@ -355,7 +356,7 @@ fun ProfileEditScreen(
 
             Button(
                 onClick = {
-                    if (viewModel.publishProfile(relayPool, signer = signer)) onBack()
+                    if (viewModel.publishProfile(relayPool, signer = signer, scrupleRepo = scrupleRepo)) onBack()
                 },
                 enabled = !publishing,
                 modifier = Modifier.fillMaxWidth()

@@ -129,6 +129,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import com.scroop.app.ui.component.WithdrawOnchainSheet
+import com.scroop.app.ui.component.WheatGlyph
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -219,7 +220,15 @@ fun WalletScreen(
 ) {
     val walletState by viewModel.walletState.collectAsState()
     val currentPage by viewModel.currentPage.collectAsState()
+    val walletMode by viewModel.walletMode.collectAsState()
     var showWithdrawOnchain by remember { mutableStateOf(false) }
+
+    // Scruple eCash is a self-contained wallet flow with its own screen; it never
+    // enters the Lightning (Spark/NWC) page stack.
+    if (walletMode == WalletMode.SCRUPLE && viewModel.scrupleRepo != null) {
+        ScrupleWalletScreen(viewModel, onBack)
+        return
+    }
 
     if (showWithdrawOnchain) {
         WithdrawOnchainSheet(
@@ -297,6 +306,7 @@ fun WalletScreen(
         when (walletState) {
             is WalletState.NotConnected,
             is WalletState.Connecting,
+            is WalletState.ConnectedScruple,
             is WalletState.Error -> {
                 // RestoreFromRelay has its own verticalScroll, so render it outside the scrolling Column
                 if (currentPage is WalletPage.RestoreFromRelay) {
@@ -326,7 +336,8 @@ fun WalletScreen(
                     ) {
                         WalletModeSelectionContent(
                             onSelectNwc = { viewModel.selectNwcMode() },
-                            onSelectSpark = { viewModel.selectSparkMode() }
+                            onSelectSpark = { viewModel.selectSparkMode() },
+                            onSelectScruple = { viewModel.createScrupleWallet() }
                         )
                     }
                 } else {
@@ -3483,7 +3494,8 @@ private fun TxDetailRow(
 @Composable
 private fun WalletModeSelectionContent(
     onSelectNwc: () -> Unit,
-    onSelectSpark: () -> Unit
+    onSelectSpark: () -> Unit,
+    onSelectScruple: () -> Unit = {}
 ) {
     val accent = WispThemeColors.zapColor
 
@@ -3529,8 +3541,19 @@ private fun WalletModeSelectionContent(
 
         Spacer(Modifier.weight(2f))
 
-        // Spark — primary, full-bleed orange with glowing shadow stack.
+        // Scruple — primary, full-bleed wheat-gold with glowing shadow stack.
+        // Default wallet: zero-config eCash, tips recipients on Nostr.
         WalletPrimaryRow(
+            leadingIcon = {
+                WheatGlyph(modifier = Modifier.size(30.dp))
+            },
+            title = stringResource(R.string.wallet_scruple_title),
+            subtitle = stringResource(R.string.wallet_scruple_subtitle_recommended),
+            onClick = onSelectScruple
+        )
+        Spacer(Modifier.height(12.dp))
+        // Spark — peer-level dark surface row.
+        WalletModeRow(
             leadingIcon = {
                 Image(
                     painter = painterResource(R.drawable.ic_spark_logo),
@@ -3540,7 +3563,7 @@ private fun WalletModeSelectionContent(
                 )
             },
             title = stringResource(R.string.wallet_spark_title),
-            subtitle = stringResource(R.string.wallet_spark_subtitle_recommended),
+            subtitle = stringResource(R.string.wallet_spark_subtitle),
             onClick = onSelectSpark
         )
         Spacer(Modifier.height(12.dp))

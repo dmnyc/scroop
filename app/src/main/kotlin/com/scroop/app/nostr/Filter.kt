@@ -16,6 +16,8 @@ data class Filter(
     val tTags: List<String>? = null,
     val qTags: List<String>? = null,
     val aTags: List<String>? = null,
+    /** U tags — Scruple Tip federation-id queries (#u), per the Scruple Tips NIP. */
+    val uTags: List<String>? = null,
     /** Uppercase P tags — used for zap receipt sender queries (#P). */
     val bigPTags: List<String>? = null,
     /** Uppercase E tags — NIP-22 comment root scope (#E). Lowercase #e only
@@ -38,6 +40,7 @@ data class Filter(
         tTags?.let { put("#t", buildJsonArray { it.forEach { t -> add(JsonPrimitive(t)) } }) }
         qTags?.let { put("#q", buildJsonArray { it.forEach { q -> add(JsonPrimitive(q)) } }) }
         aTags?.let { put("#a", buildJsonArray { it.forEach { a -> add(JsonPrimitive(a)) } }) }
+        uTags?.let { put("#u", buildJsonArray { it.forEach { u -> add(JsonPrimitive(u)) } }) }
         bigPTags?.let { put("#P", buildJsonArray { it.forEach { p -> add(JsonPrimitive(p)) } }) }
         bigETags?.let { put("#E", buildJsonArray { it.forEach { e -> add(JsonPrimitive(e)) } }) }
         since?.let { put("since", JsonPrimitive(it)) }

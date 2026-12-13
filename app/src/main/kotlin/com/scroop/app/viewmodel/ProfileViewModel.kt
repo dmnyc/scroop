@@ -51,6 +51,12 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
     private val _clinkOffer = MutableStateFlow("")
     val clinkOffer: StateFlow<String> = _clinkOffer
 
+    // Scruple advertisement carried through profile edits so editing name/bio never
+    // silently drops `scruple_pk` / `scruple_mints` from kind:0. Overwritten from the
+    // live wallet in publishProfile when the Scruple wallet is connected.
+    private var scruplePk: String? = null
+    private var scrupleMints: List<com.scroop.app.nostr.ScrupleMintEntry> = emptyList()
+
     private val _publishing = MutableStateFlow(false)
     val publishing: StateFlow<Boolean> = _publishing
 
@@ -113,6 +119,8 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
             _banner.value = profile.banner ?: ""
             _lud16.value = profile.lud16 ?: ""
             _clinkOffer.value = profile.clinkOffer ?: ""
+            scruplePk = profile.scruplePk
+            scrupleMints = profile.scrupleMints
         }
 
         // Request fresh profile from relays
@@ -136,12 +144,18 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
                     _banner.value = updated.banner ?: ""
                     _lud16.value = updated.lud16 ?: ""
                     _clinkOffer.value = updated.clinkOffer ?: ""
+                    scruplePk = updated.scruplePk
+                    scrupleMints = updated.scrupleMints
                 }
             }
         }
     }
 
-    fun publishProfile(relayPool: RelayPool, signer: NostrSigner? = null): Boolean {
+    fun publishProfile(
+        relayPool: RelayPool,
+        signer: NostrSigner? = null,
+        scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null
+    ): Boolean {
         val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) }
         if (s == null) {
             _error.value = "Not logged in"
@@ -150,6 +164,19 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
 
         return try {
             _publishing.value = true
+
+            // Live Scruple wallet wins: publish its key and joined federations.
+            if (scrupleRepo?.isConnected?.value == true) {
+                scrupleRepo.sqisignPubkeyHex?.let { pk ->
+                    scruplePk = pk
+                    scrupleMints = scrupleRepo.snapshot.value?.federations?.mapNotNull { fed ->
+                        fed.guardianUrls.firstOrNull()?.let { url ->
+                            com.scroop.app.nostr.ScrupleMintEntry(fed.federationId, url)
+                        }
+                    } ?: scrupleMints
+                }
+            }
+
             val content = buildJsonObject {
                 if (_name.value.isNotBlank()) {
                     put("display_name", JsonPrimitive(_name.value))
@@ -162,6 +189,19 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
                 if (_lud16.value.isNotBlank()) put("lud16", JsonPrimitive(_lud16.value))
                 if (_clinkOffer.value.isNotBlank()) {
                     put("clink_offer", JsonPrimitive(Noffer.stripNostrPrefix(_clinkOffer.value)))
+                }
+                scruplePk?.let { pk ->
+                    put("scruple_pk", JsonPrimitive(pk))
+                    if (scrupleMints.isNotEmpty()) {
+                        put("scruple_mints", kotlinx.serialization.json.buildJsonArray {
+                            scrupleMints.forEach { m ->
+                                add(buildJsonObject {
+                                    put("fed_id", JsonPrimitive(m.fedId))
+                                    put("url", JsonPrimitive(m.url))
+                                })
+                            }
+                        })
+                    }
                 }
             }.toString()
 

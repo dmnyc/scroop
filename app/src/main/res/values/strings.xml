@@ -746,6 +746,8 @@
     <string name="wallet_spark_title">Spark wallet</string>
     <string name="wallet_spark_subtitle">Self-custody, embedded. Use your default wallet or restore from seed/relays.</string>
     <string name="wallet_spark_subtitle_recommended">Self-custody, embedded. Recommended.</string>
+    <string name="wallet_scruple_title">Scruple eCash</string>
+    <string name="wallet_scruple_subtitle_recommended">Chaumian ecash wallet. Recommended.</string>
     <string name="wallet_nwc_title">Nostr Wallet Connect</string>
     <string name="wallet_nwc_subtitle">Paste a connection string from Alby, Zeus, Rizful, Minibits, etc.</string>
     <string name="wallet_nwc_paste_prompt">Paste the connection string from your NWC-compatible wallet.</string>

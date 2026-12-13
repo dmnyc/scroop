@@ -1,5 +1,8 @@
 [versions]
-kotlin = "2.0.21"
+# Kotlin 2.2.20 is required by the Scruple eCash SDK (money.scruple:* is compiled with it, and
+# Kotlin cannot read metadata from a newer compiler). Bumping this also unblocks kmp-tor 2.5+,
+# which was previously held at 2.4.0 for the same metadata reason.
+kotlin = "2.2.20"
 agp = "8.13.2"
 compose-bom = "2024.12.01"
 okhttp = "4.12.0"
@@ -23,6 +26,9 @@ mlkit-barcode = "17.3.0"
 camerax = "1.4.1"
 objectbox = "5.2.0"
 breez-sdk-spark = "0.23.1"
+# Scruple eCash SDK (SIP-0002 wallet engine). Built from the scruple-mint repository and
+# published to mavenLocal by tools/setup-scruple-sdk.sh - see docs/scruple-sdk.md.
+scruple-sdk = "0.1.0"
 # 2.4.x is the newest kmp-tor line compiled with Kotlin 2.1 — 2.5.0+ requires
 # Kotlin 2.2 metadata, unreadable by this project's Kotlin 2.0.21.
 kmp-tor-runtime = "2.4.0"
@@ -73,6 +79,9 @@ kotlinx-coroutines-play-services = { group = "org.jetbrains.kotlinx", name = "ko
 objectbox-android = { group = "io.objectbox", name = "objectbox-android", version.ref = "objectbox" }
 objectbox-kotlin = { group = "io.objectbox", name = "objectbox-kotlin", version.ref = "objectbox" }
 breez-sdk-spark = { group = "breez_sdk_spark", name = "bindings-android", version.ref = "breez-sdk-spark" }
+scruple-cash-android = { group = "money.scruple", name = "scruple-cash-android", version.ref = "scruple-sdk" }
+scruple-cash-core = { group = "money.scruple", name = "scruple-cash-core", version.ref = "scruple-sdk" }
+jna = { group = "net.java.dev.jna", name = "jna", version = "5.15.0" }
 kmp-tor-runtime = { group = "io.matthewnelson.kmp-tor", name = "runtime", version.ref = "kmp-tor-runtime" }
 kmp-tor-runtime-service-ui = { group = "io.matthewnelson.kmp-tor", name = "runtime-service-ui", version.ref = "kmp-tor-runtime" }
 kmp-tor-resource-exec = { group = "io.matthewnelson.kmp-tor", name = "resource-exec-tor", version.ref = "kmp-tor-resource" }

@@ -1202,7 +1202,7 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
         relayCooldowns.clear()
         // Only keep long-lived subscriptions that won't be re-established by onReconnected.
         // Feed, engagement, loadmore, etc. are transient and will be resent fresh.
-        val keepPrefixes = listOf("dms", "notif", "grp-")
+        val keepPrefixes = listOf("dms", "notif", "grp-", "tips")
         for (relayMap in activeSubscriptions.values) {
             relayMap.keys.retainAll { subId -> keepPrefixes.any { subId.startsWith(it) } }
         }

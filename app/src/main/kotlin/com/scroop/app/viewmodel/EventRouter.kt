@@ -9,6 +9,7 @@ import com.scroop.app.nostr.DmZap
 import com.scroop.app.nostr.Nip09
 import com.scroop.app.nostr.Nip10
 import com.scroop.app.nostr.Nip17
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.Nip22
 import com.scroop.app.nostr.Nip53
 import com.scroop.app.nostr.Nip30
@@ -81,7 +82,8 @@ class EventRouter(
     private val getFeedSubId: () -> String,
     private val getRelayFeedSubId: () -> String,
     private val getIsTrendingFeed: () -> Boolean,
-    private val onRelayFeedEventReceived: () -> Unit
+    private val onRelayFeedEventReceived: () -> Unit,
+    private val scrupleTipReceiver: ScrupleTipReceiver? = null
 ) {
     /**
      * IDs of the user's own recent events used to build the notif-replies-etag subscription.
@@ -116,6 +118,11 @@ class EventRouter(
         }
         if (subscriptionId == "dms") {
             if (event.kind == 1059) processGiftWrap(event, relayUrl)
+            return
+        }
+        if (subscriptionId == "tips") {
+            // Scruple Tips (kind:9322) addressed to us — validate + auto-claim.
+            if (event.kind == NipScrupleTips.KIND) scrupleTipReceiver?.handleTipEvent(event)
             return
         }
         if (subscriptionId == "notif") {

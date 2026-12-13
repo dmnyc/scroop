@@ -158,7 +158,11 @@ fun ZapDialog(
     /** False when the recipient's profile has no lightning address. */
     recipientHasLud16: Boolean = true,
     /** Loads the recipient's NIP-A3 payment targets (FeedViewModel::fetchPaymentTargets). */
-    fetchPaymentTargets: (suspend (String) -> List<NipA3.PaymentTarget>)? = null
+    fetchPaymentTargets: (suspend (String) -> List<NipA3.PaymentTarget>)? = null,
+    /** Event id being tipped; null tips the recipient's profile. Only used in Scruple tip mode. */
+    tipTargetEventId: String? = null,
+    /** Addressable target (`a` tag) for the tip; mutually exclusive with [tipTargetEventId]. */
+    tipATag: String? = null
 ) {
     var paymentTargets by remember { mutableStateOf<List<NipA3.PaymentTarget>>(emptyList()) }
     var selectedTarget by remember { mutableStateOf<NipA3.PaymentTarget?>(null) }
@@ -171,6 +175,31 @@ fun ZapDialog(
 
     selectedTarget?.let { target ->
         PaymentTargetSheet(target = target) { selectedTarget = null }
+    }
+
+    // Scruple Tips take over whenever the recipient advertises `scruple_pk` and the app
+    // provides the tip manager (Navigation root): eCash tips replace Lightning zaps for
+    // that recipient. Everyone else keeps the zap flow below.
+    val scrupleTipUi = LocalScrupleTipUi.current
+    val recipientScruplePk = recipientPubkey?.let { profileLookup(it)?.scruplePk }
+    if (scrupleTipUi != null && recipientPubkey != null && recipientScruplePk != null) {
+        ScrupleTipSheet(
+            recipientLabel = profileLookup(recipientPubkey)?.displayName ?: recipientPubkey.take(12),
+            isWalletConnected = scrupleTipUi.isWalletConnected(),
+            onDismiss = onDismiss,
+            onGoToWallet = onGoToWallet,
+            onSend = { amountGrains, msg, anon ->
+                scrupleTipUi.manager.sendTip(
+                    recipientPubkey = recipientPubkey,
+                    amountGrains = amountGrains,
+                    message = msg,
+                    isAnonymous = anon,
+                    eventId = tipTargetEventId,
+                    aTag = tipATag
+                )
+            }
+        )
+        return
     }
 
     // Lightning zapping needs a connected wallet and a recipient lightning address.

@@ -17,6 +17,10 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        // The Scruple eCash SDK ships from the scruple-mint repository and is not on
+        // Maven Central yet. Run tools/setup-scruple-sdk.sh once to build it and publish
+        // it here; see docs/scruple-sdk.md.
+        mavenLocal()
         google()
         mavenCentral()
         maven { url = uri("https://mvn.breez.technology/releases") }

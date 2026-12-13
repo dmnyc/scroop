@@ -7,6 +7,7 @@ import com.scroop.app.nostr.Filter
 import com.scroop.app.nostr.Nip22
 import com.scroop.app.nostr.Nip30
 import com.scroop.app.nostr.Nip51
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.db.EventPersistence
 import com.scroop.app.relay.HttpClientFactory
 import com.scroop.app.relay.OutboxRouter
@@ -109,7 +110,8 @@ class StartupCoordinator(
     private val getUserPubkey: () -> String?,
     private val registerAuthSigner: () -> Unit,
     private val fetchEmojiSets: () -> Unit,
-    private val getSigner: () -> NostrSigner?
+    private val getSigner: () -> NostrSigner?,
+    private val scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null
 ) {
     private var eventProcessingJob: Job? = null
     private var metadataSweepJob: Job? = null
@@ -324,6 +326,8 @@ class StartupCoordinator(
         interestRepo.reload(newPubkey)
         nwcRepo.reload(newPubkey)
         sparkRepo.reload(newPubkey)
+        scrupleRepo?.disconnect()
+        scrupleRepo?.reload(newPubkey)
         walletModeRepo.reload(newPubkey)
         relayScoreBoard.reload(newPubkey)
         healthTracker.reload(newPubkey)
@@ -967,6 +971,17 @@ class StartupCoordinator(
         )
         val notifReqMsg = ClientMessage.req("notif", notifFilter)
         relayPool.sendToReadRelays(notifReqMsg)
+
+        // Scruple Tips (kind:9322) addressed to us. The `tips` subscription feeds
+        // EventRouter, which validates each tip offline and auto-claims it into the
+        // Scruple wallet (P2PK swap-on-receipt). Federation filtering happens
+        // client-side against joined federations, so unapproved mints are never contacted.
+        val tipFilter = Filter(
+            kinds = listOf(NipScrupleTips.KIND),
+            pTags = listOf(myPubkey),
+            limit = 100
+        )
+        relayPool.sendToReadRelays(ClientMessage.req("tips", tipFilter))
 
         // Also send to top scored relays for broader coverage
         val readUrls = relayPool.getReadRelayUrls().toSet()

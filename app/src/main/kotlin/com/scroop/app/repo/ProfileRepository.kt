@@ -14,7 +14,7 @@ import kotlinx.coroutines.withContext
 class ProfileRepository internal constructor(prefs: SharedPreferences, val avatarDir: File) : AutoCloseable {
     private companion object {
         /** Bump when ProfileData gains fields that need a cache re-parse. */
-        const val SCHEMA_VERSION = 1
+        const val SCHEMA_VERSION = 2
 
         /**
          * Cached ProfileData is parsed JSON, so profiles stored before a new

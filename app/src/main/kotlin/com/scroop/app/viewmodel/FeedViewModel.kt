@@ -323,6 +323,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val interfacePrefs = InterfacePreferences(app)
     val nwcRepo = NwcRepository(app, relayPool, pubkeyHex)
     val sparkRepo = SparkRepository(app, pubkeyHex)
+    val scrupleRepo = com.scroop.app.repo.scruple.ScrupleRepository(app, pubkeyHex)
+    val scrupleTipReceiver = ScrupleTipReceiver(app, scrupleRepo, { getUserPubkey() })
     val walletModeRepo = WalletModeRepository(app, pubkeyHex)
 
     val activeWalletProvider: WalletProvider
@@ -351,13 +353,21 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         getFeedSubId = { feedSub.feedSubId },
         getRelayFeedSubId = { feedSub.relayFeedSubId },
         getIsTrendingFeed = { feedSub.feedType.value == FeedType.TRENDING },
-        onRelayFeedEventReceived = { feedSub.onRelayFeedEventReceived() }
+        onRelayFeedEventReceived = { feedSub.onRelayFeedEventReceived() },
+        scrupleTipReceiver = scrupleTipReceiver
     )
 
     val socialActions: SocialActionManager = SocialActionManager(
         relayPool, outboxRouter, eventRepo, contactRepo, muteRepo, notifRepo, dmRepo,
         pinRepo, deletedEventsRepo, { activeWalletProvider }, customEmojiRepo, zapSender, powPrefs, interfacePrefs,
         relayListRepo, accountScope,
+        getSigner = { signer },
+        getUserPubkey = { getUserPubkey() }
+    )
+
+    /** Scruple Tips (kind:9322) — send side; the receive side is `scrupleTipReceiver`. */
+    val scrupleTips: ScrupleTipManager = ScrupleTipManager(
+        relayPool, outboxRouter, eventRepo, scrupleRepo, accountScope,
         getSigner = { signer },
         getUserPubkey = { getUserPubkey() }
     )
@@ -379,7 +389,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         getUserPubkey = { getUserPubkey() },
         registerAuthSigner = { registerAuthSigner() },
         fetchEmojiSets = { listCrud.fetchEmojiSets() },
-        getSigner = { signer }
+        getSigner = { signer },
+        scrupleRepo = scrupleRepo
     )
 
     // -- Global online count from nostrarchives live-metrics --

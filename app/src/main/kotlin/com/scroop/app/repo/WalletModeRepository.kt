@@ -2,7 +2,7 @@ package com.scroop.app.repo
 
 import android.content.Context
 
-enum class WalletMode { NONE, NWC, SPARK }
+enum class WalletMode { NONE, NWC, SPARK, SCRUPLE }
 
 enum class BalanceUnit { BITCOIN, LIGHTNING, SATS }
 
