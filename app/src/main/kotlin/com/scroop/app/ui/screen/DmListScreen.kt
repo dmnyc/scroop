@@ -63,11 +63,14 @@ import com.scroop.app.R
 import com.scroop.app.nostr.DmConversation
 import com.scroop.app.nostr.NostrSigner
 import com.scroop.app.repo.EventRepository
+import com.scroop.app.repo.ForumConnectionState
 import com.scroop.app.repo.GroupRoom
+import com.scroop.app.repo.scruple.ScrupleRepository
 import com.scroop.app.ui.component.GroupCard
 import com.scroop.app.ui.component.ProfilePicture
 import com.scroop.app.viewmodel.DmListViewModel
 import com.scroop.app.ui.theme.wispSwitchColors
+import com.scroop.app.viewmodel.ForumViewModel
 import com.scroop.app.viewmodel.GroupListViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -78,22 +81,31 @@ import java.util.Locale
 fun DmListScreen(
     viewModel: DmListViewModel,
     groupListViewModel: GroupListViewModel,
+    forumViewModel: ForumViewModel,
     eventRepo: EventRepository,
+    scrupleRepo: ScrupleRepository,
     userPubkey: String? = null,
     signer: NostrSigner? = null,
     onBack: (() -> Unit)? = null,
     onConversation: (DmConversation) -> Unit,
     onNewGroupDm: () -> Unit = {},
-    onGroupRoom: (relayUrl: String, groupId: String) -> Unit = { _, _ -> }
+    onGroupRoom: (relayUrl: String, groupId: String) -> Unit = { _, _ -> },
+    onForumCategory: (slug: String) -> Unit = {},
+    onForumTopic: (topicId: String) -> Unit = {},
+    onGoToWallet: () -> Unit = {}
 ) {
     val conversations by viewModel.conversationList.collectAsState()
     val groups by groupListViewModel.groups.collectAsState()
+    val forumConnectionState by forumViewModel.connectionState.collectAsState()
+    val forumConfig by forumViewModel.config.collectAsState()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showJoinDialog by remember { mutableStateOf(false) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var showDiscoverSheet by remember { mutableStateOf(false) }
     var showFabMenu by remember { mutableStateOf(false) }
+    var showNewTopicDialog by remember { mutableStateOf(false) }
+    var newTopicCategorySlug by remember { mutableStateOf<String?>(null) }
     var joinError by remember { mutableStateOf<GroupListViewModel.JoinError?>(null) }
     var adminError by remember { mutableStateOf<GroupListViewModel.AdminError?>(null) }
 
@@ -125,37 +137,45 @@ fun DmListScreen(
             )
         },
         floatingActionButton = {
-            Box {
-                FloatingActionButton(
-                    onClick = {
-                        if (selectedTab == 0) onNewGroupDm()
-                        else showFabMenu = true
-                    },
-                    containerColor = MaterialTheme.colorScheme.primary
-                ) {
-                    if (selectedTab == 0) {
-                        Icon(Icons.Outlined.GroupAdd, contentDescription = stringResource(R.string.cd_new_group_dm))
-                    } else {
-                        Icon(Icons.Outlined.Add, contentDescription = stringResource(R.string.cd_group_actions))
-                    }
-                }
-                if (selectedTab == 1) {
-                    DropdownMenu(
-                        expanded = showFabMenu,
-                        onDismissRequest = { showFabMenu = false }
+            if (selectedTab != 2 || forumConnectionState is ForumConnectionState.Connected) {
+                Box {
+                    FloatingActionButton(
+                        onClick = {
+                            when (selectedTab) {
+                                0 -> onNewGroupDm()
+                                1 -> showFabMenu = true
+                                2 -> {
+                                    newTopicCategorySlug = null
+                                    showNewTopicDialog = true
+                                }
+                            }
+                        },
+                        containerColor = MaterialTheme.colorScheme.primary
                     ) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.action_discover_groups)) },
-                            onClick = { showFabMenu = false; showDiscoverSheet = true }
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.action_join_group)) },
-                            onClick = { showFabMenu = false; showJoinDialog = true }
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.action_create_group)) },
-                            onClick = { showFabMenu = false; showCreateDialog = true }
-                        )
+                        if (selectedTab == 0) {
+                            Icon(Icons.Outlined.GroupAdd, contentDescription = stringResource(R.string.cd_new_group_dm))
+                        } else {
+                            Icon(Icons.Outlined.Add, contentDescription = stringResource(R.string.cd_group_actions))
+                        }
+                    }
+                    if (selectedTab == 1) {
+                        DropdownMenu(
+                            expanded = showFabMenu,
+                            onDismissRequest = { showFabMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.action_discover_groups)) },
+                                onClick = { showFabMenu = false; showDiscoverSheet = true }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.action_join_group)) },
+                                onClick = { showFabMenu = false; showJoinDialog = true }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.action_create_group)) },
+                                onClick = { showFabMenu = false; showCreateDialog = true }
+                            )
+                        }
                     }
                 }
             }
@@ -170,12 +190,17 @@ fun DmListScreen(
                 Tab(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    text = { Text(stringResource(R.string.tab_direct_messages)) }
+                    text = { Text(stringResource(R.string.tab_direct_messages), maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 )
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    text = { Text(stringResource(R.string.tab_chat_rooms)) }
+                    text = { Text(stringResource(R.string.tab_chat_rooms), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                )
+                Tab(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    text = { Text(stringResource(R.string.tab_forums), maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 )
             }
 
@@ -194,8 +219,33 @@ fun DmListScreen(
                         groupListViewModel.setGroupNotified(relayUrl, groupId, enabled)
                     }
                 )
+                2 -> ForumTabContent(
+                    forumViewModel = forumViewModel,
+                    eventRepo = eventRepo,
+                    scrupleRepo = scrupleRepo,
+                    userPubkey = userPubkey,
+                    onOpenCategory = onForumCategory,
+                    onOpenTopic = onForumTopic,
+                    onOpenWallet = onGoToWallet,
+                    onOpenNewTopic = { slug ->
+                        newTopicCategorySlug = slug
+                        showNewTopicDialog = true
+                    }
+                )
             }
         }
+    }
+
+    if (showNewTopicDialog) {
+        ForumNewTopicDialog(
+            categories = forumConfig.categories,
+            initialCategorySlug = newTopicCategorySlug,
+            blossomEnabled = forumConfig.blossomUrl.isNotBlank(),
+            onDismiss = { showNewTopicDialog = false },
+            onUploadMedia = { bytes, mime -> forumViewModel.uploadMedia(bytes, mime) },
+            onPublish = { title, slug, content -> forumViewModel.createTopic(title, slug, content) },
+            onTopicCreated = { topicId -> onForumTopic(topicId) }
+        )
     }
 
     if (showJoinDialog) {
