@@ -180,8 +180,29 @@ fun ZapDialog(
     // Scruple Tips take over whenever the recipient advertises `scruple_pk` + `scruple_mints`
     // and the app provides the tip manager (Navigation root): eCash tips replace Lightning
     // zaps for that recipient. Everyone else keeps the zap flow below.
+    // Refresh kind:0 on demand from the recipient's write relays + public indexers when the
+    // cached profile doesn't yet advertise Scruple tips, so stale pre-wallet caches upgrade
+    // automatically without needing to visit their profile first.
     val scrupleTipUi = LocalScrupleTipUi.current
-    val scrupleRecipientProfile = recipientPubkey?.let { profileLookup(it) }
+    val lookedUpProfile = recipientPubkey?.let { profileLookup(it) }
+    var refreshedProfile by remember(recipientPubkey) { mutableStateOf(lookedUpProfile) }
+    if (lookedUpProfile != null &&
+        (refreshedProfile == null || lookedUpProfile.updatedAt > refreshedProfile!!.updatedAt)
+    ) {
+        refreshedProfile = lookedUpProfile
+    }
+    LaunchedEffect(recipientPubkey, scrupleTipUi) {
+        val pk = recipientPubkey ?: return@LaunchedEffect
+        val refresher = scrupleTipUi?.refreshProfile ?: return@LaunchedEffect
+        if (refreshedProfile?.supportsScrupleTips == true) return@LaunchedEffect
+        val fresh = refresher(pk)
+        if (fresh != null) {
+            refreshedProfile = fresh
+        }
+    }
+
+    val scrupleRecipientProfile = refreshedProfile ?: lookedUpProfile
+    val resolvedHasLud16 = scrupleRecipientProfile?.let { !it.lud16.isNullOrBlank() } ?: recipientHasLud16
     if (scrupleTipUi != null && recipientPubkey != null && scrupleRecipientProfile?.supportsScrupleTips == true) {
         ScrupleTipSheet(
             recipientLabel = scrupleRecipientProfile.displayName ?: recipientPubkey.take(12),
@@ -205,7 +226,7 @@ fun ZapDialog(
     // Lightning zapping needs a connected wallet and a recipient lightning address.
     // When either is missing but the author published NIP-A3 payment targets, show
     // those instead of dead-ending.
-    if (!isWalletConnected || !recipientHasLud16) {
+    if (!isWalletConnected || !resolvedHasLud16) {
         if (paymentTargets.isNotEmpty()) {
             PaymentTargetsOnlyDialog(
                 targets = paymentTargets,

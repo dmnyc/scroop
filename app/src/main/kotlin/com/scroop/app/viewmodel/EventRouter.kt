@@ -120,10 +120,18 @@ class EventRouter(
             return
         }
         if (subscriptionId == "tips") {
-            // Scruple Tips (kind:9322) addressed to us — record note totals + validate & auto-claim.
+            // Scruple Tips (kind:9322) addressed to us — record note totals, add notification,
+            // and validate & auto-claim into the wallet.
             if (event.kind == NipScrupleTips.KIND) {
                 eventRepo.addEvent(event)
                 eventRepo.addEventRelay(event.id, relayUrl)
+                val myPubkey = getUserPubkey()
+                if (myPubkey != null && !muteRepo.isBlocked(event.pubkey)) {
+                    notifRepo.addEvent(event, myPubkey, source = "tips")
+                    if (eventRepo.getProfileData(event.pubkey) == null) {
+                        metadataFetcher.addToPendingProfiles(event.pubkey)
+                    }
+                }
                 scrupleTipReceiver?.handleTipEvent(event)
             }
             return
@@ -157,6 +165,7 @@ class EventRouter(
                     NipScrupleTips.KIND -> {
                         eventRepo.addEvent(event)
                         eventRepo.addEventRelay(event.id, relayUrl)
+                        scrupleTipReceiver?.handleTipEvent(event)
                     }
                     1, Nip22.KIND_COMMENT -> {
                         eventRepo.cacheEvent(event)
@@ -296,7 +305,7 @@ class EventRouter(
             // (engagement subs fetch reposts for all viewed posts, not just ours).
             val myPubkey = getUserPubkey()
             val isNotifEligible = myPubkey != null && event.pubkey != myPubkey &&
-                event.kind in intArrayOf(1, Nip22.KIND_COMMENT, 6, 7, 9735, Nip88.KIND_POLL_RESPONSE) &&
+                event.kind in intArrayOf(1, Nip22.KIND_COMMENT, 6, 7, 9735, NipScrupleTips.KIND, Nip88.KIND_POLL_RESPONSE) &&
                 !muteRepo.isBlocked(event.pubkey)
             val isRepostOfOther = event.kind == 6 && run {
                 val repostedId = event.tags.lastOrNull { it.size >= 2 && it[0] == "e" }?.get(1)

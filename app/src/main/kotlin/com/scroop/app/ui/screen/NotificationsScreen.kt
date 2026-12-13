@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.outlined.AlternateEmail
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.CurrencyBitcoin
 import androidx.compose.material.icons.outlined.Favorite
@@ -192,6 +193,10 @@ fun NotificationsScreen(
     onAddEmojiSet: ((String, String) -> Unit)? = null,
     onRemoveEmojiSet: ((String, String) -> Unit)? = null,
     isEmojiSetAdded: ((String, String) -> Boolean)? = null,
+    scrupleClaimedEventIds: Set<String> = emptySet(),
+    scrupleClaimingEventIds: Set<String> = emptySet(),
+    onRedeemScrupleTip: ((FlatNotificationItem) -> Unit)? = null,
+    onOpenWallet: (() -> Unit)? = null,
 ) {
     val notifications by viewModel.filteredFlatNotifications.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
@@ -469,7 +474,11 @@ fun NotificationsScreen(
                         onMentionClear = { viewModel.clearMentionState() },
                         resolveDisplayName = resolveDisplayName,
                         onGroupNotificationClick = onGroupNotificationClick,
-                        resolveGroupMessage = resolveGroupMessage
+                        resolveGroupMessage = resolveGroupMessage,
+                        isScrupleTipClaimed = item.scrupleTipEventId != null && item.scrupleTipEventId in scrupleClaimedEventIds,
+                        isScrupleTipClaiming = item.scrupleTipEventId != null && item.scrupleTipEventId in scrupleClaimingEventIds,
+                        onRedeemScrupleTip = onRedeemScrupleTip?.let { handler -> { handler(item) } },
+                        onOpenWallet = onOpenWallet
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline, thickness = 0.5.dp)
                 }
@@ -667,7 +676,11 @@ private fun ZenNotificationRow(
     onMentionClear: (() -> Unit)? = null,
     resolveDisplayName: ((String) -> String?)? = null,
     onGroupNotificationClick: ((groupChatId: String, messageId: String) -> Unit)? = null,
-    resolveGroupMessage: ((groupChatId: String, messageId: String) -> Triple<String?, String?, Map<String, String>>)? = null
+    resolveGroupMessage: ((groupChatId: String, messageId: String) -> Triple<String?, String?, Map<String, String>>)? = null,
+    isScrupleTipClaimed: Boolean = false,
+    isScrupleTipClaiming: Boolean = false,
+    onRedeemScrupleTip: (() -> Unit)? = null,
+    onOpenWallet: (() -> Unit)? = null
 ) {
     val profile = remember(profileVersion, item.actorPubkey) { resolveProfile(item.actorPubkey) }
     val displayName = profile?.displayString
@@ -744,6 +757,16 @@ private fun ZenNotificationRow(
                         item = item,
                         eventRepo = eventRepo,
                         resolveGroupMessage = resolveGroupMessage
+                    )
+                }
+                if (item.isScrupleTip) {
+                    ScrupleTipRedeemRow(
+                        amountGrains = item.scrupleGrains,
+                        isClaimed = isScrupleTipClaimed,
+                        isClaiming = isScrupleTipClaiming,
+                        canRedeem = item.scrupleToken != null && onRedeemScrupleTip != null,
+                        onRedeem = { onRedeemScrupleTip?.invoke() },
+                        onOpenWallet = onOpenWallet
                     )
                 }
                 // Show voted option labels for NIP-88 polls
@@ -1109,6 +1132,7 @@ private fun CompactNotificationPreview(
         !groupContent.isNullOrBlank() -> groupContent
         item.type == NotificationType.DM || item.type == NotificationType.DM_REACTION -> item.dmContent
         item.type == NotificationType.DM_ZAP || item.type == NotificationType.PROFILE_ZAP -> item.zapMessage
+        item.isScrupleTip && item.zapMessage.isNotBlank() -> item.zapMessage
         else -> null
     }
 
@@ -2073,9 +2097,131 @@ private fun MentionCandidateRow(
 }
 
 @Composable
+private fun ScrupleTipRedeemRow(
+    amountGrains: Long,
+    isClaimed: Boolean,
+    isClaiming: Boolean,
+    canRedeem: Boolean,
+    onRedeem: () -> Unit,
+    onOpenWallet: (() -> Unit)?
+) {
+    val accent = com.scroop.app.ui.component.scrupleAccentColor()
+    Row(
+        modifier = Modifier.padding(top = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        when {
+            isClaimed -> {
+                Surface(
+                    onClick = { onOpenWallet?.invoke() },
+                    enabled = onOpenWallet != null,
+                    shape = RoundedCornerShape(999.dp),
+                    color = accent.copy(alpha = 0.14f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CheckCircle,
+                            contentDescription = "Redeemed",
+                            tint = accent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (onOpenWallet != null) "Redeemed · Open wallet" else "Redeemed to wallet",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+            isClaiming -> {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = accent.copy(alpha = 0.14f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.5.dp,
+                            color = accent
+                        )
+                        Text(
+                            text = "Redeeming…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+            canRedeem -> {
+                val label = if (amountGrains > 0) {
+                    "Redeem ${com.scroop.app.repo.scruple.formatGrains(amountGrains)} to wallet"
+                } else {
+                    "Redeem to wallet"
+                }
+                Surface(
+                    onClick = onRedeem,
+                    shape = RoundedCornerShape(999.dp),
+                    color = com.scroop.app.ui.component.ScrupleGreen
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            painter = androidx.compose.ui.res.painterResource(R.drawable.ic_scruple_logo),
+                            contentDescription = null,
+                            tint = androidx.compose.ui.graphics.Color.Black,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = androidx.compose.ui.graphics.Color.Black,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun NotificationTypeIcon(item: FlatNotificationItem, showSats: Boolean = false) {
     val iconSize = 28.dp
     if (item.type == NotificationType.ZAP || item.type == NotificationType.DM_ZAP || item.type == NotificationType.PROFILE_ZAP) {
+        if (item.isScrupleTip) {
+            val accent = com.scroop.app.ui.component.scrupleAccentColor()
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    painter = androidx.compose.ui.res.painterResource(R.drawable.ic_scruple_logo),
+                    contentDescription = "Scruple zap",
+                    modifier = Modifier.size(iconSize - 4.dp),
+                    tint = accent
+                )
+                if (showSats && item.scrupleGrains > 0) {
+                    Text(
+                        text = com.scroop.app.repo.scruple.formatGrains(item.scrupleGrains),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent,
+                        maxLines = 1
+                    )
+                }
+            }
+            return
+        }
         val fiatMode = com.scroop.app.ui.util.isFiatMode()
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(

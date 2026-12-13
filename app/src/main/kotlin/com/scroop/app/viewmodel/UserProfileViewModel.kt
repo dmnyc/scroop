@@ -254,10 +254,17 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
             relayPool.sendToRelayOrEphemeral(url, ClientMessage.req("userprofile", profileFilter))
             relayPool.sendToRelayOrEphemeral(url, ClientMessage.req("userfollows", followFilter))
         }
-        // Query indexer relays for groups list (kind 10009)
+        // Query indexer relays (damus, primal, nos.lol, coracle, nos.social) as a safety net
+        // for profile metadata (kind 0), relay list (kind 10002), and groups list (kind 10009),
+        // so we find newly published profiles/scruple_pk even when the user isn't on our pool.
         _groupsLoading.value = true
+        val indexerProfileReq = ClientMessage.req("userprofile", profileFilter)
+        val indexerRelayListReq = ClientMessage.req("userrelays", relayFilter)
+        val indexerGroupsReq = ClientMessage.req("usergroups", groupsFilter)
         for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            relayPool.sendToRelayOrEphemeral(url, ClientMessage.req("usergroups", groupsFilter))
+            relayPool.sendToRelayOrEphemeral(url, indexerProfileReq, skipBadCheck = true)
+            relayPool.sendToRelayOrEphemeral(url, indexerRelayListReq, skipBadCheck = true)
+            relayPool.sendToRelayOrEphemeral(url, indexerGroupsReq, skipBadCheck = true)
         }
 
         // After posts EOSE, subscribe for engagement data

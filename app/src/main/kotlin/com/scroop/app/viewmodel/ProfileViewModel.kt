@@ -12,6 +12,8 @@ import com.scroop.app.nostr.LocalSigner
 import com.scroop.app.nostr.Noffer
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.NostrSigner
+import com.scroop.app.nostr.ProfileData
+import com.scroop.app.relay.RelayConfig
 import com.scroop.app.relay.RelayPool
 import com.scroop.app.repo.BlossomRepository
 import com.scroop.app.repo.EventRepository
@@ -123,12 +125,16 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
             scrupleMints = profile.scrupleMints
         }
 
-        // Request fresh profile from relays
+        // Request fresh profile from relays + public indexers
         if (relayPool == null) return
         val subId = "editprofile"
         relayPool.closeOnAllRelays(subId)
         val filter = Filter(kinds = listOf(0), authors = listOf(pubkeyHex), limit = 1)
-        relayPool.sendToAll(ClientMessage.req(subId, filter))
+        val reqMsg = ClientMessage.req(subId, filter)
+        relayPool.sendToAll(reqMsg)
+        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
+            relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
+        }
 
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
@@ -154,7 +160,8 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
     fun publishProfile(
         relayPool: RelayPool,
         signer: NostrSigner? = null,
-        scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null
+        scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null,
+        eventRepo: EventRepository? = null
     ): Boolean {
         val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) }
         if (s == null) {
@@ -169,11 +176,8 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
             if (scrupleRepo?.isConnected?.value == true) {
                 scrupleRepo.sqisignPubkeyHex?.let { pk ->
                     scruplePk = pk
-                    scrupleMints = scrupleRepo.snapshot.value?.federations?.mapNotNull { fed ->
-                        fed.guardianUrls.firstOrNull()?.let { url ->
-                            com.scroop.app.nostr.ScrupleMintEntry(fed.federationId, url)
-                        }
-                    } ?: scrupleMints
+                    val liveMints = scrupleRepo.advertisedMints
+                    if (liveMints.isNotEmpty()) scrupleMints = liveMints
                 }
             }
 
@@ -205,12 +209,28 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }.toString()
 
+            val advertisedPk = scruplePk
+            val advertisedMints = scrupleMints
             viewModelScope.launch {
-                val event = s.signEvent(kind = 0, content = content)
-                val msg = ClientMessage.event(event)
-                relayPool.sendToWriteRelays(msg)
-                _error.value = null
-                _publishing.value = false
+                try {
+                    relayPool.ensureWriteRelaysConnected(timeoutMs = 5_000)
+                    val event = s.signEvent(kind = 0, content = content)
+                    val msg = ClientMessage.event(event)
+                    val outcome = relayPool.publishWithConfirmation(event.id) {
+                        relayPool.sendToWriteAndIndexers(msg)
+                    }
+                    eventRepo?.cacheEvent(event)
+                    if (outcome.confirmed && advertisedPk != null && advertisedMints.isNotEmpty()) {
+                        scrupleRepo?.setLastPublishedProfileSignature(
+                            ProfileData.scrupleAdvertisementSignature(advertisedPk, advertisedMints)
+                        )
+                    }
+                    _error.value = null
+                } catch (e: Exception) {
+                    _error.value = "Failed to publish: ${e.message}"
+                } finally {
+                    _publishing.value = false
+                }
             }
             true
         } catch (e: Exception) {

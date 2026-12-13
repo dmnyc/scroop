@@ -363,7 +363,7 @@ class NotificationsViewModel(app: Application) : AndroidViewModel(app) {
         val result = mutableListOf<FlatNotificationItem>()
         val zapIndexByKey = mutableMapOf<String, Int>()
         for (item in items) {
-            if (item.type == NotificationType.ZAP && item.referencedEventId.isNotEmpty()) {
+            if (item.type == NotificationType.ZAP && item.referencedEventId.isNotEmpty() && !item.isScrupleTip) {
                 val key = "${item.actorPubkey}|${item.referencedEventId}"
                 val idx = zapIndexByKey[key]
                 if (idx != null) {

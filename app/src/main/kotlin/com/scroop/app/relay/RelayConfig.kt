@@ -40,13 +40,17 @@ data class RelayConfig(
             "wss://auth.nostr1.com"
         )
 
-        /** Fallback indexer relays used when the user hasn't configured search relays (kind 10007). */
+        /**
+         * Public indexer relays used for profile (`kind:0`), relay-list (`kind:10002`),
+         * and discovery fanout/lookup when the user hasn't configured custom search relays.
+         * Always includes damus, primal, and nos.lol up front.
+         */
         val DEFAULT_INDEXER_RELAYS = listOf(
-            "wss://indexer.coracle.social",
-            "wss://relay.nos.social",
-            "wss://nos.lol",
             "wss://relay.damus.io",
-            "wss://relay.primal.net"
+            "wss://relay.primal.net",
+            "wss://nos.lol",
+            "wss://indexer.coracle.social",
+            "wss://relay.nos.social"
         )
 
         /** Default NIP-50 search relays used when the user hasn't configured search relays (kind 10007). */

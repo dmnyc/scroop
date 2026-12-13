@@ -9,6 +9,7 @@ import com.scroop.app.nostr.Nip30
 import com.scroop.app.nostr.Nip57
 import com.scroop.app.nostr.Nip69
 import com.scroop.app.nostr.Nip88
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.FlatNotificationItem
 import com.scroop.app.nostr.NotificationGroup
@@ -265,6 +266,7 @@ class NotificationRepository(
                 7 -> mergeReaction(event)
                 1, Nip22.KIND_COMMENT -> mergeKind1(event)
                 9735 -> mergeZap(event)
+                NipScrupleTips.KIND -> mergeScrupleTip(event, myPubkey)
                 Nip88.KIND_POLL_RESPONSE -> mergeVote(event)
                 else -> false
             }
@@ -300,7 +302,7 @@ class NotificationRepository(
                 }
                 if (event.created_at >= soundEligibleAfter && appIsActive) {
                     when (event.kind) {
-                        9735 -> _zapReceived.tryEmit(Unit)
+                        9735, NipScrupleTips.KIND -> _zapReceived.tryEmit(Unit)
                         1, Nip22.KIND_COMMENT -> {
                             // Replies get the ICQ flower effect; quotes/mentions get generic blip
                             val isQuote = event.tags.any { it.size >= 2 && it[0] == "q" }
@@ -318,7 +320,10 @@ class NotificationRepository(
 
     fun markRead() {
         _hasUnread.value = false
-        val latestTimestamp = _notifications.value.firstOrNull()?.latestTimestamp ?: return
+        val latestTimestamp = maxOf(
+            _notifications.value.firstOrNull()?.latestTimestamp ?: 0L,
+            _flatNotifications.value.firstOrNull()?.timestamp ?: 0L
+        )
         if (latestTimestamp > lastReadTimestamp) {
             lastReadTimestamp = latestTimestamp
             prefs.edit().putLong(KEY_LAST_READ, latestTimestamp).apply()
@@ -532,6 +537,17 @@ class NotificationRepository(
             }
         }
 
+        // Profile zaps (Lightning + Scruple) live in flatItems only — include them in 24h zap count.
+        for (item in flatItems) {
+            if (item.type == NotificationType.PROFILE_ZAP &&
+                item.timestamp >= summaryCutoff &&
+                muteRepo?.isBlocked(item.actorPubkey) != true
+            ) {
+                zapCount++
+                zapSats += item.zapSats
+            }
+        }
+
         _summary24h.value = NotificationSummary(
             replyCount = replyCount,
             reactionCount = reactionCount,
@@ -688,6 +704,91 @@ class NotificationRepository(
                 zapSats = amount,
                 zapMessage = message
             ))
+        }
+        return true
+    }
+
+    private fun mergeScrupleTip(event: NostrEvent, myPubkey: String): Boolean {
+        val tip = NipScrupleTips.parse(event) ?: return false
+        if (tip.recipientPubkey != myPubkey) return false
+        val grains = tip.amountGrains ?: 0L
+        val targetId = tip.targetEventId
+        val emoji = NotificationGroup.ZAP_EMOJI
+
+        if (targetId != null) {
+            val key = "reactions:$targetId"
+            val zapEventIds = zapEventIdsByGroup.getOrPut(key) { mutableSetOf() }
+            if (!zapEventIds.add(event.id)) return false
+            val entry = ZapEntry(
+                pubkey = tip.senderPubkey,
+                sats = 0L,
+                message = tip.message,
+                createdAt = event.created_at,
+                receiptEventId = event.id
+            )
+            val existing = groupMap[key] as? NotificationGroup.ReactionGroup
+            if (existing != null) {
+                val currentPubkeys = existing.reactions[emoji] ?: emptyList()
+                val updatedReactions = existing.reactions.toMutableMap()
+                if (tip.senderPubkey !in currentPubkeys) {
+                    updatedReactions[emoji] = currentPubkeys + tip.senderPubkey
+                }
+                val updatedTimestamps = existing.reactionTimestamps.toMutableMap()
+                updatedTimestamps[tip.senderPubkey] = event.created_at
+                groupMap[key] = existing.copy(
+                    reactions = updatedReactions,
+                    reactionTimestamps = updatedTimestamps,
+                    zapEntries = existing.zapEntries + entry,
+                    latestTimestamp = maxOf(existing.latestTimestamp, event.created_at)
+                )
+            } else {
+                groupMap[key] = NotificationGroup.ReactionGroup(
+                    groupId = key,
+                    referencedEventId = targetId,
+                    reactions = mapOf(emoji to listOf(tip.senderPubkey)),
+                    reactionTimestamps = mapOf(tip.senderPubkey to event.created_at),
+                    zapEntries = listOf(entry),
+                    latestTimestamp = event.created_at
+                )
+            }
+
+            val flatId = "scrupletip:${event.id}"
+            if (flatItemIds.add(flatId)) {
+                flatItems.add(
+                    FlatNotificationItem(
+                        id = flatId,
+                        type = NotificationType.ZAP,
+                        actorPubkey = tip.senderPubkey,
+                        referencedEventId = targetId,
+                        timestamp = event.created_at,
+                        zapMessage = tip.message,
+                        scrupleGrains = grains,
+                        scrupleTipEventId = event.id,
+                        scrupleToken = tip.token,
+                        scrupleFedId = tip.fedId,
+                        scrupleFedUrl = tip.fedUrl
+                    )
+                )
+            }
+        } else {
+            val flatId = "scrupleprofiletip:${event.id}"
+            if (flatItemIds.add(flatId)) {
+                flatItems.add(
+                    FlatNotificationItem(
+                        id = flatId,
+                        type = NotificationType.PROFILE_ZAP,
+                        actorPubkey = tip.senderPubkey,
+                        referencedEventId = tip.recipientPubkey,
+                        timestamp = event.created_at,
+                        zapMessage = tip.message,
+                        scrupleGrains = grains,
+                        scrupleTipEventId = event.id,
+                        scrupleToken = tip.token,
+                        scrupleFedId = tip.fedId,
+                        scrupleFedUrl = tip.fedUrl
+                    )
+                )
+            }
         }
         return true
     }

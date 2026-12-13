@@ -15,6 +15,7 @@ import com.scroop.app.nostr.NofferException
 import com.scroop.app.nostr.NofferPricing
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.NostrSigner
+import com.scroop.app.nostr.ProfileData
 import com.scroop.app.nostr.RemoteSigner
 import com.scroop.app.nostr.toHex
 import android.content.ContentResolver
@@ -955,6 +956,14 @@ class WalletViewModel(
         scrupleRepo?.setSeedBackupAcknowledged(true)
     }
 
+    /** Re-advertises `scruple_pk` + `scruple_mints` on `kind:0` (e.g. after joining a federation). */
+    fun republishScrupleProfile() {
+        val repo = scrupleRepo ?: return
+        accountScope.launch {
+            publishScrupleProfile(repo, force = true)
+        }
+    }
+
     fun connectScrupleWallet(silent: Boolean = false) {
         val repo = scrupleRepo ?: return
         walletModeRepo.setMode(WalletMode.SCRUPLE)
@@ -974,77 +983,164 @@ class WalletViewModel(
     }
 
     /**
-     * Advertise the connected Scruple wallet on the profile: merge `scruple_pk`
-     * and `scruple_mints` into the existing kind:0 and republish. Only ever
-     * appends to a profile already held in the local cache — with no cached
-     * kind:0 it requests one and bails instead of broadcasting a content-free
-     * profile. Skipped when the profile already carries this wallet's key, so
-     * app starts don't spam relays. New accounts get the fields from onboarding
-     * instead; this covers existing accounts that connect Scruple later.
+     * Fetch the user's newest `kind:0` from write relays + [RelayConfig.DEFAULT_INDEXER_RELAYS].
+     * Returns a pair of `(latestEvent, receivedEose)` so callers can distinguish "relays responded
+     * and the user genuinely has no profile" from "relays were unreachable".
      */
-    private suspend fun publishScrupleProfile(repo: com.scroop.app.repo.scruple.ScrupleRepository) {
+    private suspend fun fetchOwnLatestProfileEvent(pubkeyHex: String): Pair<NostrEvent?, Boolean> {
+        val subId = "user-own-profile-${pubkeyHex.take(8)}"
+        val filter = Filter(kinds = listOf(0), authors = listOf(pubkeyHex), limit = 1)
+        val reqMsg = ClientMessage.req(subId, filter)
+        val targets = (relayPool.getWriteRelayUrls() + RelayConfig.DEFAULT_INDEXER_RELAYS).distinct()
+        var sentAny = false
+        for (url in targets) {
+            if (relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)) {
+                sentAny = true
+            }
+        }
+        if (!sentAny) return null to false
+
+        val collected = java.util.Collections.synchronizedList(mutableListOf<NostrEvent>())
+        var eoseCount = 0
+        try {
+            withTimeoutOrNull(3_500L) {
+                coroutineScope {
+                    val eventCollector = launch {
+                        relayPool.relayEvents.collect { (event, _, sId) ->
+                            if (sId == subId && event.kind == 0 && event.pubkey == pubkeyHex) {
+                                collected.add(event)
+                            }
+                        }
+                    }
+                    val eoseCollector = launch {
+                        relayPool.eoseSignals.collect { sId ->
+                            if (sId == subId) {
+                                eoseCount++
+                                // Once we have an event AND at least 2 relays have EOSE'd (or all targets),
+                                // we can proceed without waiting the full timeout.
+                                if (collected.isNotEmpty() && eoseCount >= minOf(2, targets.size)) {
+                                    eventCollector.cancel()
+                                }
+                            }
+                        }
+                    }
+                    eventCollector.join()
+                    eoseCollector.cancel()
+                }
+            }
+        } finally {
+            val closeMsg = ClientMessage.close(subId)
+            for (url in targets) {
+                relayPool.sendToRelay(url, closeMsg)
+            }
+        }
+
+        val best = synchronized(collected) { collected.maxByOrNull { it.created_at } }
+        if (best != null) {
+            eventRepo.cacheEvent(best)
+        }
+        return best to (eoseCount > 0)
+    }
+
+    /**
+     * Advertise the connected Scruple wallet on the profile: merge `scruple_pk`
+     * and `scruple_mints` into the user's latest `kind:0` and publish to both write relays
+     * and [RelayConfig.DEFAULT_INDEXER_RELAYS] with NIP-20 OK confirmation.
+     *
+     * Guards against overwriting an uncached profile: if `eventCache` has no `kind:0` yet,
+     * actively fetches the newest `kind:0` from write relays + indexers before merging (falling
+     * back to cached [ProfileData] if available, and only publishing from scratch if relays
+     * explicitly EOSE'd with no profile). Retries automatically if no relay confirms.
+     */
+    private suspend fun publishScrupleProfile(
+        repo: com.scroop.app.repo.scruple.ScrupleRepository,
+        force: Boolean = false,
+        retryAttempt: Int = 0
+    ) {
         val me = keyRepo.getPubkeyHex() ?: return
         try {
             val pk = repo.sqisignPubkeyHex ?: return
-            val existing = eventRepo.getCachedEventsByAuthor(me, 0, 1).firstOrNull()
-            if (existing == null) {
-                // No local copy of the profile to append to. Publishing here would
-                // broadcast a kind:0 containing only the scruple fields and wipe
-                // name/picture/about — never do that. Ask for the profile so a later
-                // start can merge; saving from the profile editor also carries the
-                // fields (ProfileViewModel preserves them).
-                eventRepo.requestProfileIfMissing(me)
-                Log.i("WalletScruple", "No cached kind:0 — skipping scruple profile publish")
+            var mints = repo.advertisedMints
+            if (mints.isEmpty()) {
+                repo.refresh()
+                mints = repo.advertisedMints
+            }
+            if (mints.isEmpty()) {
+                Log.w("WalletScruple", "No joined Scruple federations — deferring scruple profile publish")
                 return
             }
-            val existingPk = existing.content?.let { raw ->
-                runCatching {
-                    Json.parseToJsonElement(raw).jsonObject["scruple_pk"]
-                        ?.jsonPrimitive?.contentOrNull
-                }.getOrNull()
+
+            val desiredSig = ProfileData.scrupleAdvertisementSignature(pk, mints)
+
+            // 1. Check local cache first; if missing or stale, pull the newest kind:0 from
+            // write relays + indexers so we never wipe fields edited on another client.
+            var existing = eventRepo.getCachedEventsByAuthor(me, 0, 1).firstOrNull()
+            var relaysConfirmedEmpty = false
+            if (existing == null || !ProfileData.matchesScrupleAdvertisement(existing.content, pk, mints)) {
+                val (fetched, gotEose) = fetchOwnLatestProfileEvent(me)
+                if (fetched != null && (existing == null || fetched.created_at >= existing.created_at)) {
+                    existing = fetched
+                }
+                relaysConfirmedEmpty = fetched == null && gotEose
             }
-            if (existingPk == pk) return
 
-            val mints = repo.snapshot.value?.federations?.mapNotNull { fed ->
-                fed.guardianUrls.firstOrNull()?.let { url -> fed.federationId to url }
-            } ?: emptyList()
+            val fallbackProfile = eventRepo.getProfileData(me)
 
-            val content = buildJsonObject {
-                // Preserve every field the user already published, then set the scruple ones.
-                existing?.content?.let { raw ->
-                    runCatching { Json.parseToJsonElement(raw) as? JsonObject }
-                        .getOrNull()
-                        ?.forEach { (key, value) ->
-                            if (key != "scruple_pk" && key != "scruple_mints") put(key, value)
-                        }
+            // Already published with exact matching pk + mints AND confirmed on relays.
+            if (!force &&
+                existing != null &&
+                ProfileData.matchesScrupleAdvertisement(existing.content, pk, mints) &&
+                repo.getLastPublishedProfileSignature() == desiredSig
+            ) {
+                return
+            }
+
+            // Never risk clobbering an existing profile when we couldn't read either a local
+            // copy or an EOSE from relays.
+            if (existing == null && fallbackProfile == null && !relaysConfirmedEmpty) {
+                Log.w("WalletScruple", "No local kind:0 and relays unreachable — will retry scruple profile publish")
+                if (retryAttempt < 2) {
+                    accountScope.launch {
+                        delay(8_000L * (retryAttempt + 1))
+                        publishScrupleProfile(repo, force = force, retryAttempt = retryAttempt + 1)
+                    }
                 }
-                put("scruple_pk", JsonPrimitive(pk))
-                if (mints.isNotEmpty()) {
-                    put(
-                        "scruple_mints",
-                        buildJsonArray {
-                            mints.forEach { (fedId, url) ->
-                                add(
-                                    buildJsonObject {
-                                        put("fed_id", JsonPrimitive(fedId))
-                                        put("url", JsonPrimitive(url))
-                                    }
-                                )
-                            }
-                        }
-                    )
-                }
-            }.toString()
+                return
+            }
 
-            val kp = keyRepo.getKeypair() ?: return
-            val signer = LocalSigner(kp.privkey, kp.pubkey)
+            val content = ProfileData.mergeScrupleFields(
+                existingRawJson = existing?.content,
+                fallbackProfile = fallbackProfile,
+                scruplePk = pk,
+                scrupleMints = mints
+            )
+
+            val signer = getSigner() ?: buildSigner() ?: run {
+                Log.w("WalletScruple", "No signer available — skipping scruple profile publish")
+                return
+            }
+
+            relayPool.ensureWriteRelaysConnected(timeoutMs = 5_000)
             val event = signer.signEvent(kind = 0, content = content)
             val msg = ClientMessage.event(event)
-            relayPool.sendToWriteRelays(msg)
-            eventRepo.cacheEvent(event)
-            Log.i("WalletScruple", "Published scruple_pk + ${mints.size} mints to kind:0")
+            val outcome = relayPool.publishWithConfirmation(event.id) {
+                relayPool.sendToWriteAndIndexers(msg)
+            }
+            if (outcome.confirmed) {
+                eventRepo.cacheEvent(event)
+                repo.setLastPublishedProfileSignature(desiredSig)
+                Log.i("WalletScruple", "Published scruple_pk + ${mints.size} mints to kind:0 (sent=${outcome.sentCount})")
+            } else {
+                Log.w("WalletScruple", "scruple kind:0 publish unconfirmed (sent=${outcome.sentCount}, attempt=$retryAttempt)")
+                if (retryAttempt < 2) {
+                    accountScope.launch {
+                        delay(8_000L * (retryAttempt + 1))
+                        publishScrupleProfile(repo, force = true, retryAttempt = retryAttempt + 1)
+                    }
+                }
+            }
         } catch (e: Exception) {
-            // Non-fatal: tips still work via the wallet; the next profile save includes the fields.
+            // Non-fatal: tips still work via the wallet; the next connect or profile save retries.
             Log.w("WalletScruple", "publishScrupleProfile failed: ${e.message}")
         }
     }
@@ -1076,7 +1172,14 @@ class WalletViewModel(
             since = System.currentTimeMillis() / 1000 - 30L * 24 * 3600,
             limit = 100
         )
-        relayPool.sendToReadRelays(com.scroop.app.nostr.ClientMessage.req("tips", filter))
+        val reqMsg = com.scroop.app.nostr.ClientMessage.req("tips", filter)
+        relayPool.sendToReadRelays(reqMsg)
+        val readUrls = relayPool.getReadRelayUrls().toSet()
+        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
+            if (url !in readUrls) {
+                relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
+            }
+        }
     }
 
     private fun connectSparkWallet(silent: Boolean = false) {
@@ -1419,18 +1522,39 @@ class WalletViewModel(
 
         accountScope.launch {
             try {
+                val existingRaw = eventRepo.getCachedEventsByAuthor(pubkeyHex, 0, 1).firstOrNull()?.content
+                val parsedExisting = existingRaw?.let { raw ->
+                    runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                }
                 val profile = eventRepo.getProfileData(pubkeyHex)
 
-                // Build kind 0 JSON preserving all existing fields
+                // Build kind 0 JSON preserving all existing fields (including scruple_pk / scruple_mints / clink_offer)
                 val content = buildJsonObject {
-                    // Preserve existing fields
-                    if (profile != null) {
+                    if (parsedExisting != null) {
+                        parsedExisting.forEach { (key, value) ->
+                            if (key != "lud16") put(key, value)
+                        }
+                    } else if (profile != null) {
                         profile.name?.let { put("name", JsonPrimitive(it)) }
                         profile.displayName?.let { put("display_name", JsonPrimitive(it)) }
                         profile.about?.let { put("about", JsonPrimitive(it)) }
                         profile.picture?.let { put("picture", JsonPrimitive(it)) }
                         profile.banner?.let { put("banner", JsonPrimitive(it)) }
                         profile.nip05?.let { put("nip05", JsonPrimitive(it)) }
+                        profile.clinkOffer?.let { put("clink_offer", JsonPrimitive(it)) }
+                        profile.scruplePk?.let { pk ->
+                            put("scruple_pk", JsonPrimitive(pk))
+                            if (profile.scrupleMints.isNotEmpty()) {
+                                put("scruple_mints", buildJsonArray {
+                                    profile.scrupleMints.forEach { mint ->
+                                        add(buildJsonObject {
+                                            put("fed_id", JsonPrimitive(mint.fedId))
+                                            put("url", JsonPrimitive(mint.url))
+                                        })
+                                    }
+                                })
+                            }
+                        }
                     }
                     // Set the lightning address
                     put("lud16", JsonPrimitive(address))
@@ -1438,7 +1562,7 @@ class WalletViewModel(
 
                 val event = signer.signEvent(kind = 0, content = content)
                 val msg = ClientMessage.event(event)
-                relayPool.sendToWriteRelays(msg)
+                relayPool.sendToWriteAndIndexers(msg)
                 // Update local profile cache so the UI reflects the change immediately
                 eventRepo.cacheEvent(event)
             } catch (_: Exception) {
