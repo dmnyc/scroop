@@ -134,9 +134,22 @@ class ScrupleRepository(
     val sqisignPubkeyHex: String? get() = wallet?.sqisignPubkeyHex
 
     /** Federation ids currently joined, for `#u` tip subscriptions and `scruple_mints` publishing. */
-    val joinedFedIds: List<String> get() = _snapshot.value?.federations?.map { it.federationId } ?: emptyList()
+    val joinedFedIds: List<String>
+        get() = (wallet?.state?.value ?: _snapshot.value)?.federations?.map { it.federationId } ?: emptyList()
 
-    val balance: Grains? get() = _snapshot.value?.totalUnspent
+    /**
+     * Joined federations formatted for `kind:0`'s `scruple_mints` array. Reads directly from the
+     * SDK's `StateFlow.value` when attached so callers right after [openOrCreate] or
+     * [joinFederation] never observe a stale pre-join [_snapshot].
+     */
+    val advertisedMints: List<com.scroop.app.nostr.ScrupleMintEntry>
+        get() = (wallet?.state?.value ?: _snapshot.value)?.federations?.mapNotNull { fed ->
+            fed.guardianUrls.firstOrNull()?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }?.let { url ->
+                com.scroop.app.nostr.ScrupleMintEntry(fed.federationId, url)
+            }
+        } ?: emptyList()
+
+    val balance: Grains? get() = (wallet?.state?.value ?: _snapshot.value)?.totalUnspent
 
     fun reload(pubkeyHex: String?) {
         if (_isConnected.value) return
@@ -191,7 +204,9 @@ class ScrupleRepository(
     /** Join a federation by guardian gateway URL (validates quorum + federation_id in the SDK). */
     suspend fun joinFederation(url: String): FederationInfo {
         val w = requireWallet()
-        return w.joinFederation(url.trim().trimEnd('/'))
+        val info = w.joinFederation(url.trim().trimEnd('/'))
+        _snapshot.value = w.state.value
+        return info
     }
 
     /** Send a bearer `scashA...` token worth [amount] (recipient claims with no key setup). */
@@ -307,6 +322,13 @@ class ScrupleRepository(
         prefs.edit().putBoolean("seed_backup_acked", acked).apply()
     }
 
+    /** Last `(scruple_pk, scruple_mints)` signature confirmed published to at least one relay. */
+    fun getLastPublishedProfileSignature(): String? = prefs.getString("published_profile_sig", null)
+
+    fun setLastPublishedProfileSignature(sig: String) {
+        prefs.edit().putString("published_profile_sig", sig).apply()
+    }
+
     /** Inspect a `scashA...` token offline (strict BLAKE3 checksum + structure). Null if invalid. */
     fun inspectToken(token: String): money.scruple.ecash.TokenInfo? = ScrupleToken.inspectOrNull(token)
 
@@ -324,6 +346,7 @@ class ScrupleRepository(
     private fun attach(w: ScrupleWallet) {
         if (wallet === w && _isConnected.value) return
         wallet = w
+        _snapshot.value = w.state.value
         _isConnected.value = true
         _lastError.value = null
         // Mirror the SDK's reactive snapshot into our nullable flow.
@@ -343,6 +366,7 @@ class ScrupleRepository(
         if (w.state.value.federations.isEmpty()) {
             try {
                 w.joinFederation(DEFAULT_FEDERATION_URL)
+                _snapshot.value = w.state.value
                 Log.i(TAG, "Joined default federation $DEFAULT_FEDERATION_URL")
             } catch (e: Exception) {
                 // Non-fatal: the user can join from the wallet screen; balance stays 0.

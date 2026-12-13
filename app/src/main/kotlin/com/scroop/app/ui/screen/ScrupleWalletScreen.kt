@@ -185,7 +185,7 @@ fun ScrupleWalletScreen(
                 "receive" -> ScrupleReceiveContent(repo, onDone = { page = "home" })
                 "deposit" -> ScrupleDepositContent(repo)
                 "withdraw" -> ScrupleWithdrawContent(repo)
-                "federations" -> ScrupleFederationsContent(repo)
+                "federations" -> ScrupleFederationsContent(repo, onFederationJoined = { viewModel.republishScrupleProfile() })
                 "history" -> ScrupleHistoryContent(history, viewModel.eventRepo)
                 "showbackup" -> ScrupleShowBackupContent(repo)
                 else -> ScrupleHomeContent(
@@ -1180,7 +1180,10 @@ private fun ScrupleWithdrawContent(repo: ScrupleRepository) {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun ScrupleFederationsContent(repo: ScrupleRepository) {
+private fun ScrupleFederationsContent(
+    repo: ScrupleRepository,
+    onFederationJoined: () -> Unit = {}
+) {
     val scope = rememberCoroutineScope()
     val snapshot by repo.snapshot.collectAsState()
 
@@ -1252,6 +1255,7 @@ private fun ScrupleFederationsContent(repo: ScrupleRepository) {
                 try {
                     repo.joinFederation(url)
                     repo.refresh()
+                    onFederationJoined()
                     url = ""
                 } catch (e: Exception) {
                     error = e.message ?: "Join failed"

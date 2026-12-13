@@ -4,6 +4,9 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -105,6 +108,90 @@ data class ProfileData(
             } catch (_: Exception) {
                 null
             }
+        }
+
+        /**
+         * Stable signature for a `(scruple_pk, scruple_mints)` advertisement so callers can tell
+         * whether a profile already carries the wallet's exact key and joined federations.
+         */
+        fun scrupleAdvertisementSignature(
+            scruplePk: String,
+            scrupleMints: List<ScrupleMintEntry>
+        ): String {
+            val normalizedMints = scrupleMints
+                .map { "${it.fedId.trim().lowercase()}=${it.url.trim().trimEnd('/')}" }
+                .distinct()
+                .sorted()
+                .joinToString(",")
+            return "${scruplePk.trim().lowercase()}|$normalizedMints"
+        }
+
+        /**
+         * Returns true only when [rawJson] already advertises BOTH the exact [scruplePk] AND the
+         * exact [scrupleMints] set (and non-empty mints whenever [scrupleMints] is non-empty).
+         */
+        fun matchesScrupleAdvertisement(
+            rawJson: String?,
+            scruplePk: String,
+            scrupleMints: List<ScrupleMintEntry>
+        ): Boolean {
+            if (rawJson.isNullOrBlank()) return false
+            val obj = runCatching { json.parseToJsonElement(rawJson) as? JsonObject }.getOrNull()
+                ?: return false
+            val existingPk = parseScruplePk(obj["scruple_pk"]?.jsonPrimitive?.content) ?: return false
+            if (existingPk != scruplePk.trim().lowercase()) return false
+            val existingMints = parseScrupleMints(obj)
+            if (scrupleMints.isNotEmpty() && existingMints.isEmpty()) return false
+            return scrupleAdvertisementSignature(existingPk, existingMints) ==
+                scrupleAdvertisementSignature(scruplePk, scrupleMints)
+        }
+
+        /**
+         * Builds a `kind:0` JSON content string that preserves all existing fields (from
+         * [existingRawJson] when available, otherwise from [fallbackProfile]) and sets
+         * `scruple_pk` and `scruple_mints`.
+         */
+        fun mergeScrupleFields(
+            existingRawJson: String?,
+            fallbackProfile: ProfileData?,
+            scruplePk: String,
+            scrupleMints: List<ScrupleMintEntry>
+        ): String {
+            val parsedExisting = existingRawJson?.let { raw ->
+                runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+            }
+            return buildJsonObject {
+                if (parsedExisting != null) {
+                    parsedExisting.forEach { (key, value) ->
+                        if (key != "scruple_pk" && key != "scruple_mints") put(key, value)
+                    }
+                } else if (fallbackProfile != null) {
+                    fallbackProfile.name?.takeUnlessBlank()?.let { put("name", JsonPrimitive(it)) }
+                    fallbackProfile.displayName?.takeUnlessBlank()?.let { put("display_name", JsonPrimitive(it)) }
+                    fallbackProfile.about?.takeUnlessBlank()?.let { put("about", JsonPrimitive(it)) }
+                    fallbackProfile.picture?.takeUnlessBlank()?.let { put("picture", JsonPrimitive(it)) }
+                    fallbackProfile.banner?.takeUnlessBlank()?.let { put("banner", JsonPrimitive(it)) }
+                    fallbackProfile.nip05?.takeUnlessBlank()?.let { put("nip05", JsonPrimitive(it)) }
+                    fallbackProfile.lud16?.takeUnlessBlank()?.let { put("lud16", JsonPrimitive(it)) }
+                    fallbackProfile.clinkOffer?.takeUnlessBlank()?.let { put("clink_offer", JsonPrimitive(it)) }
+                }
+                put("scruple_pk", JsonPrimitive(scruplePk.trim().lowercase()))
+                if (scrupleMints.isNotEmpty()) {
+                    put(
+                        "scruple_mints",
+                        buildJsonArray {
+                            scrupleMints.forEach { mint ->
+                                add(
+                                    buildJsonObject {
+                                        put("fed_id", JsonPrimitive(mint.fedId.trim().lowercase()))
+                                        put("url", JsonPrimitive(mint.url.trim().trimEnd('/')))
+                                    }
+                                )
+                            }
+                        }
+                    )
+                }
+            }.toString()
         }
     }
 }

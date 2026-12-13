@@ -533,9 +533,11 @@ fun WispNavHost(
     // Scruple Tips: ambient handle for ZapDialog's tip-mode swap and per-note
     // pulse/burst animations, plus haptics and toasts for claims/errors.
     val scrupleTipUi = remember {
-        com.scroop.app.ui.component.ScrupleTipUi(feedViewModel.scrupleTips) {
-            feedViewModel.scrupleRepo.isConnected.value
-        }
+        com.scroop.app.ui.component.ScrupleTipUi(
+            manager = feedViewModel.scrupleTips,
+            isWalletConnected = { feedViewModel.scrupleRepo.isConnected.value },
+            refreshProfile = feedViewModel::refreshProfile
+        )
     }
     LaunchedEffect(Unit) {
         feedViewModel.scrupleTips.tipSent.collect {
@@ -1183,7 +1185,8 @@ fun WispNavHost(
                 relayPool = feedViewModel.relayPool,
                 onBack = { navController.popBackStack() },
                 signer = activeSigner,
-                scrupleRepo = feedViewModel.scrupleRepo
+                scrupleRepo = feedViewModel.scrupleRepo,
+                eventRepo = feedViewModel.eventRepo
             )
         }
 
@@ -3262,7 +3265,8 @@ fun WispNavHost(
                                 sparkRepo = feedViewModel.sparkRepo,
                                 walletModeRepo = feedViewModel.walletModeRepo,
                                 signer = activeSigner,
-                                scrupleRepo = feedViewModel.scrupleRepo
+                                scrupleRepo = feedViewModel.scrupleRepo,
+                                eventRepo = feedViewModel.eventRepo
                             )) {
                             navController.navigate(Routes.ONBOARDING_SUGGESTIONS) {
                                 popUpTo(Routes.ONBOARDING_PROFILE) { inclusive = true }
@@ -3481,6 +3485,8 @@ fun WispNavHost(
 
             val notifResolvedEmojis by feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState()
             val notifUnicodeEmojis by feedViewModel.customEmojiRepo.sortedUnicodeEmojis.collectAsState()
+            val scrupleClaimedIds by feedViewModel.scrupleTipReceiver.claimedEventIds.collectAsState()
+            val scrupleClaimingIds by feedViewModel.scrupleTipReceiver.claimingEventIds.collectAsState()
 
             NotificationsScreen(
                 viewModel = notificationsViewModel,
@@ -3652,7 +3658,51 @@ fun WispNavHost(
                 isEmojiSetAdded = { pk, dTag ->
                     val ref = com.scroop.app.nostr.Nip30.buildSetReference(pk, dTag)
                     feedViewModel.customEmojiRepo.userEmojiList.value?.setReferences?.contains(ref) ?: false
-                }
+                },
+                scrupleClaimedEventIds = scrupleClaimedIds,
+                scrupleClaimingEventIds = scrupleClaimingIds,
+                onRedeemScrupleTip = { item ->
+                    val tipEventId = item.scrupleTipEventId ?: return@NotificationsScreen
+                    val token = item.scrupleToken ?: return@NotificationsScreen
+                    notifReplyScope.launch {
+                        val result = feedViewModel.scrupleTipReceiver.redeemTip(
+                            eventId = tipEventId,
+                            token = token,
+                            senderPubkey = item.actorPubkey,
+                            fedId = item.scrupleFedId,
+                            fedUrl = item.scrupleFedUrl,
+                            targetEventId = item.referencedEventId.takeIf { item.type == com.scroop.app.nostr.NotificationType.ZAP }
+                        )
+                        when (result) {
+                            is com.scroop.app.viewmodel.ScrupleTipReceiver.RedeemResult.Redeemed -> {
+                                // Toast + wallet refresh are handled by the scrupleTipReceiver.claimed collector.
+                            }
+                            com.scroop.app.viewmodel.ScrupleTipReceiver.RedeemResult.AlreadyRedeemed -> {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "Already redeemed to your wallet",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            com.scroop.app.viewmodel.ScrupleTipReceiver.RedeemResult.NoWallet -> {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "Set up or restore your Scruple wallet to redeem",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                                navController.navigate(Routes.WALLET)
+                            }
+                            is com.scroop.app.viewmodel.ScrupleTipReceiver.RedeemResult.Failed -> {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "Redeem failed: ${result.message}",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                },
+                onOpenWallet = { navController.navigate(Routes.WALLET) }
             )
 
             if (showNotifEmojiLibrary) {

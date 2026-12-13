@@ -663,6 +663,43 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
         return sentCount
     }
 
+    /**
+     * Broadcast a high-visibility metadata event (e.g. `kind:0`, `kind:10002`, `kind:10133`)
+     * to every configured write relay AND every relay in [RelayConfig.DEFAULT_INDEXER_RELAYS]
+     * (deduplicated). Reconnects disconnected targets so queued messages flush on open, and
+     * bypasses transient health-tracker marks on indexers so critical profile updates aren't
+     * silently skipped. Returns the number of relays the message was sent or queued to.
+     */
+    fun sendToWriteAndIndexers(message: String): Int {
+        val isEvent = message.startsWith("[\"EVENT\"")
+        val writeUrls = mutableSetOf<String>()
+        var count = 0
+        val now = System.currentTimeMillis()
+        for (relay in relays) {
+            if (relay.config.write) {
+                writeUrls.add(relay.config.url)
+                val sent = relay.send(message)
+                if (sent) {
+                    count++
+                } else {
+                    if (!relay.isConnected) relay.connect()
+                    if (now >= relay.cooldownUntil) count++
+                }
+                if (isEvent && appIsActive) healthTracker?.onEventSent(relay.config.url, message.length)
+            }
+        }
+        if (isEvent && localRelay != null && localRelayConfig?.enabled == true) {
+            localRelay?.send(message)
+        }
+        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
+            if (url in writeUrls) continue
+            if (sendToRelayOrEphemeral(url, message, skipBadCheck = true, write = true)) {
+                count++
+            }
+        }
+        return count
+    }
+
     /** Send an EVENT message to all relays (read + write) so every relay gets it. */
     fun sendToAllRelays(message: String): Int {
         var sentCount = 0
@@ -1017,7 +1054,10 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
                     subscriptionTracker.track(url, subId)
                     trackSubscription(url, subId, message)
                 }
-                existing.send(message)
+                val sent = existing.send(message)
+                if (!sent && !existing.isConnected) {
+                    existing.connect()
+                }
                 return true
             }
         }
@@ -1067,9 +1107,12 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
             trackSubscription(url, subId, message)
             logSubStart(subId, message)
         }
+        if (!isNew && !ephemeral.isConnected) {
+            ephemeral.connect()
+        }
         ephemeralLastUsed[url] = System.currentTimeMillis()
         val sent = ephemeral.send(message)
-        return sent || isNew
+        return sent || isNew || System.currentTimeMillis() >= ephemeral.cooldownUntil
     }
 
     private fun cooldownForFailure(httpCode: Int?): Long {

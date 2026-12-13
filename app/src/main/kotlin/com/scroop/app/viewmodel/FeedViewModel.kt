@@ -79,6 +79,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -452,11 +453,12 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         liveStreamRepo.clear()
     }
     fun reloadForNewAccount() {
-        safetyPrefs.reload(getUserPubkey())
-        interfacePrefs.reload(getUserPubkey())
-        startup.reloadForNewAccount()
-        groupRepo.reload(getUserPubkey())
         val pk = getUserPubkey()
+        safetyPrefs.reload(pk)
+        interfacePrefs.reload(pk)
+        startup.reloadForNewAccount()
+        groupRepo.reload(pk)
+        scrupleTipReceiver.reload(pk)
         relayPool.rekeyAuthPrefs(
             getApplication<Application>().getSharedPreferences("relay_auth_prefs_$pk", Context.MODE_PRIVATE)
         )
@@ -830,6 +832,94 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         return relayListRepo.hasDmRelays(pubkey)
+    }
+
+    private val profileRefreshTimestamps =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * Fetches the freshest `kind:0` for [pubkey] from their known write relays AND
+     * [RelayConfig.DEFAULT_INDEXER_RELAYS] (damus, primal, nos.lol, coracle, nos.social),
+     * updating [EventRepository] / [ProfileRepository] with the newest event by `created_at`.
+     *
+     * Used on demand when opening [ZapDialog] so a cached pre-wallet profile refreshes and
+     * picks up newly advertised `scruple_pk` / `scruple_mints` (or `lud16`) without requiring
+     * the user to visit the recipient's profile screen first. Throttled per pubkey to avoid
+     * redundant relay traffic on repeated taps.
+     */
+    suspend fun refreshProfile(
+        pubkey: String,
+        force: Boolean = false
+    ): com.scroop.app.nostr.ProfileData? {
+        val now = System.currentTimeMillis()
+        val last = profileRefreshTimestamps[pubkey] ?: 0L
+        val cached = eventRepo.getProfileData(pubkey)
+        if (!force && cached?.supportsScrupleTips == true && now - last < 60_000L) {
+            return cached
+        }
+        if (!force && now - last < 30_000L) {
+            return cached
+        }
+        profileRefreshTimestamps[pubkey] = now
+
+        // Prefix with "user" so RelayPool's dedupBypassPrefixes lets the event through even if
+        // the event ID was seen earlier in this session.
+        val subId = "user-profref-${pubkey.take(8)}"
+        val filter = Filter(
+            kinds = listOf(0),
+            authors = listOf(pubkey),
+            limit = 1
+        )
+        val reqMsg = ClientMessage.req(subId, filter)
+        outboxRouter.subscribeToUserWriteRelays(subId, pubkey, filter)
+        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
+            relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
+        }
+
+        val collected = java.util.Collections.synchronizedList(mutableListOf<NostrEvent>())
+        val cachedUpdatedAt = cached?.updatedAt ?: 0L
+        var eoseCount = 0
+        try {
+            withTimeoutOrNull(2_500L) {
+                kotlinx.coroutines.coroutineScope {
+                    val eventCollector = launch {
+                        relayPool.relayEvents.collect { (event, _, sId) ->
+                            if (sId == subId && event.kind == 0 && event.pubkey == pubkey) {
+                                collected.add(event)
+                                // Fast path: if a newer kind:0 advertises Scruple tips, update immediately.
+                                if (event.created_at > cachedUpdatedAt) {
+                                    val parsed = com.scroop.app.nostr.ProfileData.fromEvent(event)
+                                    if (parsed?.supportsScrupleTips == true) {
+                                        eventRepo.cacheEvent(event)
+                                        this@launch.cancel()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    val eoseCollector = launch {
+                        relayPool.eoseSignals.collect { sId ->
+                            if (sId == subId) {
+                                eoseCount++
+                                if (collected.isNotEmpty() && eoseCount >= 2) {
+                                    eventCollector.cancel()
+                                }
+                            }
+                        }
+                    }
+                    eventCollector.join()
+                    eoseCollector.cancel()
+                }
+            }
+        } finally {
+            relayPool.closeOnAllRelays(subId)
+        }
+
+        val best = synchronized(collected) { collected.maxByOrNull { it.created_at } }
+        if (best != null) {
+            eventRepo.cacheEvent(best)
+        }
+        return eventRepo.getProfileData(pubkey)
     }
 
     private val paymentTargetFetchAttempted =

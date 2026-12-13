@@ -26,6 +26,16 @@ data class FlatNotificationItem(
     /** Zap poll option index — when set, this zap was a vote on a kind 6969 zap poll. */
     val zapPollOptionIndex: Int? = null,
     /**
+     * Scruple eCash tip (`kind:9322`) metadata. When [isScrupleTip] is true, the notification
+     * represents an eCash zap denominated in grains rather than Lightning sats, and carries
+     * the `scashA...` token so the user can redeem it to their wallet directly from the row.
+     */
+    val scrupleGrains: Long = 0,
+    val scrupleTipEventId: String? = null,
+    val scrupleToken: String? = null,
+    val scrupleFedId: String? = null,
+    val scrupleFedUrl: String? = null,
+    /**
      * Additional zaps from the same actor against the same referenced event,
      * folded into this row by NotificationsViewModel so a spammer can't push
      * everything else off-screen. Always empty on freshly ingested items
@@ -33,6 +43,10 @@ data class FlatNotificationItem(
      */
     val mergedZaps: List<FlatNotificationItem> = emptyList(),
 ) {
+    /** True when this notification is a Scruple eCash tip (`kind:9322`). */
+    val isScrupleTip: Boolean
+        get() = scrupleTipEventId != null || scrupleToken != null || scrupleGrains > 0
+
     /**
      * Total sats across the primary zap and every merged duplicate. Used by
      * the row + bolt-icon label so the displayed amount reflects the full

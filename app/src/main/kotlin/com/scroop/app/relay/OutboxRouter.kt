@@ -235,6 +235,15 @@ class OutboxRouter(
                     relayPool.sendToRelayOrEphemeral(relayUrl, ClientMessage.req(subId, f))
                 }
             }
+            // For small on-demand batches, also query public indexers as a safety net in case
+            // an author's write relay is slow, unreachable, or lags behind damus/primal/nos.lol.
+            if (knownPubkeys.size <= 50) {
+                val f = Filter(kinds = profileKinds, authors = knownPubkeys, limit = knownPubkeys.size * 2)
+                val msg = ClientMessage.req(subId, f)
+                for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
+                    relayPool.sendToRelayOrEphemeral(url, msg, skipBadCheck = true)
+                }
+            }
         }
 
         // Fallback: send unknown pubkeys to top relays + profile indexers
@@ -248,7 +257,7 @@ class OutboxRouter(
                 val f = Filter(kinds = profileKinds, authors = chunk, limit = chunk.size * 2)
                 val msg = ClientMessage.req(subId, f)
                 for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-                    relayPool.sendToRelayOrEphemeral(url, msg)
+                    relayPool.sendToRelayOrEphemeral(url, msg, skipBadCheck = true)
                 }
             }
         }
@@ -393,6 +402,14 @@ class OutboxRouter(
         if (missing.isEmpty()) return null
 
         sendChunkedToAll(subId, missing, listOf(Filter(kinds = listOf(10002))))
+        // Also query public indexer relays so we discover kind:10002 for users outside our pool.
+        val chunks = missing.chunked(MAX_AUTHORS_PER_FILTER)
+        val filters = chunks.map { chunk -> Filter(kinds = listOf(10002), authors = chunk) }
+        val msg = if (filters.size == 1) ClientMessage.req(subId, filters[0])
+        else ClientMessage.req(subId, filters)
+        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
+            relayPool.sendToRelayOrEphemeral(url, msg, skipBadCheck = true)
+        }
         return subId
     }
 

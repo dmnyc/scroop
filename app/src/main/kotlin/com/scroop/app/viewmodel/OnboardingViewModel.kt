@@ -24,6 +24,7 @@ import com.scroop.app.relay.RelayProber
 import com.scroop.app.nostr.Nip78
 import com.scroop.app.repo.BlossomRepository
 import com.scroop.app.repo.ContactRepository
+import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.KeyRepository
 import com.scroop.app.repo.SparkRepository
 import com.scroop.app.repo.WalletMode
@@ -226,7 +227,8 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         sparkRepo: SparkRepository? = null,
         walletModeRepo: WalletModeRepository? = null,
         signer: NostrSigner? = null,
-        scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null
+        scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null,
+        eventRepo: EventRepository? = null
     ): Boolean {
         val s = signer ?: keyRepo.getKeypair()?.let { LocalSigner(it.privkey, it.pubkey) } ?: return false
         val relays = _discoveredRelays.value ?: RelayConfig.DEFAULTS
@@ -269,18 +271,18 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             // and joining the default federation if needed), make it the active mode,
             // and collect the fields to advertise in kind:0.
             var scruplePk: String? = null
-            var scrupleMints: List<Pair<String, String>> = emptyList()
+            var scrupleMints: List<com.scroop.app.nostr.ScrupleMintEntry> = emptyList()
             if (scrupleRepo != null) {
                 try {
                     scrupleRepo.openOrCreate()
                     scruplePk = scrupleRepo.sqisignPubkeyHex
                     if (scruplePk != null) {
                         walletModeRepo?.setMode(WalletMode.SCRUPLE)
-                        scrupleMints = scrupleRepo.snapshot.value?.federations
-                            ?.mapNotNull { fed ->
-                                fed.guardianUrls.firstOrNull()?.let { url -> fed.federationId to url }
-                            }
-                            ?: emptyList()
+                        scrupleMints = scrupleRepo.advertisedMints
+                        if (scrupleMints.isEmpty()) {
+                            scrupleRepo.refresh()
+                            scrupleMints = scrupleRepo.advertisedMints
+                        }
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Scruple wallet setup failed: ${e.message}")
@@ -289,13 +291,14 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
             _phase.value = OnboardingPhase.BROADCASTING
 
+            // Give newly configured write relays a brief window to complete their TLS handshake
+            // before broadcasting kind:10002 and kind:0.
+            relayPool.awaitAnyConnected(minCount = 1, timeoutMs = 4_000)
+
             val relayTags = Nip65.buildRelayTags(relays)
             val relayListEvent = s.signEvent(kind = 10002, content = "", tags = relayTags)
             val relayListMsg = ClientMessage.event(relayListEvent)
-            relayPool.sendToWriteRelays(relayListMsg)
-            for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-                relayPool.sendToRelayOrEphemeral(url, relayListMsg)
-            }
+            relayPool.sendToWriteAndIndexers(relayListMsg)
 
             val content = buildJsonObject {
                 if (_name.value.isNotBlank()) put("name", JsonPrimitive(_name.value))
@@ -306,10 +309,10 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                     put("scruple_pk", JsonPrimitive(scruplePk))
                     if (scrupleMints.isNotEmpty()) {
                         put("scruple_mints", kotlinx.serialization.json.buildJsonArray {
-                            scrupleMints.forEach { (fedId, url) ->
+                            scrupleMints.forEach { mint ->
                                 add(buildJsonObject {
-                                    put("fed_id", JsonPrimitive(fedId))
-                                    put("url", JsonPrimitive(url))
+                                    put("fed_id", JsonPrimitive(mint.fedId))
+                                    put("url", JsonPrimitive(mint.url))
                                 })
                             }
                         })
@@ -320,10 +323,16 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             if (content != "{}") {
                 val event = s.signEvent(kind = 0, content = content)
                 val profileMsg = ClientMessage.event(event)
-                relayPool.sendToWriteRelays(profileMsg)
-                for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-                    relayPool.sendToRelayOrEphemeral(url, profileMsg)
+                val outcome = relayPool.publishWithConfirmation(event.id, timeoutMs = 6_000L) {
+                    relayPool.sendToWriteAndIndexers(profileMsg)
                 }
+                eventRepo?.cacheEvent(event)
+                if (outcome.confirmed && scruplePk != null && scrupleMints.isNotEmpty()) {
+                    scrupleRepo?.setLastPublishedProfileSignature(
+                        ProfileData.scrupleAdvertisementSignature(scruplePk, scrupleMints)
+                    )
+                }
+                Log.i(TAG, "Onboarding kind:0 publish confirmed=${outcome.confirmed} sent=${outcome.sentCount} mints=${scrupleMints.size}")
             }
 
             val privkey = keyRepo.getKeypair()?.privkey

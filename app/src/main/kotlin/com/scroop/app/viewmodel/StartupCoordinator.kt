@@ -694,8 +694,14 @@ class StartupCoordinator(
                     persistence.getRecentScrupleTips(limit = 500)
                 }
                 if (cachedTips.isNotEmpty()) {
+                    val myPk = getUserPubkey()
                     withContext(processingContext) {
-                        for (tip in cachedTips) eventRepo.addEvent(tip)
+                        for (tip in cachedTips) {
+                            eventRepo.addEvent(tip)
+                            if (myPk != null) {
+                                notifRepo.addEvent(tip, myPk, source = "objectbox-tips")
+                            }
+                        }
                     }
                     Log.d("StartupCoord", "Seeded ${cachedTips.size} Scruple tips from ObjectBox")
                 }
@@ -974,26 +980,32 @@ class StartupCoordinator(
         }
 
         val notifFilter = Filter(
-            kinds = listOf(1, Nip22.KIND_COMMENT, 6, 7, 9735),
+            kinds = listOf(1, Nip22.KIND_COMMENT, 6, 7, 9735, NipScrupleTips.KIND),
             pTags = listOf(myPubkey),
             limit = 300
         )
         val notifReqMsg = ClientMessage.req("notif", notifFilter)
         relayPool.sendToReadRelays(notifReqMsg)
 
-        // Scruple Tips (kind:9322) addressed to us. The `tips` subscription feeds
-        // EventRouter, which validates each tip offline and auto-claims it into the
-        // Scruple wallet (P2PK swap-on-receipt). Federation filtering happens
-        // client-side against joined federations, so unapproved mints are never contacted.
+        // Scruple Tips (kind:9322) addressed to us. Subscribe on both our read relays AND
+        // public indexers (damus, primal, nos.lol, coracle, nos.social) so tips arrive even
+        // when the sender didn't know our inbox relays. EventRouter feeds both NotificationRepo
+        // and ScrupleTipReceiver.
         val tipFilter = Filter(
             kinds = listOf(NipScrupleTips.KIND),
             pTags = listOf(myPubkey),
             limit = 100
         )
-        relayPool.sendToReadRelays(ClientMessage.req("tips", tipFilter))
+        val tipReqMsg = ClientMessage.req("tips", tipFilter)
+        relayPool.sendToReadRelays(tipReqMsg)
+        val readUrls = relayPool.getReadRelayUrls().toSet()
+        for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
+            if (url !in readUrls) {
+                relayPool.sendToRelayOrEphemeral(url, tipReqMsg, skipBadCheck = true)
+            }
+        }
 
         // Also send to top scored relays for broader coverage
-        val readUrls = relayPool.getReadRelayUrls().toSet()
         val topScored = relayScoreBoard.getScoredRelays()
             .take(5)
             .map { it.url }

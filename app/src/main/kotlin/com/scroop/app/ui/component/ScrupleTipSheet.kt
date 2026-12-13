@@ -57,7 +57,8 @@ internal val ScrupleWheat = ScrupleGreen
  */
 class ScrupleTipUi(
     val manager: ScrupleTipManager,
-    val isWalletConnected: () -> Boolean
+    val isWalletConnected: () -> Boolean,
+    val refreshProfile: (suspend (String) -> com.scroop.app.nostr.ProfileData?)? = null
 )
 
 val LocalScrupleTipUi = compositionLocalOf<ScrupleTipUi?> { null }
