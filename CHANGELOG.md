@@ -31,4 +31,4 @@ Preparing for the next Dark Wisp release.
 - Initial 1.0 release. NIP-A3 payment targets.
 
 ## [v0.0.1-alpha] — 2026-06-10
-- Rebrand to Dark Wisp (`com.darkwisp.app`).
+- Rebrand to Dark Wisp (`com.scroop.app`).

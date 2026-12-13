@@ -1,4 +1,4 @@
-extra["baseApplicationId"] = "com.darkwisp.app"
+extra["baseApplicationId"] = "com.scroop.app"
 extra["debugApplicationIdSuffix"] = ".debug"
 
 plugins {

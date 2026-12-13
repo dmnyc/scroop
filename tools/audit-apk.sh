@@ -43,7 +43,7 @@ else
 fi
 
 # 3. R8 applied (heuristic: minified builds keep few un-renamed app class refs)
-APP_REFS=$(unzip -p "$APK" classes.dex 2>/dev/null | strings | grep -cE '^Lcom/(darkwisp|wisp)/app/')
+APP_REFS=$(unzip -p "$APK" classes.dex 2>/dev/null | strings | grep -cE '^Lcom/(scroop|wisp)/app/')
 [ "$APP_REFS" -lt 50 ]; check "R8 minified" $? "un-renamed app class refs in classes.dex: $APP_REFS"
 
 # 4. Baseline profile present (runtime confirmation: adb logcat -s ProfileVerifier)

@@ -84,7 +84,7 @@ re-applied if Play distribution or 16 KB-kernel devices ever matter.
 
 ## Related fixes shipped with the revert (this branch)
 
-- `app/src/main/baseline-prof.txt` rules updated `com/wisp/app` → `com/darkwisp/app`
+- `app/src/main/baseline-prof.txt` rules updated `com/wisp/app` → `com/scroop/app`
   (stale since the rebrand — would have shipped a no-op baseline profile, i.e.
   zero install-time AOT and JIT-heavy cold starts on every device)
 - Release signing moved into Gradle (`RELEASE_STORE_*` in local.properties or env)

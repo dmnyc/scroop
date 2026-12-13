@@ -1,13 +1,13 @@
-HSPLcom/darkwisp/app/MainActivity;->**(**)**
-HSPLcom/darkwisp/app/MainActivityKt;->**(**)**
+HSPLcom/scroop/app/MainActivity;->**(**)**
+HSPLcom/scroop/app/MainActivityKt;->**(**)**
 
-HSPLcom/darkwisp/app/viewmodel/**;->**(**)**
-HSPLcom/darkwisp/app/repo/**;->**(**)**
-HSPLcom/darkwisp/app/relay/**;->**(**)**
-HSPLcom/darkwisp/app/nostr/**;->**(**)**
+HSPLcom/scroop/app/viewmodel/**;->**(**)**
+HSPLcom/scroop/app/repo/**;->**(**)**
+HSPLcom/scroop/app/relay/**;->**(**)**
+HSPLcom/scroop/app/nostr/**;->**(**)**
 
-HSPLcom/darkwisp/app/ui/screen/FeedScreenKt;->**(**)**
-HSPLcom/darkwisp/app/ui/screen/AuthScreenKt;->**(**)**
-HSPLcom/darkwisp/app/ui/screen/LoadingScreenKt;->**(**)**
-HSPLcom/darkwisp/app/ui/component/**;->**(**)**
-HSPLcom/darkwisp/app/ui/navigation/**;->**(**)**
+HSPLcom/scroop/app/ui/screen/FeedScreenKt;->**(**)**
+HSPLcom/scroop/app/ui/screen/AuthScreenKt;->**(**)**
+HSPLcom/scroop/app/ui/screen/LoadingScreenKt;->**(**)**
+HSPLcom/scroop/app/ui/component/**;->**(**)**
+HSPLcom/scroop/app/ui/navigation/**;->**(**)**
