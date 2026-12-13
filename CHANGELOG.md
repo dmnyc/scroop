@@ -2,6 +2,10 @@
 
 All notable changes to Scroop are documented here.
 
+## [0.0.2] — 2026-12-13
+
+- Bump version to 0.0.2.
+
 ## [0.0.1] — 2026-12-13
 
 First GitHub release.
