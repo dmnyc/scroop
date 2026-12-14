@@ -205,6 +205,8 @@ internal sealed interface ContentSegment {
     data class LightningInvoiceSegment(val invoice: String, val decoded: Bolt11.DecodedInvoice) : ContentSegment
     /** CLINK payment offer (`noffer1…`) — rendered as a "Pay offer" card. */
     data class NofferSegment(val noffer: NofferData) : ContentSegment
+    /** Scruple eCash token (`scashA…`) — rendered as a redeemable token card. */
+    data class ScrupleTokenSegment(val token: String) : ContentSegment
     data class GroupInviteSegment(val relayUrl: String, val groupId: String) : ContentSegment
 }
 
@@ -400,10 +402,20 @@ internal fun parseContent(content: String, emojiMap: Map<String, String> = empty
     }
 
     // Fourth pass: detect CLINK offers (noffer1…) in text segments
-    val finalResult = mutableListOf<ContentSegment>()
+    val afterNoffers = mutableListOf<ContentSegment>()
     for (segment in afterInvoices) {
         if (segment is ContentSegment.TextSegment) {
-            finalResult.addAll(splitTextForNoffers(segment.text))
+            afterNoffers.addAll(splitTextForNoffers(segment.text))
+        } else {
+            afterNoffers.add(segment)
+        }
+    }
+
+    // Fifth pass: detect Scruple eCash tokens (scashA…) in text segments
+    val finalResult = mutableListOf<ContentSegment>()
+    for (segment in afterNoffers) {
+        if (segment is ContentSegment.TextSegment) {
+            finalResult.addAll(splitTextForScrupleTokens(segment.text))
         } else {
             finalResult.add(segment)
         }
@@ -519,6 +531,29 @@ private fun splitTextForNoffers(text: String): List<ContentSegment> {
         lastEnd = match.range.last + 1
     }
     if (!anyFound) return listOf(ContentSegment.TextSegment(text))
+    if (lastEnd < text.length) {
+        result.add(ContentSegment.TextSegment(text.substring(lastEnd)))
+    }
+    return result
+}
+
+private val scrupleTokenRegex = Regex(
+    """(?<![A-Za-z0-9_-])(?:(?:scruple|ecash):)?(scashA[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])"""
+)
+
+private fun splitTextForScrupleTokens(text: String): List<ContentSegment> {
+    val matches = scrupleTokenRegex.findAll(text).toList()
+    if (matches.isEmpty()) return listOf(ContentSegment.TextSegment(text))
+    val result = mutableListOf<ContentSegment>()
+    var lastEnd = 0
+    for (match in matches) {
+        val token = match.groupValues[1]
+        if (match.range.first > lastEnd) {
+            result.add(ContentSegment.TextSegment(text.substring(lastEnd, match.range.first)))
+        }
+        result.add(ContentSegment.ScrupleTokenSegment(token))
+        lastEnd = match.range.last + 1
+    }
     if (lastEnd < text.length) {
         result.add(ContentSegment.TextSegment(text.substring(lastEnd)))
     }
@@ -1136,6 +1171,13 @@ fun RichContent(
                                 onPayInvoice = noteActions?.onPayInvoice
                             )
                         }
+                    }
+                    is ContentSegment.ScrupleTokenSegment -> {
+                        ScrupleTokenCard(
+                            token = segment.token,
+                            style = style,
+                            color = color
+                        )
                     }
                     is ContentSegment.GroupInviteSegment -> {
                         GroupInviteCard(

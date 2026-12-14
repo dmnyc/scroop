@@ -28,9 +28,8 @@ import java.util.concurrent.ConcurrentHashMap
  * SDK which performs the mandatory swap-on-receipt into a fresh seed-derived HD note.
  *
  * Also tracks claimed tip event IDs reactively via [claimedEventIds] and [claimingEventIds]
- * so the Notifications screen can show a "Redeemed" pill or a manual "Redeem to wallet"
- * button for any tip that wasn't auto-claimed (e.g. wallet disconnected, new federation, or
- * transient mint error).
+ * so the Notifications screen can offer a manual "Redeem to wallet" action for any tip that
+ * wasn't auto-claimed (e.g. wallet disconnected, new federation, or transient mint error).
  */
 class ScrupleTipReceiver(
     context: Context,
@@ -59,6 +58,15 @@ class ScrupleTipReceiver(
         data class Failed(val message: String) : RedeemResult()
     }
 
+    sealed class NoteTokenRedeemResult {
+        data class Redeemed(val amountGrains: Long) : NoteTokenRedeemResult()
+        object AlreadyRedeemed : NoteTokenRedeemResult()
+        object AlreadySpent : NoteTokenRedeemResult()
+        object NoWallet : NoteTokenRedeemResult()
+        object LockedToOther : NoteTokenRedeemResult()
+        data class Failed(val message: String) : NoteTokenRedeemResult()
+    }
+
     private val _claimed = MutableSharedFlow<ClaimedTip>(extraBufferCapacity = 16)
     /** Emits once per successfully claimed tip; drives balance refresh + notifications. */
     val claimed: SharedFlow<ClaimedTip> = _claimed
@@ -73,6 +81,16 @@ class ScrupleTipReceiver(
     /** Tip `kind:9322` event IDs currently being redeemed (for row-level loading indicators). */
     val claimingEventIds: StateFlow<Set<String>> = _claimingEventIds.asStateFlow()
 
+    private val _claimedNoteKeys = MutableStateFlow<Set<String>>(
+        getUserPubkey()?.let { readClaimed(it) } ?: emptySet()
+    )
+    /** Note keys (`fedId:treeId:leafIndex`) already claimed into this account's Scruple wallet. */
+    val claimedNoteKeys: StateFlow<Set<String>> = _claimedNoteKeys.asStateFlow()
+
+    private val _spentNoteKeys = MutableStateFlow<Set<String>>(emptySet())
+    /** Note keys known to have already been spent/claimed by someone else on the mint. */
+    val spentNoteKeys: StateFlow<Set<String>> = _spentNoteKeys.asStateFlow()
+
     private val mutex = Mutex()
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
 
@@ -80,6 +98,8 @@ class ScrupleTipReceiver(
     fun reload(pubkeyHex: String?) {
         _claimingEventIds.value = emptySet()
         _claimedEventIds.value = pubkeyHex?.let { readClaimedEvents(it) } ?: emptySet()
+        _claimedNoteKeys.value = pubkeyHex?.let { readClaimed(it) } ?: emptySet()
+        _spentNoteKeys.value = emptySet()
     }
 
     fun isClaimed(eventId: String): Boolean = eventId in _claimedEventIds.value
@@ -95,9 +115,14 @@ class ScrupleTipReceiver(
         try {
             claim(tip, myPubkey)
         } catch (e: Exception) {
-            // Leave the tip unclaimed: the user can tap "Redeem to wallet" in Notifications,
-            // or the subscription re-delivers on next session.
-            Log.w("ScrupleTips", "Claim failed for ${event.id.take(8)}: ${e.message}")
+            val lower = (e.message ?: "").lowercase()
+            if ("already" in lower && ("spent" in lower || "claimed" in lower || "redeemed" in lower)) {
+                mutex.withLock { markEventClaimedLocked(myPubkey, event.id) }
+            } else {
+                // Leave the tip unclaimed: the user can tap "Redeem to wallet" in Notifications,
+                // or the subscription re-delivers on next session.
+                Log.w("ScrupleTips", "Claim failed for ${event.id.take(8)}: ${e.message}")
+            }
         } finally {
             _claimingEventIds.update { it - event.id }
             inFlight.remove(event.id)
@@ -206,6 +231,107 @@ class ScrupleTipReceiver(
         }
     }
 
+    /**
+     * Redeem a raw `scashA...` eCash token pasted into a note (bearer token or P2PK-locked to
+     * this wallet). Connects the existing Scruple wallet on demand, auto-joins the token's
+     * advertised gateway federation if needed, swaps the notes into this wallet's HD keychain,
+     * and records the claimed note keys so the card stays marked redeemed across restarts.
+     */
+    suspend fun redeemNoteToken(rawToken: String): NoteTokenRedeemResult {
+        val token = rawToken.trim()
+        val info = withContext(Dispatchers.Default) { scrupleRepo.inspectToken(token) }
+            ?: return NoteTokenRedeemResult.Failed("Invalid eCash token")
+
+        val fedId = info.federationId.lowercase()
+        val keys = NipScrupleTips.noteKeys(fedId, info)
+        if (keys.isEmpty()) return NoteTokenRedeemResult.Failed("Token contains no notes")
+
+        val myPubkey = getUserPubkey()
+        if (myPubkey != null) {
+            mutex.withLock {
+                if (readClaimed(myPubkey).containsAll(keys)) {
+                    _claimedNoteKeys.update { it + keys }
+                    return NoteTokenRedeemResult.AlreadyRedeemed
+                }
+            }
+        } else if (_claimedNoteKeys.value.containsAll(keys)) {
+            return NoteTokenRedeemResult.AlreadyRedeemed
+        }
+
+        val flightKey = "note:${keys.first()}"
+        if (!inFlight.add(flightKey)) {
+            return NoteTokenRedeemResult.Failed("Redeem already in progress")
+        }
+
+        try {
+            if (!scrupleRepo.isConnected.value) {
+                if (!scrupleRepo.hasWallet()) {
+                    return NoteTokenRedeemResult.NoWallet
+                }
+                scrupleRepo.openOrCreate()
+            }
+
+            if (info.hasHtlc) {
+                return NoteTokenRedeemResult.Failed("HTLC tokens cannot be redeemed here")
+            }
+
+            if (info.hasP2pk) {
+                val myScruplePk = scrupleRepo.sqisignPubkeyHex?.lowercase()
+                    ?: return NoteTokenRedeemResult.NoWallet
+                val lockedToOther = info.notes.any { note ->
+                    val lock = note.lock as? money.scruple.ecash.TokenLockInfo.P2pk
+                    lock != null && lock.receiverPubkeyHex.lowercase() != myScruplePk
+                }
+                if (lockedToOther) {
+                    return NoteTokenRedeemResult.LockedToOther
+                }
+            }
+
+            if (fedId.isNotBlank() && fedId !in scrupleRepo.joinedFedIds) {
+                if (info.gatewayUrl.isNotBlank()) {
+                    scrupleRepo.ensureFederationJoined(fedId, info.gatewayUrl)
+                } else {
+                    return NoteTokenRedeemResult.Failed("Join this token's federation first")
+                }
+            }
+
+            val receipt = scrupleRepo.receive(token, isTip = false)
+
+            mutex.withLock {
+                if (myPubkey != null) {
+                    val claimedSet = readClaimed(myPubkey).toMutableSet()
+                    claimedSet.addAll(keys)
+                    writeClaimed(myPubkey, claimedSet)
+                } else {
+                    _claimedNoteKeys.update { it + keys }
+                }
+            }
+
+            scrupleRepo.refresh()
+            val amount = receipt.note.amount.value
+            Log.i("ScrupleTips", "Redeemed $amount grains from note eCash token")
+            return NoteTokenRedeemResult.Redeemed(amount)
+        } catch (e: Exception) {
+            val msg = e.message ?: "Redeem failed"
+            if (isAlreadySpentError(msg)) {
+                _spentNoteKeys.update { it + keys }
+                return NoteTokenRedeemResult.AlreadySpent
+            }
+            Log.w("ScrupleTips", "Note token redeem failed: $msg")
+            return NoteTokenRedeemResult.Failed(msg)
+        } finally {
+            inFlight.remove(flightKey)
+        }
+    }
+
+    private fun isAlreadySpentError(message: String): Boolean {
+        val lower = message.lowercase()
+        return ("already" in lower && ("spent" in lower || "claimed" in lower || "redeemed" in lower)) ||
+            "double spend" in lower ||
+            "double-spend" in lower ||
+            ("nullifier" in lower && ("used" in lower || "spent" in lower || "exists" in lower || "seen" in lower))
+    }
+
     private suspend fun claim(tip: NipScrupleTips.ScrupleTip, myPubkey: String) {
         if (!scrupleRepo.isConnected.value) return
         val myScruplePk = scrupleRepo.sqisignPubkeyHex ?: return
@@ -262,6 +388,9 @@ class ScrupleTipReceiver(
 
     private fun writeClaimed(pubkey: String, keys: Set<String>) {
         prefsFor(pubkey).edit().putStringSet(KEY_CLAIMED, keys).apply()
+        if (getUserPubkey() == pubkey) {
+            _claimedNoteKeys.value = keys.toSet()
+        }
     }
 
     private fun readClaimedEvents(pubkey: String): Set<String> =
