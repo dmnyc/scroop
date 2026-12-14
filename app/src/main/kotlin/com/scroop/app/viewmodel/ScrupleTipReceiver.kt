@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -90,7 +91,7 @@ class ScrupleTipReceiver(
         val tip = NipScrupleTips.parse(event) ?: return
         if (tip.recipientPubkey != myPubkey) return
         if (!inFlight.add(event.id)) return
-        _claimingEventIds.value = _claimingEventIds.value + event.id
+        _claimingEventIds.update { it + event.id }
         try {
             claim(tip, myPubkey)
         } catch (e: Exception) {
@@ -98,7 +99,7 @@ class ScrupleTipReceiver(
             // or the subscription re-delivers on next session.
             Log.w("ScrupleTips", "Claim failed for ${event.id.take(8)}: ${e.message}")
         } finally {
-            _claimingEventIds.value = _claimingEventIds.value - event.id
+            _claimingEventIds.update { it - event.id }
             inFlight.remove(event.id)
         }
     }
@@ -119,13 +120,13 @@ class ScrupleTipReceiver(
     ): RedeemResult {
         val myPubkey = getUserPubkey() ?: return RedeemResult.Failed("Not logged in")
         if (eventId in readClaimedEvents(myPubkey)) {
-            _claimedEventIds.value = _claimedEventIds.value + eventId
+            _claimedEventIds.update { it + eventId }
             return RedeemResult.AlreadyRedeemed
         }
         if (!inFlight.add(eventId)) {
             return RedeemResult.Failed("Redeem already in progress")
         }
-        _claimingEventIds.value = _claimingEventIds.value + eventId
+        _claimingEventIds.update { it + eventId }
         try {
             if (!scrupleRepo.isConnected.value) {
                 if (!scrupleRepo.hasWallet()) {
@@ -138,7 +139,7 @@ class ScrupleTipReceiver(
 
             // Join the tip's federation on explicit user action if we aren't a member yet.
             if (!fedId.isNullOrBlank() && fedId !in scrupleRepo.joinedFedIds && !fedUrl.isNullOrBlank()) {
-                scrupleRepo.joinFederation(fedUrl)
+                scrupleRepo.ensureFederationJoined(fedId, fedUrl)
             }
 
             val info = withContext(Dispatchers.Default) { scrupleRepo.inspectToken(token) }
@@ -200,7 +201,7 @@ class ScrupleTipReceiver(
             Log.w("ScrupleTips", "Manual redeem failed for ${eventId.take(8)}: $msg")
             return RedeemResult.Failed(msg)
         } finally {
-            _claimingEventIds.value = _claimingEventIds.value - eventId
+            _claimingEventIds.update { it - eventId }
             inFlight.remove(eventId)
         }
     }

@@ -3,6 +3,7 @@ package com.scroop.app.repo.scruple
 import android.content.Context
 import android.util.Log
 import com.scroop.app.repo.scruple.ScrupleRepository.Companion.DEFAULT_FEDERATION_URL
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -10,10 +11,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import money.scruple.ecash.FederationInfo
 import money.scruple.ecash.Grains
 import money.scruple.ecash.MeltSpeed
@@ -77,12 +80,15 @@ private fun formatCompactScaled(scaled: Double, suffix: String): String {
  * swaps wallets. New wallets auto-join [DEFAULT_FEDERATION_URL] (the public testnet mint),
  * which makes Scruple a zero-config default wallet.
  *
- * All SDK calls are suspend functions and must be made from a coroutine; the SDK serializes
- * access to the underlying FFI internally, while [openMutex] here guards wallet creation.
+ * All SDK calls are suspend functions run on [ioDispatcher] (`Dispatchers.IO`) and serialized
+ * through [operationGate]. Running UniFFI async calls off `Dispatchers.Main.immediate` avoids a
+ * re-entrant deadlock in UniFFI's `RustFuture::wake` when two wallet calls contend on the
+ * underlying Rust mutex (and keeps Argon2id wallet saves + fsync off the UI thread).
  */
 class ScrupleRepository(
     private val context: Context,
-    pubkeyHex: String? = null
+    pubkeyHex: String? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     companion object {
         private const val TAG = "ScrupleRepo"
@@ -100,7 +106,7 @@ class ScrupleRepository(
     private val prefs
         get() = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
 
-    private val openMutex = Mutex()
+    private val operationGate = ScrupleOperationGate(ioDispatcher)
     private val mirrorScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var snapshotJob: Job? = null
 
@@ -165,12 +171,12 @@ class ScrupleRepository(
      * [DEFAULT_FEDERATION_URL] when it has no federations yet. Returns the mnemonic only when
      * the wallet was just created (the caller should prompt for backup).
      */
-    suspend fun openOrCreate(): String? = openMutex.withLock {
+    suspend fun openOrCreate(): String? = withWalletLock {
         wallet?.let { existing ->
             attach(existing)
-            return null
+            return@withWalletLock null
         }
-        return try {
+        try {
             when (val result = ScrupleAndroidWallet.openOrCreate(context, NETWORK, walletName())) {
                 is OpenOrCreateResult.Created -> {
                     Log.i(TAG, "Created new Scruple wallet")
@@ -192,28 +198,40 @@ class ScrupleRepository(
     }
 
     /** Restore the account's wallet from a 24-word mnemonic, scanning the given federation URLs. */
-    suspend fun restore(mnemonic: String, federationUrls: List<String>): RestoredWallet = openMutex.withLock {
+    suspend fun restore(mnemonic: String, federationUrls: List<String>): RestoredWallet = withWalletLock {
         val fedUrls = federationUrls.filter { it.isNotBlank() }.ifEmpty { listOf(DEFAULT_FEDERATION_URL) }
         val result = ScrupleAndroidWallet.restore(context, NETWORK, mnemonic.trim(), fedUrls, walletName())
         attach(result.wallet)
         result
     }
 
-    suspend fun validateMnemonic(phrase: String): Boolean = ScrupleMnemonic.validate(phrase)
+    suspend fun validateMnemonic(phrase: String): Boolean = withContext(Dispatchers.Default) {
+        ScrupleMnemonic.validate(phrase)
+    }
 
     /** Join a federation by guardian gateway URL (validates quorum + federation_id in the SDK). */
-    suspend fun joinFederation(url: String): FederationInfo {
+    suspend fun joinFederation(url: String): FederationInfo = withWalletLock {
         val w = requireWallet()
         val info = w.joinFederation(url.trim().trimEnd('/'))
         _snapshot.value = w.state.value
-        return info
+        info
+    }
+
+    /** Join [url] only if [fedId] is not already joined, serialized with other wallet ops. */
+    suspend fun ensureFederationJoined(fedId: String, url: String) = withWalletLock {
+        val w = requireWallet()
+        val alreadyJoined = w.state.value.federations.any { it.federationId.equals(fedId, ignoreCase = true) }
+        if (!alreadyJoined) {
+            w.joinFederation(url.trim().trimEnd('/'))
+            _snapshot.value = w.state.value
+        }
     }
 
     /** Send a bearer `scashA...` token worth [amount] (recipient claims with no key setup). */
-    suspend fun send(amount: Grains, memo: String = "", federationId: String? = null): SendReceipt {
+    suspend fun send(amount: Grains, memo: String = "", federationId: String? = null): SendReceipt = withWalletLock {
         val receipt = requireWallet().send(amount, memo, federationId)
         history.record(ScrupleTxKind.SENT, amount.value, memo, federationId)
-        return receipt
+        receipt
     }
 
     /** Lock [amount] to a recipient SQIsign pubkey — the payment half of a Scruple Tip. */
@@ -222,7 +240,7 @@ class ScrupleRepository(
         receiverPubkeyHex: String,
         federationId: String? = null,
         nostrRecipient: String? = null
-    ): SendReceipt {
+    ): SendReceipt = withWalletLock {
         val receipt = requireWallet().sendP2pk(amount, receiverPubkeyHex, federationId = federationId)
         history.record(
             ScrupleTxKind.TIP_SENT,
@@ -230,30 +248,32 @@ class ScrupleRepository(
             federationId = federationId,
             counterpartyPubkey = nostrRecipient
         )
-        return receipt
+        receipt
     }
 
     /** Claim an incoming token (bearer or P2PK-locked to this wallet) with mandatory swap-on-receipt. */
-    suspend fun receive(token: String, isTip: Boolean = false, tipperPubkey: String? = null): ReceiveReceipt {
-        Log.i(TAG, "receive: token prefix=${token.take(12)}… len=${token.length} tip=$isTip")
-        return try {
-            val receipt = requireWallet().receive(token)
-            Log.i(TAG, "receive ok: ${receipt.note.amount.value} grains (fed=${receipt.note.federationId.take(12)})")
-            history.record(
-                if (isTip) ScrupleTxKind.TIP_RECEIVED else ScrupleTxKind.RECEIVED,
-                receipt.note.amount.value,
-                federationId = receipt.note.federationId,
-                counterpartyPubkey = if (isTip) tipperPubkey else null
-            )
-            receipt
-        } catch (e: Exception) {
-            Log.e(TAG, "receive failed", e)
-            throw e
+    suspend fun receive(token: String, isTip: Boolean = false, tipperPubkey: String? = null): ReceiveReceipt =
+        withWalletLock {
+            Log.i(TAG, "receive: token prefix=${token.take(12)}… len=${token.length} tip=$isTip")
+            try {
+                val receipt = requireWallet().receive(token)
+                Log.i(TAG, "receive ok: ${receipt.note.amount.value} grains (fed=${receipt.note.federationId.take(12)})")
+                history.record(
+                    if (isTip) ScrupleTxKind.TIP_RECEIVED else ScrupleTxKind.RECEIVED,
+                    receipt.note.amount.value,
+                    federationId = receipt.note.federationId,
+                    counterpartyPubkey = if (isTip) tipperPubkey else null
+                )
+                receipt
+            } catch (e: Exception) {
+                Log.e(TAG, "receive failed", e)
+                throw e
+            }
         }
-    }
 
-    suspend fun requestMintQuote(amount: Grains, federationId: String? = null): MintQuote =
+    suspend fun requestMintQuote(amount: Grains, federationId: String? = null): MintQuote = withWalletLock {
         requireWallet().requestMintQuote(amount, federationId)
+    }
 
     /** Stream deposit progress for a mint quote; the note is minted automatically when paid. */
     fun watchMintQuote(quoteId: String, federationId: String? = null) =
@@ -267,21 +287,21 @@ class ScrupleRepository(
                     federationId
                 )
             }
-        }
+        }.flowOn(ioDispatcher)
 
     /** Withdraw eCash to a Scruple L1 Bech32m address. */
-    suspend fun melt(address: String, amount: Grains, federationId: String? = null): MeltSubmission {
+    suspend fun melt(address: String, amount: Grains, federationId: String? = null): MeltSubmission = withWalletLock {
         val submission = requireWallet().melt(address.trim(), amount, MeltSpeed.BATCHED, federationId = federationId)
         history.record(ScrupleTxKind.WITHDRAW, amount.value, address.trim(), federationId)
-        return submission
+        submission
     }
 
     fun isValidL1Address(address: String): Boolean = ScrupleAddress.isValid(address.trim(), NETWORK)
 
     /** The wallet's 24-word recovery phrase. Keep on screen only — never in logs or relays. */
-    suspend fun mnemonic(): String = requireWallet().mnemonic()
+    suspend fun mnemonic(): String = withWalletLock { requireWallet().mnemonic() }
 
-    suspend fun refresh() {
+    suspend fun refresh() = withWalletLock {
         try {
             wallet?.refresh()
         } catch (e: Exception) {
@@ -290,9 +310,9 @@ class ScrupleRepository(
     }
 
     /** Replay interrupted sends/mints/receives/melts after a crash or process death. */
-    suspend fun recoverPending() {
+    suspend fun recoverPending() = withWalletLock {
         try {
-            val summary = wallet?.recoverPending() ?: return
+            val summary = wallet?.recoverPending() ?: return@withWalletLock
             if (summary.totalRecoveredCount > 0) Log.i(TAG, "Recovered ${summary.totalRecoveredCount} pending ops")
         } catch (e: Exception) {
             Log.w(TAG, "recoverPending failed: ${e.message}")
@@ -340,6 +360,14 @@ class ScrupleRepository(
         return if (pub.isBlank() || pub == prefsName) "default" else pub
     }
 
+    /**
+     * Runs a wallet SDK operation off any immediate dispatcher (such as `Dispatchers.Main.immediate`)
+     * and serializes access across callers so concurrent operations never contend on UniFFI's
+     * internal mutex from the UI thread or stall an earlier send's post-swap `refresh()`.
+     */
+    private suspend inline fun <T> withWalletLock(crossinline block: suspend () -> T): T =
+        operationGate.run { block() }
+
     private fun requireWallet(): ScrupleWallet =
         wallet ?: throw IllegalStateException("Scruple wallet is not open")
 
@@ -374,4 +402,25 @@ class ScrupleRepository(
             }
         }
     }
+}
+
+/**
+ * Serializes Scruple SDK operations on a non-immediate dispatcher ([Dispatchers.IO]).
+ *
+ * Moving off `Dispatchers.Main.immediate` prevents a re-entrant deadlock in UniFFI 0.29's
+ * `RustFuture::wake` (which invokes Kotlin's continuation callback while holding a non-reentrant
+ * `std::sync::Mutex<Scheduler>`) when concurrent calls contend on `FfiWallet`'s internal mutex,
+ * and keeps Argon2id wallet saves + fsync off the UI thread.
+ */
+internal class ScrupleOperationGate(
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO
+) {
+    private val mutex = Mutex()
+
+    suspend fun <T> run(block: suspend () -> T): T =
+        withContext(dispatcher) {
+            mutex.withLock {
+                block()
+            }
+        }
 }

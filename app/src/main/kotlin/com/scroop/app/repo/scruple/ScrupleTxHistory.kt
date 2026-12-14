@@ -72,12 +72,14 @@ class ScrupleTxHistory(private val context: Context) {
     }
 
     /** Point the log at another account's storage (account switch). */
+    @Synchronized
     fun reload(pubkeyHex: String?) {
         prefsName = pubkeyHex?.let { PREFS_BASE + it } ?: PREFS_BASE
         load()
     }
 
-    /** Prepend one entry and persist. Thread-safety: callers are suspend paths or main. */
+    /** Prepend one entry and persist. Thread-safe across IO and Main callers. */
+    @Synchronized
     fun record(
         kind: ScrupleTxKind,
         amountGrains: Long,
@@ -99,6 +101,7 @@ class ScrupleTxHistory(private val context: Context) {
         persist(updated)
     }
 
+    @Synchronized
     fun clear() {
         _entries.value = emptyList()
         context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().remove(KEY).apply()
