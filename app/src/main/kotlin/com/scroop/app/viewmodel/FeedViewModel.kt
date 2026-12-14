@@ -304,12 +304,26 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val sparkRepo = SparkRepository(app, pubkeyHex)
     val scrupleRepo = com.scroop.app.repo.scruple.ScrupleRepository(app, pubkeyHex)
     val scrupleTipReceiver = ScrupleTipReceiver(app, scrupleRepo, { getUserPubkey() })
-    val walletModeRepo = WalletModeRepository(app, pubkeyHex)
+    val walletModeRepo = WalletModeRepository(app, pubkeyHex).also { repo ->
+        repo.migrateIfNeeded(
+            hasSparkMnemonic = sparkRepo.hasMnemonic(),
+            hasNwcConnection = nwcRepo.hasConnection(),
+            hasScrupleWallet = scrupleRepo.hasWallet()
+        )
+    }
 
     val activeWalletProvider: WalletProvider
-        get() = when (walletModeRepo.getMode()) {
+        get() = when (walletModeRepo.getBitcoinMode()) {
             WalletMode.SPARK -> sparkRepo
             else -> nwcRepo
+        }
+
+    /** True when a Bitcoin/Lightning wallet (Spark or NWC) is configured for zaps. */
+    val hasBitcoinWallet: Boolean
+        get() = when (walletModeRepo.getBitcoinMode()) {
+            WalletMode.SPARK -> sparkRepo.hasConnection()
+            WalletMode.NWC -> nwcRepo.hasConnection()
+            else -> false
         }
 
     val zapSender = ZapSender(keyRepo, { activeWalletProvider }, relayPool, relayListRepo, { HttpClientFactory.getGeneralClient() }, interfacePrefs)

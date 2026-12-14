@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -30,7 +31,9 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -90,17 +93,19 @@ import money.scruple.ecash.MintProgress
 /**
  * The Scruple eCash wallet screen — balance, bearer-token send/receive, L1 deposits
  * (mint) and withdrawals (melt), federations, and the 24-word backup. Rendered by
- * [WalletScreen] whenever the active wallet mode is SCRUPLE; it talks to the SDK
- * through [WalletViewModel.scrupleRepo] directly, so the Lightning page stack and
- * [WalletState] transitions stay untouched.
+ * [WalletScreen] when the Scruple tab is selected; talks to the SDK through
+ * [WalletViewModel.scrupleRepo] directly so Bitcoin (Spark/NWC) can remain connected
+ * simultaneously without sharing page stack or state.
  */
 @Composable
 fun ScrupleWalletScreen(
     viewModel: WalletViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    switcherBar: @Composable () -> Unit = {}
 ) {
     val repo = viewModel.scrupleRepo ?: return
-    val walletState by viewModel.walletState.collectAsState()
+    val scrupleEnabled by viewModel.scrupleEnabled.collectAsState()
+    val scrupleState by viewModel.scrupleWalletState.collectAsState()
     val snapshot by repo.snapshot.collectAsState()
     val history by repo.transactions.collectAsState()
     val backupMnemonic by viewModel.scrupleBackupMnemonic.collectAsState()
@@ -116,32 +121,113 @@ fun ScrupleWalletScreen(
         return
     }
 
-    when (val state = walletState) {
-        is WalletState.Error -> {
-            ScrupleMessageScreen(
-                title = "Scruple wallet",
-                message = state.message,
-                primaryLabel = "Retry",
-                onPrimary = { viewModel.refreshState() },
-                onBack = onBack
+    LaunchedEffect(scrupleEnabled) {
+        if (scrupleEnabled && !repo.isConnected.value) {
+            viewModel.refreshScrupleState()
+        }
+    }
+
+    if (!scrupleEnabled || scrupleState is WalletState.NotConnected) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp)
+        ) {
+            switcherBar()
+            ScrupleSetupContent(
+                hasExistingWallet = repo.hasWallet(),
+                onCreateOrOpen = { viewModel.createScrupleWallet() }
             )
+        }
+        return
+    }
+
+    when (val state = scrupleState) {
+        is WalletState.Error -> {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp)
+            ) {
+                switcherBar()
+                ScrupleErrorBody(
+                    message = state.message,
+                    onRetry = { viewModel.refreshScrupleState() },
+                    onDisconnect = { viewModel.disconnectScrupleWallet() }
+                )
+            }
             return
         }
         WalletState.Connecting -> {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = WheatGold)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(horizontal = 16.dp)
+            ) {
+                switcherBar()
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = WheatGold)
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            "Opening Scruple wallet…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
             return
         }
         else -> Unit
     }
 
-    LaunchedEffect(Unit) {
-        if (!repo.isConnected.value) viewModel.refreshState()
+    if (page == "home") {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .padding(horizontal = 16.dp)
+        ) {
+            switcherBar()
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                ScrupleHomeContent(
+                    viewModel = viewModel,
+                    repo = repo,
+                    balanceGrains = snapshot?.totalUnspent?.value ?: 0L,
+                    pendingSendGrains = snapshot?.totalPendingSend?.value ?: 0L,
+                    pendingMeltGrains = snapshot?.totalPendingMelt?.value ?: 0L,
+                    federationCount = snapshot?.federations?.size ?: 0,
+                    history = history,
+                    eventRepo = viewModel.eventRepo,
+                    onSend = { page = "send" },
+                    onReceive = { page = "receive" },
+                    onDeposit = { page = "deposit" },
+                    onWithdraw = { page = "withdraw" },
+                    onFederations = { page = "federations" },
+                    onShowBackup = { page = "showbackup" },
+                    onHistory = { page = "history" }
+                )
+                Spacer(Modifier.height(32.dp))
+            }
+        }
+        return
     }
 
     val titles = mapOf(
-        "home" to "Scruple",
         "send" to "Send eCash",
         "receive" to "Receive",
         "deposit" to "Deposit from L1",
@@ -166,7 +252,7 @@ fun ScrupleWalletScreen(
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = { if (page == "home") onBack() else page = "home" }) {
+                    IconButton(onClick = { page = "home" }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }
@@ -188,25 +274,108 @@ fun ScrupleWalletScreen(
                 "federations" -> ScrupleFederationsContent(repo, onFederationJoined = { viewModel.republishScrupleProfile() })
                 "history" -> ScrupleHistoryContent(history, viewModel.eventRepo)
                 "showbackup" -> ScrupleShowBackupContent(repo)
-                else -> ScrupleHomeContent(
-                    viewModel = viewModel,
-                    repo = repo,
-                    balanceGrains = snapshot?.totalUnspent?.value ?: 0L,
-                    pendingSendGrains = snapshot?.totalPendingSend?.value ?: 0L,
-                    pendingMeltGrains = snapshot?.totalPendingMelt?.value ?: 0L,
-                    federationCount = snapshot?.federations?.size ?: 0,
-                    history = history,
-                    eventRepo = viewModel.eventRepo,
-                    onSend = { page = "send" },
-                    onReceive = { page = "receive" },
-                    onDeposit = { page = "deposit" },
-                    onWithdraw = { page = "withdraw" },
-                    onFederations = { page = "federations" },
-                    onShowBackup = { page = "showbackup" },
-                    onHistory = { page = "history" }
-                )
             }
             Spacer(Modifier.height(32.dp))
+        }
+    }
+}
+
+@Composable
+private fun ScrupleSetupContent(
+    hasExistingWallet: Boolean,
+    onCreateOrOpen: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Spacer(Modifier.weight(1f))
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Image(
+                painter = painterResource(R.drawable.ic_scruple_logo),
+                contentDescription = "Scruple",
+                modifier = Modifier.size(56.dp)
+            )
+            Spacer(Modifier.height(16.dp))
+            Text(
+                if (hasExistingWallet) "Reconnect Scruple wallet" else "Set up Scruple eCash",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (hasExistingWallet) {
+                    "Your Scruple wallet is saved on this device. Reopen it to send and receive Scruple tips alongside your Bitcoin wallet."
+                } else {
+                    "Zero-config Chaumian eCash for instant Nostr tips. Runs alongside your Bitcoin wallet."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 24.dp)
+            )
+        }
+        Spacer(Modifier.weight(2f))
+        Button(
+            onClick = onCreateOrOpen,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = WheatGold,
+                contentColor = Color.Black
+            )
+        ) {
+            Text(
+                if (hasExistingWallet) "Open Scruple wallet" else "Create Scruple wallet",
+                fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.bodyLarge
+            )
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun ScrupleErrorBody(
+    message: String,
+    onRetry: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Image(
+            painter = painterResource(R.drawable.ic_scruple_logo),
+            contentDescription = "Scruple",
+            modifier = Modifier.size(44.dp)
+        )
+        Spacer(Modifier.height(16.dp))
+        Text(
+            message,
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(24.dp))
+        Button(
+            onClick = onRetry,
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = WheatGold,
+                contentColor = Color.Black
+            )
+        ) { Text("Retry", fontWeight = FontWeight.SemiBold) }
+        Spacer(Modifier.height(8.dp))
+        TextButton(onClick = onDisconnect) {
+            Text("Disconnect Scruple")
         }
     }
 }
@@ -280,60 +449,6 @@ private fun ClaimSuccessView(amountGrains: Long, onDone: () -> Unit) {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-    }
-}
-
-/** Simple title/message screen with retry + back, used for Scruple connection errors. */
-@Composable
-private fun ScrupleMessageScreen(
-    title: String,
-    message: String,
-    primaryLabel: String,
-    onPrimary: () -> Unit,
-    onBack: () -> Unit
-) {
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(title, fontWeight = FontWeight.SemiBold) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                }
-            )
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Image(
-                painter = painterResource(R.drawable.ic_scruple_logo),
-                contentDescription = "Scruple",
-                modifier = Modifier.size(44.dp)
-            )
-            Spacer(Modifier.height(16.dp))
-            Text(
-                message,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
-            Spacer(Modifier.height(24.dp))
-            Button(
-                onClick = onPrimary,
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = WheatGold,
-                    contentColor = Color.Black
-                )
-            ) { Text(primaryLabel, fontWeight = FontWeight.SemiBold) }
-        }
     }
 }
 
@@ -471,19 +586,45 @@ private fun ScrupleHomeContent(
         }
     }
 
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("Delete Scruple wallet?") },
+            text = {
+                Text(
+                    "This erases your Scruple wallet from this device. Make sure you have backed up your 24-word recovery phrase first. Your Bitcoin wallet will not be affected."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteConfirm = false
+                        viewModel.deleteScrupleWallet()
+                    },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
     Spacer(Modifier.height(24.dp))
     ScrupleSettingsRow("Federations", "Join or inspect mints", onClick = onFederations)
     ScrupleSettingsRow("Recovery phrase", "Show your 24-word backup", onClick = onShowBackup)
     ScrupleSettingsRow(
-        "Change wallet",
-        "Disconnect Scruple and pick Spark or NWC",
-        onClick = { viewModel.disconnectWallet() }
+        "Disconnect Scruple",
+        "Close wallet (keeps data on device)",
+        onClick = { viewModel.disconnectScrupleWallet() }
     )
     ScrupleSettingsRow(
-        "Delete wallet",
+        "Delete Scruple wallet",
         "Erase this wallet from the device",
         destructive = true,
-        onClick = { viewModel.deleteWallet() }
+        onClick = { showDeleteConfirm = true }
     )
 }
 

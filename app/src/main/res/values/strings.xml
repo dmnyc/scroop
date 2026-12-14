@@ -744,6 +744,8 @@
     <string name="wallet_nwc_description">Connect an external Lightning wallet using a NWC connection string.</string>
     <string name="wallet_connect_title">Connect a wallet</string>
     <string name="wallet_connect_subtitle">Send and receive Lightning payments, and zap anyone on Nostr.</string>
+    <string name="wallet_connect_bitcoin_title">Connect a Bitcoin wallet</string>
+    <string name="wallet_connect_bitcoin_subtitle">Send and receive Bitcoin over Lightning, and zap users who don\'t advertise a Scruple key.</string>
     <string name="wallet_spark_title">Spark wallet</string>
     <string name="wallet_spark_subtitle">Self-custody, embedded. Use your default wallet or restore from seed/relays.</string>
     <string name="wallet_spark_subtitle_recommended">Self-custody, embedded. Recommended.</string>

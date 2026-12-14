@@ -67,6 +67,7 @@ import androidx.compose.material.icons.outlined.AccountBalanceWallet
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CurrencyBitcoin
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VpnKey
@@ -179,7 +180,9 @@ import com.scroop.app.repo.BalanceUnit
 import com.scroop.app.repo.WalletBalanceDisplayMode
 import com.scroop.app.repo.FiatPreferences
 import com.scroop.app.repo.WalletMode
+import com.scroop.app.repo.WalletTab
 import com.scroop.app.repo.WalletTransaction
+import com.scroop.app.ui.component.scrupleAccentColor
 import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.SatsNumpad
 import com.scroop.app.ui.util.AmountFormatter
@@ -212,6 +215,111 @@ private fun WalletSheetDragHandle() {
     }
 }
 
+@Composable
+internal fun WalletSwitcherBar(
+    activeTab: WalletTab,
+    scrupleConnected: Boolean,
+    bitcoinConnected: Boolean,
+    onSelectTab: (WalletTab) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val scrupleAccent = scrupleAccentColor()
+    val bitcoinAccent = WispThemeColors.zapColor
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            WalletSwitcherSegment(
+                label = "Scruple",
+                selected = activeTab == WalletTab.SCRUPLE,
+                connected = scrupleConnected,
+                accentColor = scrupleAccent,
+                onClick = { onSelectTab(WalletTab.SCRUPLE) },
+                icon = {
+                    Image(
+                        painter = painterResource(R.drawable.ic_scruple_logo),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                modifier = Modifier.weight(1f)
+            )
+            WalletSwitcherSegment(
+                label = "Bitcoin",
+                selected = activeTab == WalletTab.BITCOIN,
+                connected = bitcoinConnected,
+                accentColor = bitcoinAccent,
+                onClick = { onSelectTab(WalletTab.BITCOIN) },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Outlined.CurrencyBitcoin,
+                        contentDescription = null,
+                        tint = if (activeTab == WalletTab.BITCOIN) bitcoinAccent
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun WalletSwitcherSegment(
+    label: String,
+    selected: Boolean,
+    connected: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit,
+    icon: @Composable () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Surface(
+        shape = shape,
+        color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+        border = if (selected) BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)) else null,
+        shadowElevation = if (selected) 1.dp else 0.dp,
+        modifier = modifier
+            .height(40.dp)
+            .clip(shape)
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            icon()
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) MaterialTheme.colorScheme.onSurface
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+            if (connected) {
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .background(accentColor, CircleShape)
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WalletScreen(
@@ -219,14 +327,40 @@ fun WalletScreen(
     onBack: () -> Unit
 ) {
     val walletState by viewModel.walletState.collectAsState()
+    val scrupleWalletState by viewModel.scrupleWalletState.collectAsState()
+    val scrupleEnabled by viewModel.scrupleEnabled.collectAsState()
+    val scrupleRepoConnected = viewModel.scrupleRepo?.isConnected?.collectAsState()?.value ?: false
     val currentPage by viewModel.currentPage.collectAsState()
     val walletMode by viewModel.walletMode.collectAsState()
+    val activeWalletTab by viewModel.activeWalletTab.collectAsState()
     var showWithdrawOnchain by remember { mutableStateOf(false) }
 
+    val scrupleConnected = scrupleEnabled && (scrupleWalletState is WalletState.ConnectedScruple || scrupleRepoConnected)
+    val bitcoinConnected = walletMode != WalletMode.NONE && walletState is WalletState.Connected
+
+    // Always refresh both wallets when this screen appears
+    LaunchedEffect(Unit) {
+        viewModel.refreshState()
+    }
+
+    val switcherBar: @Composable () -> Unit = {
+        WalletSwitcherBar(
+            activeTab = activeWalletTab,
+            scrupleConnected = scrupleConnected,
+            bitcoinConnected = bitcoinConnected,
+            onSelectTab = { viewModel.selectWalletTab(it) },
+            modifier = Modifier.padding(top = 8.dp, bottom = 8.dp)
+        )
+    }
+
     // Scruple eCash is a self-contained wallet flow with its own screen; it never
-    // enters the Lightning (Spark/NWC) page stack.
-    if (walletMode == WalletMode.SCRUPLE && viewModel.scrupleRepo != null) {
-        ScrupleWalletScreen(viewModel, onBack)
+    // enters the Bitcoin/Lightning (Spark/NWC) page stack and both stay connected simultaneously.
+    if (activeWalletTab == WalletTab.SCRUPLE && viewModel.scrupleRepo != null) {
+        ScrupleWalletScreen(
+            viewModel = viewModel,
+            onBack = onBack,
+            switcherBar = switcherBar
+        )
         return
     }
 
@@ -242,11 +376,6 @@ fun WalletScreen(
             },
             onDismiss = { showWithdrawOnchain = false }
         )
-    }
-
-    // Always refresh wallet state when this screen appears
-    LaunchedEffect(Unit) {
-        viewModel.refreshState()
     }
 
     // Hide the wallet app bar on the Home dashboard — the bottom-nav wallet
@@ -325,20 +454,40 @@ fun WalletScreen(
                            currentPage !is WalletPage.SparkSetup &&
                            currentPage !is WalletPage.SparkRestoreSeed &&
                            currentPage !is WalletPage.SparkBackup) {
-                    // Mode picker — must NOT live inside a verticalScroll, otherwise
-                    // weighted spacers collapse and the two rows ride up to the top
-                    // of the page instead of anchoring near the bottom.
+                    // Bitcoin tab root: show the Scruple/Bitcoin switcher at the exact same
+                    // position as the connected dashboards, then either the connecting/error
+                    // status for an already-configured Bitcoin wallet or the Spark/NWC picker.
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(padding)
+                            .statusBarsPadding()
                             .padding(horizontal = 16.dp)
                     ) {
-                        WalletModeSelectionContent(
-                            onSelectNwc = { viewModel.selectNwcMode() },
-                            onSelectSpark = { viewModel.selectSparkMode() },
-                            onSelectScruple = { viewModel.createScrupleWallet() }
-                        )
+                        switcherBar()
+                        when {
+                            walletMode != WalletMode.NONE && walletState is WalletState.Connecting -> {
+                                BitcoinWalletConnectingContent(
+                                    walletMode = walletMode,
+                                    statusLines = viewModel.statusLines.collectAsState().value,
+                                    onDisconnect = { viewModel.disconnectWallet() }
+                                )
+                            }
+                            walletMode != WalletMode.NONE && walletState is WalletState.Error -> {
+                                BitcoinWalletErrorContent(
+                                    walletMode = walletMode,
+                                    message = (walletState as WalletState.Error).message,
+                                    onRetry = { viewModel.refreshBitcoinState() },
+                                    onDisconnect = { viewModel.disconnectWallet() }
+                                )
+                            }
+                            else -> {
+                                WalletModeSelectionContent(
+                                    onSelectNwc = { viewModel.selectNwcMode() },
+                                    onSelectSpark = { viewModel.selectSparkMode() }
+                                )
+                            }
+                        }
                     }
                 } else {
                     // Setup screens (NwcSetup / SparkSetup / SparkRestoreSeed)
@@ -457,6 +606,7 @@ fun WalletScreen(
                             profileLookup = remember(profileKey) { { viewModel.getProfileData(it) } },
                             nwcNodeAlias = viewModel.nwcNodeAlias.collectAsState().value,
                             pubkey = viewModel.keyRepo.getPubkeyHex(),
+                            switcherBar = switcherBar,
                             modifier = Modifier.padding(padding)
                         )
                     }
@@ -504,6 +654,7 @@ fun WalletScreen(
                             profileLookup = remember(profileKey) { { viewModel.getProfileData(it) } },
                             nwcNodeAlias = viewModel.nwcNodeAlias.collectAsState().value,
                             pubkey = viewModel.keyRepo.getPubkeyHex(),
+                            switcherBar = switcherBar,
                             modifier = Modifier.padding(padding)
                         )
                     }
@@ -542,6 +693,7 @@ fun WalletScreen(
                             profileLookup = remember(profileKey) { { viewModel.getProfileData(it) } },
                             nwcNodeAlias = viewModel.nwcNodeAlias.collectAsState().value,
                             pubkey = viewModel.keyRepo.getPubkeyHex(),
+                            switcherBar = switcherBar,
                             modifier = Modifier.padding(padding)
                         )
                     }
@@ -575,6 +727,7 @@ fun WalletScreen(
                             profileLookup = remember(profileKey) { { viewModel.getProfileData(it) } },
                             nwcNodeAlias = viewModel.nwcNodeAlias.collectAsState().value,
                             pubkey = viewModel.keyRepo.getPubkeyHex(),
+                            switcherBar = switcherBar,
                             modifier = Modifier.padding(padding)
                         )
                     }
@@ -705,6 +858,7 @@ fun WalletScreen(
                             profileLookup = remember(profileKey) { { viewModel.getProfileData(it) } },
                             nwcNodeAlias = viewModel.nwcNodeAlias.collectAsState().value,
                             pubkey = viewModel.keyRepo.getPubkeyHex(),
+                            switcherBar = switcherBar,
                             modifier = Modifier.padding(padding)
                         )
                     }
@@ -1284,6 +1438,7 @@ private fun WalletHomeContent(
     profileLookup: (String) -> com.scroop.app.nostr.ProfileData? = { null },
     nwcNodeAlias: String? = null,
     pubkey: String? = null,
+    switcherBar: @Composable () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val balanceSats = balanceMsats / 1000
@@ -1310,6 +1465,7 @@ private fun WalletHomeContent(
             .padding(horizontal = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        switcherBar()
         // ── Top bar ─────────────────────────────────────────────────
         Row(
             modifier = Modifier
@@ -3492,15 +3648,110 @@ private fun TxDetailRow(
 // --- Wallet Mode Selection ---
 
 @Composable
+private fun BitcoinWalletConnectingContent(
+    walletMode: WalletMode,
+    statusLines: List<String>,
+    onDisconnect: () -> Unit
+) {
+    val label = if (walletMode == WalletMode.SPARK) "Spark" else "NWC"
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        CircularProgressIndicator(color = WispThemeColors.zapColor)
+        Spacer(Modifier.height(16.dp))
+        Text(
+            "Connecting $label wallet…",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        if (statusLines.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                statusLines.last(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+        Spacer(Modifier.height(20.dp))
+        TextButton(onClick = onDisconnect) {
+            Text("Cancel and switch wallet")
+        }
+    }
+}
+
+@Composable
+private fun BitcoinWalletErrorContent(
+    walletMode: WalletMode,
+    message: String,
+    onRetry: () -> Unit,
+    onDisconnect: () -> Unit
+) {
+    val label = if (walletMode == WalletMode.SPARK) "Spark" else "NWC"
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(48.dp)
+                .background(WispThemeColors.zapColor.copy(alpha = 0.16f), CircleShape)
+        ) {
+            Icon(
+                Icons.Outlined.CurrencyBitcoin,
+                contentDescription = null,
+                tint = WispThemeColors.zapColor,
+                modifier = Modifier.size(28.dp)
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        Text(
+            "$label wallet failed to connect",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(24.dp))
+        Button(
+            onClick = onRetry,
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = WispThemeColors.zapColor,
+                contentColor = Color.Black
+            )
+        ) { Text("Retry", fontWeight = FontWeight.SemiBold) }
+        Spacer(Modifier.height(8.dp))
+        TextButton(onClick = onDisconnect) {
+            Text("Disconnect Bitcoin wallet")
+        }
+    }
+}
+
+@Composable
 private fun WalletModeSelectionContent(
     onSelectNwc: () -> Unit,
-    onSelectSpark: () -> Unit,
-    onSelectScruple: () -> Unit = {}
+    onSelectSpark: () -> Unit
 ) {
     val accent = WispThemeColors.zapColor
 
     // Use a Column with weighted spacers so logo+copy sit upper-middle
-    // and the two mode rows are bottom-anchored — mirrors the iOS layout.
+    // and the two Bitcoin wallet options are bottom-anchored — mirrors the iOS layout.
     Column(modifier = Modifier.fillMaxSize()) {
         Spacer(Modifier.weight(1f))
 
@@ -3516,7 +3767,7 @@ private fun WalletModeSelectionContent(
                     .background(accent, CircleShape)
             ) {
                 Icon(
-                    Icons.Outlined.Bolt,
+                    Icons.Outlined.CurrencyBitcoin,
                     contentDescription = null,
                     tint = Color.Black,
                     modifier = Modifier.size(32.dp)
@@ -3524,14 +3775,14 @@ private fun WalletModeSelectionContent(
             }
             Spacer(Modifier.height(16.dp))
             Text(
-                stringResource(R.string.wallet_connect_title),
+                stringResource(R.string.wallet_connect_bitcoin_title),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                stringResource(R.string.wallet_connect_subtitle),
+                stringResource(R.string.wallet_connect_bitcoin_subtitle),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
@@ -3541,28 +3792,8 @@ private fun WalletModeSelectionContent(
 
         Spacer(Modifier.weight(2f))
 
-        // Scruple — primary row with official Scruple sage green + icon.
-        // Default wallet: zero-config eCash, tips recipients on Nostr.
+        // Spark — primary Bitcoin wallet row.
         WalletPrimaryRow(
-            leadingIcon = {
-                Image(
-                    painter = painterResource(R.drawable.ic_scruple_logo),
-                    contentDescription = null,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.25f), CircleShape)
-                        .padding(1.5.dp)
-                )
-            },
-            title = stringResource(R.string.wallet_scruple_title),
-            subtitle = stringResource(R.string.wallet_scruple_subtitle_recommended),
-            accentColor = Color(0xFF5A8A5E),
-            onClick = onSelectScruple
-        )
-        Spacer(Modifier.height(12.dp))
-        // Spark — peer-level dark surface row.
-        WalletModeRow(
             leadingIcon = {
                 Image(
                     painter = painterResource(R.drawable.ic_spark_logo),
@@ -3573,10 +3804,11 @@ private fun WalletModeSelectionContent(
             },
             title = stringResource(R.string.wallet_spark_title),
             subtitle = stringResource(R.string.wallet_spark_subtitle),
+            accentColor = accent,
             onClick = onSelectSpark
         )
         Spacer(Modifier.height(12.dp))
-        // NWC — peer-level dark surface row; not buried under "More options".
+        // NWC — external Lightning wallet.
         WalletModeRow(
             leadingIcon = {
                 Image(

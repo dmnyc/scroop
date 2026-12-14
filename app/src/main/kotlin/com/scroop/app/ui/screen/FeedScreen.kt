@@ -200,7 +200,9 @@ fun FeedScreen(
     walletConfigured: Boolean = false,
     walletBalanceMsats: Long? = null,
     isScrupleWallet: Boolean = false,
+    hasBitcoinWallet: Boolean = false,
     scrupleBalanceGrains: Long? = null,
+    onOpenWalletTab: ((com.scroop.app.repo.WalletTab) -> Unit)? = null,
     onWalletRefresh: () -> Unit = {},
 ) {
     val feed by viewModel.feed.collectAsState()
@@ -311,7 +313,7 @@ fun FeedScreen(
     var zapErrorMessage by remember { mutableStateOf<String?>(null) }
     var showEmojiLibrary by remember { mutableStateOf(false) }
 
-    val isWalletConnected = viewModel.activeWalletProvider.hasConnection()
+    val isWalletConnected = hasBitcoinWallet || viewModel.hasBitcoinWallet
 
     // Set up emoji removal bridge so long-press in reaction popup can remove emojis
     DisposableEffect(Unit) {
@@ -830,7 +832,14 @@ fun FeedScreen(
                 walletConfigured = walletConfigured,
                 walletBalanceMsats = walletBalanceMsats,
                 isScrupleWallet = isScrupleWallet,
+                hasBitcoinWallet = hasBitcoinWallet,
                 scrupleBalanceGrains = scrupleBalanceGrains,
+                onOpenWalletTab = onOpenWalletTab?.let { openTab ->
+                    { tab ->
+                        scope.launch { drawerState.close() }
+                        openTab(tab)
+                    }
+                },
                 isWatchOnly = isWatchOnly,
                 userStatus = statusVersion.let { userPubkey?.let { viewModel.eventRepo.getUserStatus(it) } },
                 onUpdateStatus = { status ->
