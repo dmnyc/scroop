@@ -62,13 +62,18 @@ data class ProfileData(
      */
     val clinkOffer: String? = null,
     /**
-     * SQIsign Round-3 Level 1 public key (166 lowercase hex chars) advertised in kind-0
-     * for receiving Scruple Tips (`kind:9322`). Null when the user does not accept tips.
+     * Active SQIsign Round-3 Level 1 public key (166 lowercase hex chars) advertised via
+     * `kind:10022` (with legacy read-only fallback to `kind:0`) for receiving Scruple Tips.
+     * Null when the user does not accept tips.
      * Spec: nostr-protocol/nips PR #2579 (Scruple Tips).
      */
     val scruplePk: String? = null,
+    /** Retired SQIsign keys (`pubkey_prev` in `kind:10022`) accepted for historical tips. */
+    val scruplePrevPks: List<String> = emptyList(),
     /** Federations (`fed_id` + guardian gateway URL) the user accepts Scruple Tips on. */
     val scrupleMints: List<ScrupleMintEntry> = emptyList(),
+    /** Optional preferred relays from `kind:10022` for delivering `kind:9322` tips. */
+    val scrupleRelays: List<String> = emptyList(),
     val updatedAt: Long
 ) {
     val displayString: String
@@ -76,9 +81,24 @@ data class ProfileData(
             ?: name.takeUnlessBlank()
             ?: "${pubkey.take(8)}...${pubkey.takeLast(4)}"
 
-    /** True when this user advertises a valid `scruple_pk` and at least one Scruple mint. */
+    /** True when this user advertises a valid active SQIsign key and at least one Scruple mint. */
     val supportsScrupleTips: Boolean
         get() = scruplePk != null && scrupleMints.isNotEmpty()
+
+    /** Active key plus retired `pubkey_prev` keys valid for historical tip display. */
+    val allScruplePks: Set<String>
+        get() = buildSet {
+            scruplePk?.let { add(it.lowercase()) }
+            scruplePrevPks.forEach { add(it.lowercase()) }
+        }
+
+    /** Overlay a replaceable `kind:10022` [config] onto this profile without mutating `kind:0`. */
+    fun withScrupleTipConfig(config: NipScrupleTips.ScrupleTipConfig): ProfileData = copy(
+        scruplePk = config.pubkey,
+        scruplePrevPks = config.prevPubkeys,
+        scrupleMints = config.mints,
+        scrupleRelays = config.relays
+    )
 
     companion object {
         private val json = Json { ignoreUnknownKeys = true }

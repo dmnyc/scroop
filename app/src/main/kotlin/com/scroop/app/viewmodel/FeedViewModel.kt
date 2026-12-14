@@ -886,9 +886,9 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         // the event ID was seen earlier in this session.
         val subId = "user-profref-${pubkey.take(8)}"
         val filter = Filter(
-            kinds = listOf(0),
+            kinds = listOf(0, com.scroop.app.nostr.NipScrupleTips.KIND_CONFIG),
             authors = listOf(pubkey),
-            limit = 1
+            limit = 2
         )
         val reqMsg = ClientMessage.req(subId, filter)
         outboxRouter.subscribeToUserWriteRelays(subId, pubkey, filter)
@@ -896,22 +896,35 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
         }
 
-        val collected = java.util.Collections.synchronizedList(mutableListOf<NostrEvent>())
+        val collectedProfiles = java.util.Collections.synchronizedList(mutableListOf<NostrEvent>())
+        val collectedConfigs = java.util.Collections.synchronizedList(mutableListOf<NostrEvent>())
         val cachedUpdatedAt = cached?.updatedAt ?: 0L
+        val cachedConfigUpdatedAt = eventRepo.getScrupleTipConfig(pubkey)?.updatedAt ?: 0L
         var eoseCount = 0
         try {
             withTimeoutOrNull(2_500L) {
                 kotlinx.coroutines.coroutineScope {
                     val eventCollector = launch {
                         relayPool.relayEvents.collect { (event, _, sId) ->
-                            if (sId == subId && event.kind == 0 && event.pubkey == pubkey) {
-                                collected.add(event)
-                                // Fast path: if a newer kind:0 advertises Scruple tips, update immediately.
-                                if (event.created_at > cachedUpdatedAt) {
-                                    val parsed = com.scroop.app.nostr.ProfileData.fromEvent(event)
-                                    if (parsed?.supportsScrupleTips == true) {
-                                        eventRepo.cacheEvent(event)
-                                        this@launch.cancel()
+                            if (sId == subId && event.pubkey == pubkey) {
+                                when (event.kind) {
+                                    0 -> {
+                                        collectedProfiles.add(event)
+                                        if (event.created_at > cachedUpdatedAt) {
+                                            eventRepo.cacheEvent(event)
+                                        }
+                                    }
+                                    com.scroop.app.nostr.NipScrupleTips.KIND_CONFIG -> {
+                                        collectedConfigs.add(event)
+                                        if (event.created_at > cachedConfigUpdatedAt) {
+                                            val parsed = com.scroop.app.nostr.NipScrupleTips.parseConfig(event)
+                                            if (parsed?.isValid == true) {
+                                                eventRepo.cacheEvent(event)
+                                                if (cached != null || collectedProfiles.isNotEmpty()) {
+                                                    this@launch.cancel()
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -921,7 +934,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
                         relayPool.eoseSignals.collect { sId ->
                             if (sId == subId) {
                                 eoseCount++
-                                if (collected.isNotEmpty() && eoseCount >= 2) {
+                                if ((collectedProfiles.isNotEmpty() || collectedConfigs.isNotEmpty()) && eoseCount >= 2) {
                                     eventCollector.cancel()
                                 }
                             }
@@ -935,10 +948,10 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             relayPool.closeOnAllRelays(subId)
         }
 
-        val best = synchronized(collected) { collected.maxByOrNull { it.created_at } }
-        if (best != null) {
-            eventRepo.cacheEvent(best)
-        }
+        synchronized(collectedProfiles) { collectedProfiles.maxByOrNull { it.created_at } }
+            ?.let { eventRepo.cacheEvent(it) }
+        synchronized(collectedConfigs) { collectedConfigs.maxByOrNull { it.created_at } }
+            ?.let { eventRepo.cacheEvent(it) }
         return eventRepo.getProfileData(pubkey)
     }
 

@@ -787,7 +787,7 @@ class StartupCoordinator(
         // Consolidate into 2 filters to stay within relay filter-count limits.
         // Replaceable events (one per kind per author):
         val replaceableKinds = listOf(
-            0, 3, 10002, 10050, 10007, 10006,
+            0, 3, 10002, 10050, 10007, 10006, NipScrupleTips.KIND_CONFIG,
             Nip51.KIND_FAVORITE_RELAYS, Nip51.KIND_MUTE_LIST, Nip51.KIND_PIN_LIST,
             Nip51.KIND_BOOKMARK_LIST, Blossom.KIND_SERVER_LIST,
             Nip51.KIND_SIMPLE_GROUPS, Nip30.KIND_USER_EMOJI_LIST

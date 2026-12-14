@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import money.scruple.ecash.Grains
+import java.security.SecureRandom
 
 /**
  * Sends Scruple Tips (`kind:9322`): locks eCash to the recipient's advertised `scruple_pk`
@@ -77,16 +78,18 @@ class ScrupleTipManager(
         eventKind: Int? = null
     ) {
         val profile = eventRepo.getProfileData(recipientPubkey)
-        val scruplePk = profile?.scruplePk
+        val scrupleConfig = eventRepo.getScrupleTipConfig(recipientPubkey)
+        val scruplePk = scrupleConfig?.pubkey ?: profile?.scruplePk
         if (scruplePk == null) {
-            _tipError.tryEmit("This user has no scruple_pk")
+            _tipError.tryEmit("This user has no Scruple tip key")
             return
         }
-        val mints = profile.scrupleMints
+        val mints = scrupleConfig?.mints?.takeIf { it.isNotEmpty() } ?: profile?.scrupleMints.orEmpty()
         if (mints.isEmpty()) {
-            _tipError.tryEmit("This user advertises no scruple_mints")
+            _tipError.tryEmit("This user advertises no Scruple mints")
             return
         }
+        val tipRelays = scrupleConfig?.relays?.takeIf { it.isNotEmpty() } ?: profile?.scrupleRelays.orEmpty()
         if (!scrupleRepo.isConnected.value) {
             _tipError.tryEmit("Scruple wallet is not connected")
             return
@@ -100,13 +103,33 @@ class ScrupleTipManager(
             inFlightTracker.acquire(inFlightKey)
             try {
                 val fed = pickFederation(mints)
-                val receipt = scrupleRepo.sendP2pk(
-                    Grains.of(amountGrains),
-                    scruplePk,
-                    fed.fedId,
+                // Choose the signing identity before creating the note so context_hash binds
+                // the exact `kind:9322` pubkey (including ephemeral keys for anonymous tips).
+                val eventSigner: NostrSigner = if (isAnonymous) {
+                    val kp = Keys.generate()
+                    LocalSigner(kp.privkey, kp.pubkey)
+                } else {
+                    getSigner() ?: error("No signer available")
+                }
+                val saltBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                val saltHex = saltBytes.joinToString("") { "%02x".format(it) }
+                val contextHash = NipScrupleTips.computeContextHash(
+                    senderPubkey = eventSigner.pubkeyHex,
+                    recipientPubkey = recipientPubkey,
+                    targetEventId = eventId,
+                    targetATag = aTag
+                )
+                val receipt = scrupleRepo.sendP2pkWithContext(
+                    amount = Grains.of(amountGrains),
+                    receiverPubkeyHex = scruplePk,
+                    contextHashHex = contextHash,
+                    saltHex = saltHex,
+                    federationId = fed.fedId,
                     nostrRecipient = recipientPubkey
                 )
-                val relayHint = eventId?.let { outboxRouter.getRelayHint(recipientPubkey) }
+                val relayHint = eventId?.let {
+                    tipRelays.firstOrNull() ?: outboxRouter.getRelayHint(recipientPubkey)
+                }
                 val tags = NipScrupleTips.buildTags(
                     token = receipt.token,
                     recipientPubkey = recipientPubkey,
@@ -116,16 +139,14 @@ class ScrupleTipManager(
                     targetEventId = eventId,
                     targetRelayHint = relayHint,
                     targetATag = aTag,
-                    targetKind = eventKind
+                    targetKind = eventKind,
+                    salt = saltHex
                 )
-                val event = if (isAnonymous) {
-                    val kp = Keys.generate()
-                    LocalSigner(kp.privkey, kp.pubkey).signEvent(NipScrupleTips.KIND, message, tags)
-                } else {
-                    val signer = getSigner() ?: error("No signer available")
-                    signer.signEvent(NipScrupleTips.KIND, message, tags)
-                }
+                val event = eventSigner.signEvent(NipScrupleTips.KIND, message, tags)
                 val msg = ClientMessage.event(event)
+                for (url in tipRelays) {
+                    relayPool.sendToRelayOrEphemeral(url, msg)
+                }
                 outboxRouter.publishToInbox(msg, recipientPubkey)
                 relayPool.sendToWriteRelays(msg)
                 for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {

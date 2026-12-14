@@ -3,6 +3,7 @@ package com.scroop.app.repo
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Log
+import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.ProfileData
 import kotlinx.serialization.encodeToString
@@ -46,16 +47,42 @@ class ProfileRepository internal constructor(prefs: SharedPreferences, val avata
         decode = { json.decodeFromString<ProfileData>(it) },
         onFailure = { Log.w("ProfileRepository", "Metadata write failed", it) }
     )
+    private val scrupleConfigCache = PersistedMetadataCache<NipScrupleTips.ScrupleTipConfig>(
+        prefs, "sc_",
+        encode = { json.encodeToString(it) },
+        decode = { json.decodeFromString<NipScrupleTips.ScrupleTipConfig>(it) },
+        onFailure = { Log.w("ProfileRepository", "Scruple tip config write failed", it) }
+    )
 
     fun updateFromEvent(event: NostrEvent): ProfileData? {
         if (event.kind != 0) return null
         val profile = ProfileData.fromEvent(event) ?: return null
-        return if (cache.update(event.pubkey, profile, event.created_at)) profile else null
+        if (!cache.update(event.pubkey, profile, event.created_at)) return null
+        val scrupleConfig = scrupleConfigCache.get(event.pubkey)
+        return if (scrupleConfig != null) profile.withScrupleTipConfig(scrupleConfig) else profile
     }
 
-    fun get(pubkey: String): ProfileData? = cache.get(pubkey)
+    /** Ingest a replaceable `kind:10022` Scruple Tip configuration event. */
+    fun updateScrupleConfigFromEvent(event: NostrEvent): NipScrupleTips.ScrupleTipConfig? {
+        if (event.kind != NipScrupleTips.KIND_CONFIG) return null
+        val config = NipScrupleTips.parseConfig(event) ?: return null
+        return if (scrupleConfigCache.update(event.pubkey, config, event.created_at)) config else null
+    }
 
-    fun has(pubkey: String): Boolean = get(pubkey) != null
+    fun getScrupleTipConfig(pubkey: String): NipScrupleTips.ScrupleTipConfig? =
+        scrupleConfigCache.get(pubkey)
+
+    fun get(pubkey: String): ProfileData? {
+        val base = cache.get(pubkey)
+        val scrupleConfig = scrupleConfigCache.get(pubkey)
+        return when {
+            base != null && scrupleConfig != null -> base.withScrupleTipConfig(scrupleConfig)
+            base != null -> base
+            else -> null
+        }
+    }
+
+    fun has(pubkey: String): Boolean = cache.get(pubkey) != null
 
     fun search(query: String, limit: Int = 10): List<ProfileData> {
         if (query.isBlank()) return emptyList()
@@ -67,11 +94,20 @@ class ProfileRepository internal constructor(prefs: SharedPreferences, val avata
         }.take(limit)
     }
 
-    suspend fun flush() = cache.flush()
+    suspend fun flush() {
+        cache.flush()
+        scrupleConfigCache.flush()
+    }
 
-    override fun close() = cache.close()
+    override fun close() {
+        cache.close()
+        scrupleConfigCache.close()
+    }
 
-    suspend fun shutdown() = cache.shutdown()
+    suspend fun shutdown() {
+        cache.shutdown()
+        scrupleConfigCache.shutdown()
+    }
 
     /**
      * Returns a local File for the user's cached avatar, or null if not cached.

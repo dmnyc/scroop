@@ -305,19 +305,6 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 if (_about.value.isNotBlank()) put("about", JsonPrimitive(_about.value))
                 if (_picture.value.isNotBlank()) put("picture", JsonPrimitive(_picture.value))
                 if (lightningAddress != null) put("lud16", JsonPrimitive(lightningAddress))
-                if (scruplePk != null) {
-                    put("scruple_pk", JsonPrimitive(scruplePk))
-                    if (scrupleMints.isNotEmpty()) {
-                        put("scruple_mints", kotlinx.serialization.json.buildJsonArray {
-                            scrupleMints.forEach { mint ->
-                                add(buildJsonObject {
-                                    put("fed_id", JsonPrimitive(mint.fedId))
-                                    put("url", JsonPrimitive(mint.url))
-                                })
-                            }
-                        })
-                    }
-                }
             }.toString()
 
             if (content != "{}") {
@@ -327,12 +314,36 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                     relayPool.sendToWriteAndIndexers(profileMsg)
                 }
                 eventRepo?.cacheEvent(event)
-                if (outcome.confirmed && scruplePk != null && scrupleMints.isNotEmpty()) {
+                Log.i(TAG, "Onboarding kind:0 publish confirmed=${outcome.confirmed} sent=${outcome.sentCount}")
+            }
+
+            if (scruplePk != null && scrupleMints.isNotEmpty()) {
+                val tipRelays = relays.filter { it.read }.map { it.url }
+                val configTags = com.scroop.app.nostr.NipScrupleTips.buildConfigTags(
+                    pubkey = scruplePk,
+                    mints = scrupleMints,
+                    relays = tipRelays
+                )
+                val configEvent = s.signEvent(
+                    kind = com.scroop.app.nostr.NipScrupleTips.KIND_CONFIG,
+                    content = "",
+                    tags = configTags
+                )
+                val configMsg = ClientMessage.event(configEvent)
+                val configOutcome = relayPool.publishWithConfirmation(configEvent.id, timeoutMs = 6_000L) {
+                    relayPool.sendToWriteAndIndexers(configMsg)
+                }
+                eventRepo?.cacheEvent(configEvent)
+                if (configOutcome.confirmed) {
                     scrupleRepo?.setLastPublishedProfileSignature(
-                        ProfileData.scrupleAdvertisementSignature(scruplePk, scrupleMints)
+                        com.scroop.app.nostr.NipScrupleTips.configSignature(
+                            pubkey = scruplePk,
+                            mints = scrupleMints,
+                            relays = tipRelays
+                        )
                     )
                 }
-                Log.i(TAG, "Onboarding kind:0 publish confirmed=${outcome.confirmed} sent=${outcome.sentCount} mints=${scrupleMints.size}")
+                Log.i(TAG, "Onboarding kind:10022 publish confirmed=${configOutcome.confirmed} sent=${configOutcome.sentCount} mints=${scrupleMints.size}")
             }
 
             val privkey = keyRepo.getKeypair()?.privkey

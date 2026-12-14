@@ -328,8 +328,8 @@ class EventRouter(
             // Extended network discovery: relay lists — update relay list cache
             if (event.kind == 10002) relayListRepo.updateFromEvent(event)
         } else if (subscriptionId.startsWith("onb-")) {
-            // Onboarding suggestion fetches — only cache kind 0 profiles, don't add to feed
-            if (event.kind == 0) eventRepo.cacheEvent(event)
+            // Onboarding suggestion fetches — only cache kind 0 profiles & kind 10022 tip configs, don't add to feed
+            if (event.kind == 0 || event.kind == NipScrupleTips.KIND_CONFIG) eventRepo.cacheEvent(event)
         } else if (subscriptionId.startsWith("fetch-bkset-") || subscriptionId == "fetch-bookmarks") {
             // Bookmark/list event fetches — cache the notes so screens can display them
             eventRepo.cacheEvent(event)
@@ -612,7 +612,7 @@ class EventRouter(
 
     companion object {
         private val SELF_DATA_KINDS = intArrayOf(
-            0, 3, 5, 10002, 10050, 10007, 10006,
+            0, 3, 5, 10002, 10050, 10007, 10006, NipScrupleTips.KIND_CONFIG,
             Nip51.KIND_MUTE_LIST, Nip51.KIND_SIMPLE_GROUPS, Nip51.KIND_BOOKMARK_LIST,
             Nip51.KIND_PIN_LIST, Blossom.KIND_SERVER_LIST, Nip51.KIND_FOLLOW_SET,
             Nip51.KIND_INTEREST_SET, Nip51.KIND_BOOKMARK_SET, Nip51.KIND_RELAY_SET,
