@@ -2,6 +2,14 @@
 
 All notable changes to Scroop are documented here.
 
+## [0.1.0] — 2026-12-13
+
+- Support simultaneous Bitcoin and Scruple wallets with a UX toggle.
+- Show Scruple tips above zaps in note details and render inline eCash token cards.
+- Match zap notification layout for Scruple tips.
+- Passively monitor and surface pending L1 deposits.
+- Fix main-thread deadlock when sending concurrent Scruple tips.
+
 ## [0.0.2] — 2026-12-13
 
 - Bump version to 0.0.2.
