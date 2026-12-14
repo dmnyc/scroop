@@ -85,6 +85,7 @@ import com.scroop.app.nostr.Nip69
 import com.scroop.app.nostr.Nip88
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.Nip05Repository
+import com.scroop.app.repo.ScrupleTipDetail
 import com.scroop.app.repo.ZapDetail
 import com.scroop.app.repo.Nip05Status
 import com.scroop.app.repo.TranslationState
@@ -140,6 +141,7 @@ fun PostCard(
     repostTime: Long? = null,
     reactionDetails: Map<String, List<String>> = emptyMap(),
     zapDetails: List<ZapDetail> = emptyList(),
+    scrupleTipDetails: List<ScrupleTipDetail> = emptyList(),
     onNavigateToProfileFromDetails: ((String) -> Unit)? = null,
     onFollowAuthor: () -> Unit = {},
     onBlockAuthor: () -> Unit = {},
@@ -859,12 +861,16 @@ fun PostCard(
             enter = expandVertically() + fadeIn(),
             exit = shrinkVertically() + fadeOut()
         ) {
+            val resolvedScrupleTipDetails = remember(eventRepo, event.id, scrupleEngagementVersion, scrupleTipDetails) {
+                if (scrupleTipDetails.isNotEmpty()) scrupleTipDetails
+                else eventRepo?.getScrupleTipDetails(event.id) ?: emptyList()
+            }
             val profileResolver: (String) -> ProfileData? = { pubkey ->
                 eventRepo?.getProfileData(pubkey)
             }
             val navToProfile = onNavigateToProfileFromDetails ?: onNavigateToProfile ?: {}
             Column {
-                if (hasReactionDetails) {
+                if (hasReactionDetails || resolvedScrupleTipDetails.isNotEmpty()) {
                     ReactionDetailsSection(
                         reactionDetails = reactionDetails,
                         zapDetails = zapDetails,
@@ -872,7 +878,8 @@ fun PostCard(
                         resolveProfile = profileResolver,
                         onProfileClick = navToProfile,
                         reactionEmojiUrls = reactionEmojiUrls,
-                        eventRepo = eventRepo
+                        eventRepo = eventRepo,
+                        scrupleTipDetails = resolvedScrupleTipDetails
                     )
                 }
                 if (event.kind == Nip88.KIND_POLL) {
