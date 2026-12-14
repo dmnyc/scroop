@@ -592,6 +592,15 @@ fun WispNavHost(
             walletViewModel.refreshState()
         }
     }
+    LaunchedEffect(Unit) {
+        feedViewModel.scrupleRepo.depositClaimed.collect { deposit ->
+            android.widget.Toast.makeText(
+                context,
+                "Deposit credited: ${com.scroop.app.repo.scruple.formatGrains(deposit.amountGrains)}",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
+    }
 
     var isReplyAnimating by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {

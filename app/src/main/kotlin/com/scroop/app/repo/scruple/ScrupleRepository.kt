@@ -8,11 +8,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -23,8 +29,11 @@ import money.scruple.ecash.MeltSpeed
 import money.scruple.ecash.MeltSubmission
 import money.scruple.ecash.MintProgress
 import money.scruple.ecash.MintQuote
+import money.scruple.ecash.MintQuoteState
+import money.scruple.ecash.MintReceipt
 import money.scruple.ecash.OpenOrCreateResult
 import money.scruple.ecash.ReceiveReceipt
+import money.scruple.ecash.RecoverySummary
 import money.scruple.ecash.RestoredWallet
 import money.scruple.ecash.ScrupleAddress
 import money.scruple.ecash.ScrupleMnemonic
@@ -129,6 +138,20 @@ class ScrupleRepository(
 
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    private val _depositClaimed = MutableSharedFlow<ClaimedDeposit>(extraBufferCapacity = 16)
+    /** Emitted whenever an L1 deposit is minted — either via active watch or passive recovery. */
+    val depositClaimed: SharedFlow<ClaimedDeposit> = _depositClaimed.asSharedFlow()
+
+    private val _isCheckingPending = MutableStateFlow(false)
+    /** True while actively polling/recovering pending L1 deposits or interrupted operations. */
+    val isCheckingPending: StateFlow<Boolean> = _isCheckingPending.asStateFlow()
+
+    private val pendingMonitor = ScruplePendingMonitor(
+        scope = mirrorScope,
+        hasActiveWork = { (wallet?.state?.value ?: _snapshot.value)?.hasActivePendingWork() == true },
+        runCheck = { recoverPending() },
+    )
 
     /** App-side transaction log (the SDK keeps none): see [ScrupleTxHistory]. */
     val history = ScrupleTxHistory(context)
@@ -276,22 +299,86 @@ class ScrupleRepository(
         }
 
     suspend fun requestMintQuote(amount: Grains, federationId: String? = null): MintQuote = withWalletLock {
-        requireWallet().requestMintQuote(amount, federationId)
+        val w = requireWallet()
+        val quote = w.requestMintQuote(amount, federationId)
+        _snapshot.value = w.state.value
+        pendingMonitor.notifyWorkChanged()
+        quote
     }
 
-    /** Stream deposit progress for a mint quote; the note is minted automatically when paid. */
-    fun watchMintQuote(quoteId: String, federationId: String? = null) =
-        requireWallet().watchMintQuote(quoteId, federationId).onEach { progress ->
-            // Record the deposit exactly once, when the notes land.
-            if (progress is MintProgress.Minted && mintedRecorded.add(quoteId)) {
-                history.record(
-                    ScrupleTxKind.DEPOSIT,
-                    progress.receipt.note.amount.value,
-                    "L1 deposit",
-                    federationId
-                )
+    /** Poll a single L1 deposit quote against the federation, updating the persisted snapshot. */
+    suspend fun pollMintQuote(quoteId: String, federationId: String? = null): MintQuote = withWalletLock {
+        val w = requireWallet()
+        val quote = w.pollMintQuote(quoteId, federationId)
+        _snapshot.value = w.state.value
+        pendingMonitor.notifyWorkChanged()
+        quote
+    }
+
+    /** Claim eCash notes for a `PAID` deposit quote, recording history and notifying observers once. */
+    suspend fun mintQuote(quoteId: String, federationId: String? = null): MintReceipt = withWalletLock {
+        val w = requireWallet()
+        val receipt = w.mint(quoteId, federationId)
+        _snapshot.value = w.state.value
+        recordMintedDeposit(
+            quoteId = quoteId,
+            amountGrains = receipt.note.amount.value,
+            federationId = receipt.note.federationId.ifBlank { federationId },
+        )
+        receipt
+    }
+
+    /**
+     * Stream deposit progress for a mint quote; the note is minted automatically when paid.
+     *
+     * Every SDK call runs through [operationGate] on [ioDispatcher] while releasing the lock
+     * between polls, so watching a deposit never deadlocks with concurrent tips or recovery.
+     */
+    fun watchMintQuote(
+        quoteId: String,
+        federationId: String? = null,
+        pollIntervalMs: Long = 5_000L,
+    ): Flow<MintProgress> = flow {
+        while (currentCoroutineContext().isActive) {
+            val quote = pollMintQuote(quoteId, federationId)
+            when (quote.state) {
+                MintQuoteState.UNPAID -> emit(MintProgress.WaitingForPayment(quote))
+                MintQuoteState.SEEN_MEMPOOL -> {
+                    if (quote.confirmations > 0) {
+                        emit(
+                            MintProgress.Confirming(
+                                confirmations = quote.confirmations,
+                                requiredConfirmations = quote.requiredConfirmations,
+                                quote = quote,
+                            )
+                        )
+                    } else {
+                        emit(MintProgress.SeenInMempool(quote))
+                    }
+                }
+                MintQuoteState.PAID -> {
+                    emit(MintProgress.Paid(quote))
+                    emit(MintProgress.Minting(quote))
+                    val receipt = mintQuote(quoteId, federationId)
+                    emit(MintProgress.Minted(receipt))
+                    return@flow
+                }
+                MintQuoteState.ISSUED -> {
+                    emit(MintProgress.AlreadyIssued(quote))
+                    return@flow
+                }
+                MintQuoteState.EXPIRED -> {
+                    emit(MintProgress.Expired(quote))
+                    return@flow
+                }
+                MintQuoteState.DOUBLE_SPEND_DETECTED -> {
+                    emit(MintProgress.DoubleSpendDetected(quote))
+                    return@flow
+                }
             }
-        }.flowOn(ioDispatcher)
+            delay(pollIntervalMs)
+        }
+    }
 
     /** Withdraw eCash to a Scruple L1 Bech32m address. */
     suspend fun melt(address: String, amount: Grains, federationId: String? = null): MeltSubmission = withWalletLock {
@@ -313,21 +400,127 @@ class ScrupleRepository(
         }
     }
 
-    /** Replay interrupted sends/mints/receives/melts after a crash or process death. */
-    suspend fun recoverPending() = withWalletLock {
+    /**
+     * Replay interrupted sends/mints/receives/melts and auto-mint any newly `PAID` L1 deposits
+     * (including deposits confirmed while the app was closed or backgrounded).
+     */
+    suspend fun recoverPending(): RecoverySummary? = withWalletLock {
+        val w = wallet ?: return@withWalletLock null
+        _isCheckingPending.value = true
         try {
-            val summary = wallet?.recoverPending() ?: return@withWalletLock
-            if (summary.totalRecoveredCount > 0) Log.i(TAG, "Recovered ${summary.totalRecoveredCount} pending ops")
+            val beforeSnap = w.state.value
+            val beforeNoteIds = beforeSnap.notes.map { it.id }.toSet()
+            val beforeQuotesById = beforeSnap.pendingMints.associateBy { it.quoteId }
+            val beforeUnspent = beforeSnap.totalUnspent.value
+
+            val summary = w.recoverPending()
+            val afterSnap = w.state.value
+            _snapshot.value = afterSnap
+
+            if (summary.errors.isNotEmpty()) {
+                Log.w(TAG, "recoverPending errors: ${summary.errors.joinToString("; ")}")
+            }
+            if (summary.totalRecoveredCount > 0) {
+                Log.i(
+                    TAG,
+                    "Recovered ${summary.totalRecoveredCount} pending ops " +
+                        "(mints=${summary.recoveredMints.size}, sends=${summary.recoveredSends.size}, " +
+                        "receives=${summary.recoveredReceives.size}, melts=${summary.recoveredMelts.size})"
+                )
+            }
+
+            val unrecordedMints = summary.recoveredMints.filter { mintedRecorded.add(it) }
+            if (unrecordedMints.isNotEmpty()) {
+                val hadOtherRecoveries = summary.recoveredSends.isNotEmpty() ||
+                    summary.recoveredReceives.isNotEmpty() ||
+                    summary.recoveredMelts.isNotEmpty()
+                val deposits = extractRecoveredDeposits(
+                    recoveredQuoteIds = unrecordedMints,
+                    hadOtherRecoveries = hadOtherRecoveries,
+                    beforeNoteIds = beforeNoteIds,
+                    afterNotes = afterSnap.notes,
+                    beforeQuotesById = beforeQuotesById,
+                    fallbackDeltaGrains = (afterSnap.totalUnspent.value - beforeUnspent).coerceAtLeast(0L),
+                )
+                for (deposit in deposits) {
+                    history.record(
+                        ScrupleTxKind.DEPOSIT,
+                        deposit.amountGrains,
+                        "L1 deposit",
+                        deposit.federationId,
+                    )
+                    _depositClaimed.tryEmit(deposit)
+                }
+            }
+
+            summary
         } catch (e: Exception) {
             Log.w(TAG, "recoverPending failed: ${e.message}")
+            null
+        } finally {
+            _isCheckingPending.value = false
+        }
+    }
+
+    /**
+     * Actively check pending deposits now: runs [recoverPending] to mint any `PAID` quotes,
+     * and when [pollQuoteStates] is true, refreshes confirmation status (`SEEN_MEMPOOL` /
+     * `confirmations` / `EXPIRED`) for remaining open quotes so the Deposit UI stays live.
+     *
+     * Returns any non-fatal error messages encountered (empty on full success).
+     */
+    suspend fun checkPendingDepositsNow(pollQuoteStates: Boolean = false): List<String> {
+        val errors = mutableListOf<String>()
+        val summary = recoverPending()
+        if (summary != null) {
+            errors.addAll(summary.errors)
+        }
+        if (pollQuoteStates) {
+            val openQuotes = (_snapshot.value?.pendingMints ?: emptyList()).filter { it.isPendingForUi() }
+            for (quote in openQuotes) {
+                try {
+                    val updated = pollMintQuote(quote.quoteId, quote.federationId)
+                    if (updated.state == MintQuoteState.PAID) {
+                        mintQuote(updated.quoteId, updated.federationId ?: quote.federationId)
+                    }
+                } catch (e: Exception) {
+                    val msg = e.message ?: "Could not check deposit ${quote.quoteId.take(8)}"
+                    Log.w(TAG, "pollMintQuote(${quote.quoteId}) failed: $msg")
+                    errors.add(msg)
+                }
+            }
+        }
+        return errors
+    }
+
+    /** Notify the passive deposit monitor that the app moved to the background. */
+    fun onAppPause() {
+        pendingMonitor.onAppPause()
+    }
+
+    /**
+     * Notify the passive deposit monitor that the app returned to the foreground.
+     * Triggers an immediate non-blocking check so deposits confirmed while away land automatically.
+     */
+    fun onAppResume() {
+        pendingMonitor.onAppResume()
+    }
+
+    /** Schedule a non-blocking coalesced check for pending deposits and interrupted ops. */
+    fun triggerPendingCheck(force: Boolean = false) {
+        if (wallet != null) {
+            pendingMonitor.triggerCheck(force = force)
         }
     }
 
     fun disconnect() {
+        pendingMonitor.stop()
         snapshotJob?.cancel()
         snapshotJob = null
         wallet = null
+        mintedRecorded.clear()
         _isConnected.value = false
+        _isCheckingPending.value = false
         _snapshot.value = null
     }
 
@@ -375,6 +568,24 @@ class ScrupleRepository(
     private fun requireWallet(): ScrupleWallet =
         wallet ?: throw IllegalStateException("Scruple wallet is not open")
 
+    private fun recordMintedDeposit(quoteId: String, amountGrains: Long, federationId: String?) {
+        if (mintedRecorded.add(quoteId)) {
+            history.record(
+                ScrupleTxKind.DEPOSIT,
+                amountGrains,
+                "L1 deposit",
+                federationId,
+            )
+            _depositClaimed.tryEmit(
+                ClaimedDeposit(
+                    amountGrains = amountGrains,
+                    quoteIds = listOf(quoteId),
+                    federationId = federationId,
+                )
+            )
+        }
+    }
+
     private fun attach(w: ScrupleWallet) {
         if (wallet === w && _isConnected.value) return
         wallet = w
@@ -390,8 +601,12 @@ class ScrupleRepository(
                     Log.i(TAG, "snapshot balance ${prev} -> ${it.totalUnspent.value} grains")
                 }
                 _snapshot.value = it
+                if (it.hasActivePendingWork()) {
+                    pendingMonitor.notifyWorkChanged()
+                }
             }
         }
+        pendingMonitor.start(runImmediately = false)
     }
 
     private suspend fun ensureDefaultFederation(w: ScrupleWallet) {

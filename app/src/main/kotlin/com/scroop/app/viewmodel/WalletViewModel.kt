@@ -429,6 +429,20 @@ class WalletViewModel(
             connectScrupleWallet(silent = true)
         }
 
+        // Keep _scrupleWalletState in sync when passive deposit recovery, tips, or sends update balance.
+        if (scrupleRepo != null) {
+            viewModelScope.launch {
+                scrupleRepo.snapshot.collect { snap ->
+                    if (!accountSuspended && _scrupleEnabled.value && snap != null && scrupleRepo.isConnected.value) {
+                        val next = WalletState.ConnectedScruple(snap.totalUnspent.value)
+                        if (_scrupleWalletState.value != next) {
+                            _scrupleWalletState.value = next
+                        }
+                    }
+                }
+            }
+        }
+
         // Auto-navigate to success screen when an incoming payment is received
         viewModelScope.launch {
             sparkRepo.paymentReceived.collect { amountMsats ->
@@ -1005,6 +1019,7 @@ class WalletViewModel(
                 _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
                 rescanScrupleTips()
                 repo.recoverPending()
+                _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
                 publishScrupleProfile(repo)
             } catch (e: Exception) {
                 _scrupleWalletState.value = WalletState.Error(e.message ?: "Failed to create Scruple wallet")
@@ -1039,6 +1054,7 @@ class WalletViewModel(
                 _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
                 rescanScrupleTips()
                 repo.recoverPending()
+                _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
                 publishScrupleProfile(repo)
             } catch (e: Exception) {
                 if (!silent) _scrupleWalletState.value = WalletState.Error(e.message ?: "Scruple wallet failed to connect")
@@ -1217,6 +1233,7 @@ class WalletViewModel(
         }
         if (repo.isConnected.value) {
             accountScope.launch { repo.refresh() }
+            repo.triggerPendingCheck()
             _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
         } else if (repo.hasWallet()) {
             if (scrupleConnectJob?.isActive != true) {

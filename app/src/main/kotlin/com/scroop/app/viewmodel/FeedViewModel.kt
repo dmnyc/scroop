@@ -526,8 +526,14 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun awaitAccountSwitch() { pendingSwitchJob?.join() }
     /** Called after relay reconnect to re-subscribe notified group channels. */
     var onGroupReconnect: (() -> Unit)? = null
-    fun onAppPause() = startup.onAppPause()
-    fun onAppResume(pausedMs: Long) = startup.onAppResume(pausedMs)
+    fun onAppPause() {
+        startup.onAppPause()
+        scrupleRepo.onAppPause()
+    }
+    fun onAppResume(pausedMs: Long) {
+        startup.onAppResume(pausedMs)
+        scrupleRepo.onAppResume()
+    }
     fun refreshRelays() = startup.refreshRelays()
     fun refreshDmsAndNotifications() = startup.refreshDmsAndNotifications()
     fun integrateExtendedNetwork() = startup.integrateExtendedNetwork()
