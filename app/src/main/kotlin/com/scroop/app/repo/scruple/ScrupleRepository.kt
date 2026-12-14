@@ -278,6 +278,34 @@ class ScrupleRepository(
         receipt
     }
 
+    /**
+     * Lock [amount] to a recipient SQIsign pubkey with a SIP-0002 §3.7 `scruple-ecash-context-v1`
+     * attributed note secret bound to `(contextHashHex, note_index = 0, saltHex)`.
+     */
+    suspend fun sendP2pkWithContext(
+        amount: Grains,
+        receiverPubkeyHex: String,
+        contextHashHex: String,
+        saltHex: String,
+        federationId: String? = null,
+        nostrRecipient: String? = null
+    ): SendReceipt = withWalletLock {
+        val receipt = requireWallet().sendP2pkWithContext(
+            amount = amount,
+            receiverPubkeyHex = receiverPubkeyHex,
+            contextHashHex = contextHashHex,
+            saltHex = saltHex,
+            federationId = federationId
+        )
+        history.record(
+            ScrupleTxKind.TIP_SENT,
+            amount.value,
+            federationId = federationId,
+            counterpartyPubkey = nostrRecipient
+        )
+        receipt
+    }
+
     /** Claim an incoming token (bearer or P2PK-locked to this wallet) with mandatory swap-on-receipt. */
     suspend fun receive(token: String, isTip: Boolean = false, tipperPubkey: String? = null): ReceiveReceipt =
         withWalletLock {

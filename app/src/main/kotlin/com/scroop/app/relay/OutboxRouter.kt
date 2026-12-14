@@ -221,7 +221,7 @@ class OutboxRouter(
         val knownPubkeys = pubkeys.filter { relayListRepo.hasRelayList(it) }
         val unknownPubkeys = pubkeys.filter { !relayListRepo.hasRelayList(it) }
 
-        val profileKinds = listOf(0, 30315)
+        val profileKinds = listOf(0, NipScrupleTips.KIND_CONFIG, 30315)
 
         if (knownPubkeys.isNotEmpty()) {
             val relayToAuthors = groupAuthorsByWriteRelay(knownPubkeys)
@@ -231,14 +231,14 @@ class OutboxRouter(
                         Filter(kinds = profileKinds)
                     ), limitPerAuthor = true)
                 } else {
-                    val f = Filter(kinds = profileKinds, authors = relayAuthors, limit = relayAuthors.size * 2)
+                    val f = Filter(kinds = profileKinds, authors = relayAuthors, limit = relayAuthors.size * 3)
                     relayPool.sendToRelayOrEphemeral(relayUrl, ClientMessage.req(subId, f))
                 }
             }
             // For small on-demand batches, also query public indexers as a safety net in case
             // an author's write relay is slow, unreachable, or lags behind damus/primal/nos.lol.
             if (knownPubkeys.size <= 50) {
-                val f = Filter(kinds = profileKinds, authors = knownPubkeys, limit = knownPubkeys.size * 2)
+                val f = Filter(kinds = profileKinds, authors = knownPubkeys, limit = knownPubkeys.size * 3)
                 val msg = ClientMessage.req(subId, f)
                 for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
                     relayPool.sendToRelayOrEphemeral(url, msg, skipBadCheck = true)
@@ -254,7 +254,7 @@ class OutboxRouter(
             // Also query profile-specialized relays via ephemeral connections
             val chunks = unknownPubkeys.chunked(MAX_AUTHORS_PER_FILTER)
             for (chunk in chunks) {
-                val f = Filter(kinds = profileKinds, authors = chunk, limit = chunk.size * 2)
+                val f = Filter(kinds = profileKinds, authors = chunk, limit = chunk.size * 3)
                 val msg = ClientMessage.req(subId, f)
                 for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
                     relayPool.sendToRelayOrEphemeral(url, msg, skipBadCheck = true)
@@ -435,7 +435,7 @@ class OutboxRouter(
             Log.d("OutboxRouter", "requestRelayListsAndProfiles: relay lists fresh, " +
                     "skipping kind 10002 — fetching ${missingProfiles.size} missing profiles only")
             if (missingProfiles.isEmpty()) return null
-            sendChunkedToAll(subId, missingProfiles, listOf(Filter(kinds = listOf(0))))
+            sendChunkedToAll(subId, missingProfiles, listOf(Filter(kinds = listOf(0, NipScrupleTips.KIND_CONFIG))))
             return subId
         }
 
@@ -445,7 +445,7 @@ class OutboxRouter(
                 "${allMissing.size} unique to fetch")
         if (allMissing.isEmpty()) return null
 
-        sendChunkedToAll(subId, allMissing, listOf(Filter(kinds = listOf(0, 10002))))
+        sendChunkedToAll(subId, allMissing, listOf(Filter(kinds = listOf(0, 10002, NipScrupleTips.KIND_CONFIG))))
         return subId
     }
 

@@ -1063,13 +1063,13 @@ class WalletViewModel(
     }
 
     /**
-     * Fetch the user's newest `kind:0` from write relays + [RelayConfig.DEFAULT_INDEXER_RELAYS].
-     * Returns a pair of `(latestEvent, receivedEose)` so callers can distinguish "relays responded
-     * and the user genuinely has no profile" from "relays were unreachable".
+     * Fetch the user's newest `kind:10022` Scruple Tip config from write relays +
+     * [RelayConfig.DEFAULT_INDEXER_RELAYS] so any previously advertised `pubkey` is preserved
+     * in `pubkey_prev` across key rotations.
      */
-    private suspend fun fetchOwnLatestProfileEvent(pubkeyHex: String): Pair<NostrEvent?, Boolean> {
-        val subId = "user-own-profile-${pubkeyHex.take(8)}"
-        val filter = Filter(kinds = listOf(0), authors = listOf(pubkeyHex), limit = 1)
+    private suspend fun fetchOwnLatestScrupleConfigEvent(pubkeyHex: String): Pair<NostrEvent?, Boolean> {
+        val subId = "user-own-scruplecfg-${pubkeyHex.take(8)}"
+        val filter = Filter(kinds = listOf(com.scroop.app.nostr.NipScrupleTips.KIND_CONFIG), authors = listOf(pubkeyHex), limit = 1)
         val reqMsg = ClientMessage.req(subId, filter)
         val targets = (relayPool.getWriteRelayUrls() + RelayConfig.DEFAULT_INDEXER_RELAYS).distinct()
         var sentAny = false
@@ -1087,7 +1087,7 @@ class WalletViewModel(
                 coroutineScope {
                     val eventCollector = launch {
                         relayPool.relayEvents.collect { (event, _, sId) ->
-                            if (sId == subId && event.kind == 0 && event.pubkey == pubkeyHex) {
+                            if (sId == subId && event.kind == com.scroop.app.nostr.NipScrupleTips.KIND_CONFIG && event.pubkey == pubkeyHex) {
                                 collected.add(event)
                             }
                         }
@@ -1096,8 +1096,6 @@ class WalletViewModel(
                         relayPool.eoseSignals.collect { sId ->
                             if (sId == subId) {
                                 eoseCount++
-                                // Once we have an event AND at least 2 relays have EOSE'd (or all targets),
-                                // we can proceed without waiting the full timeout.
                                 if (collected.isNotEmpty() && eoseCount >= minOf(2, targets.size)) {
                                     eventCollector.cancel()
                                 }
@@ -1123,14 +1121,9 @@ class WalletViewModel(
     }
 
     /**
-     * Advertise the connected Scruple wallet on the profile: merge `scruple_pk`
-     * and `scruple_mints` into the user's latest `kind:0` and publish to both write relays
-     * and [RelayConfig.DEFAULT_INDEXER_RELAYS] with NIP-20 OK confirmation.
-     *
-     * Guards against overwriting an uncached profile: if `eventCache` has no `kind:0` yet,
-     * actively fetches the newest `kind:0` from write relays + indexers before merging (falling
-     * back to cached [ProfileData] if available, and only publishing from scratch if relays
-     * explicitly EOSE'd with no profile). Retries automatically if no relay confirms.
+     * Advertise the connected Scruple wallet via replaceable `kind:10022` (NIP-XX Scruple Tips)
+     * with `pubkey`, optional `pubkey_prev` (preserving rotated keys), `mint`, and `relay` tags,
+     * published to write relays and [RelayConfig.DEFAULT_INDEXER_RELAYS] with NIP-20 confirmation.
      */
     private suspend fun publishScrupleProfile(
         repo: com.scroop.app.repo.scruple.ScrupleRepository,
@@ -1146,62 +1139,66 @@ class WalletViewModel(
                 mints = repo.advertisedMints
             }
             if (mints.isEmpty()) {
-                Log.w("WalletScruple", "No joined Scruple federations — deferring scruple profile publish")
+                Log.w("WalletScruple", "No joined Scruple federations — deferring kind:10022 publish")
                 return
             }
 
-            val desiredSig = ProfileData.scrupleAdvertisementSignature(pk, mints)
+            val tipRelays = relayPool.getReadRelayUrls()
+                .map { it.trim().trimEnd('/') }
+                .filter { it.startsWith("wss://") || it.startsWith("ws://") }
+                .distinct()
 
-            // 1. Check local cache first; if missing or stale, pull the newest kind:0 from
-            // write relays + indexers so we never wipe fields edited on another client.
-            var existing = eventRepo.getCachedEventsByAuthor(me, 0, 1).firstOrNull()
-            var relaysConfirmedEmpty = false
-            if (existing == null || !ProfileData.matchesScrupleAdvertisement(existing.content, pk, mints)) {
-                val (fetched, gotEose) = fetchOwnLatestProfileEvent(me)
+            var existing = eventRepo.getCachedEventsByAuthor(me, com.scroop.app.nostr.NipScrupleTips.KIND_CONFIG, 1).firstOrNull()
+            if (existing == null || force) {
+                val (fetched, _) = fetchOwnLatestScrupleConfigEvent(me)
                 if (fetched != null && (existing == null || fetched.created_at >= existing.created_at)) {
                     existing = fetched
                 }
-                relaysConfirmedEmpty = fetched == null && gotEose
             }
 
-            val fallbackProfile = eventRepo.getProfileData(me)
+            val existingConfig = existing?.let { com.scroop.app.nostr.NipScrupleTips.parseConfig(it) }
+                ?: eventRepo.getScrupleTipConfig(me)
+            val prevPks = buildList {
+                if (existingConfig != null) {
+                    if (!existingConfig.pubkey.equals(pk, ignoreCase = true)) {
+                        add(existingConfig.pubkey)
+                    }
+                    addAll(existingConfig.prevPubkeys)
+                }
+            }.filter { !it.equals(pk, ignoreCase = true) }.distinct()
 
-            // Already published with exact matching pk + mints AND confirmed on relays.
+            val desiredSig = com.scroop.app.nostr.NipScrupleTips.configSignature(
+                pubkey = pk,
+                mints = mints,
+                prevPubkeys = prevPks,
+                relays = tipRelays
+            )
+
             if (!force &&
-                existing != null &&
-                ProfileData.matchesScrupleAdvertisement(existing.content, pk, mints) &&
+                com.scroop.app.nostr.NipScrupleTips.matchesConfig(existing, pk, mints, prevPks, tipRelays) &&
                 repo.getLastPublishedProfileSignature() == desiredSig
             ) {
                 return
             }
 
-            // Never risk clobbering an existing profile when we couldn't read either a local
-            // copy or an EOSE from relays.
-            if (existing == null && fallbackProfile == null && !relaysConfirmedEmpty) {
-                Log.w("WalletScruple", "No local kind:0 and relays unreachable — will retry scruple profile publish")
-                if (retryAttempt < 2) {
-                    accountScope.launch {
-                        delay(8_000L * (retryAttempt + 1))
-                        publishScrupleProfile(repo, force = force, retryAttempt = retryAttempt + 1)
-                    }
-                }
+            val signer = getSigner() ?: buildSigner() ?: run {
+                Log.w("WalletScruple", "No signer available — skipping kind:10022 publish")
                 return
             }
 
-            val content = ProfileData.mergeScrupleFields(
-                existingRawJson = existing?.content,
-                fallbackProfile = fallbackProfile,
-                scruplePk = pk,
-                scrupleMints = mints
+            val tags = com.scroop.app.nostr.NipScrupleTips.buildConfigTags(
+                pubkey = pk,
+                mints = mints,
+                prevPubkeys = prevPks,
+                relays = tipRelays
             )
 
-            val signer = getSigner() ?: buildSigner() ?: run {
-                Log.w("WalletScruple", "No signer available — skipping scruple profile publish")
-                return
-            }
-
             relayPool.ensureWriteRelaysConnected(timeoutMs = 5_000)
-            val event = signer.signEvent(kind = 0, content = content)
+            val event = signer.signEvent(
+                kind = com.scroop.app.nostr.NipScrupleTips.KIND_CONFIG,
+                content = "",
+                tags = tags
+            )
             val msg = ClientMessage.event(event)
             val outcome = relayPool.publishWithConfirmation(event.id) {
                 relayPool.sendToWriteAndIndexers(msg)
@@ -1209,9 +1206,9 @@ class WalletViewModel(
             if (outcome.confirmed) {
                 eventRepo.cacheEvent(event)
                 repo.setLastPublishedProfileSignature(desiredSig)
-                Log.i("WalletScruple", "Published scruple_pk + ${mints.size} mints to kind:0 (sent=${outcome.sentCount})")
+                Log.i("WalletScruple", "Published kind:10022 (${mints.size} mints, ${prevPks.size} prev keys, ${tipRelays.size} relays, sent=${outcome.sentCount})")
             } else {
-                Log.w("WalletScruple", "scruple kind:0 publish unconfirmed (sent=${outcome.sentCount}, attempt=$retryAttempt)")
+                Log.w("WalletScruple", "kind:10022 publish unconfirmed (sent=${outcome.sentCount}, attempt=$retryAttempt)")
                 if (retryAttempt < 2) {
                     accountScope.launch {
                         delay(8_000L * (retryAttempt + 1))
@@ -1220,7 +1217,7 @@ class WalletViewModel(
                 }
             }
         } catch (e: Exception) {
-            // Non-fatal: tips still work via the wallet; the next connect or profile save retries.
+            // Non-fatal: tips still work via the wallet; the next connect retries.
             Log.w("WalletScruple", "publishScrupleProfile failed: ${e.message}")
         }
     }
@@ -1668,19 +1665,6 @@ class WalletViewModel(
                         profile.banner?.let { put("banner", JsonPrimitive(it)) }
                         profile.nip05?.let { put("nip05", JsonPrimitive(it)) }
                         profile.clinkOffer?.let { put("clink_offer", JsonPrimitive(it)) }
-                        profile.scruplePk?.let { pk ->
-                            put("scruple_pk", JsonPrimitive(pk))
-                            if (profile.scrupleMints.isNotEmpty()) {
-                                put("scruple_mints", buildJsonArray {
-                                    profile.scrupleMints.forEach { mint ->
-                                        add(buildJsonObject {
-                                            put("fed_id", JsonPrimitive(mint.fedId))
-                                            put("url", JsonPrimitive(mint.url))
-                                        })
-                                    }
-                                })
-                            }
-                        }
                     }
                     // Set the lightning address
                     put("lud16", JsonPrimitive(address))

@@ -29,8 +29,22 @@ class NipScrupleTipsTest {
         kind = NipScrupleTips.KIND, tags = tags, content = content, sig = "s"
     )
 
-    private fun p2pkNote(treeId: Int, leafIndex: Long, amount: Long, locktime: Long = 0L) =
-        TokenNoteInfo(treeId, leafIndex, Grains.of(amount), TokenLockInfo.P2pk(scruplePk, locktime, ""))
+    private fun p2pkNote(
+        treeId: Int,
+        leafIndex: Long,
+        amount: Long,
+        locktime: Long = 0L,
+        receiverPk: String = scruplePk,
+        commitmentHex: String = "",
+        nullifierHex: String = ""
+    ) = TokenNoteInfo(
+        treeId = treeId,
+        leafIndex = leafIndex,
+        amount = Grains.of(amount),
+        lock = TokenLockInfo.P2pk(receiverPk, locktime, ""),
+        commitmentHex = commitmentHex,
+        nullifierHex = nullifierHex
+    )
 
     private fun tokenInfo(notes: List<TokenNoteInfo>, fed: String = fedId) = TokenInfo(
         version = 4, suiteId = 0, federationId = fed, gatewayUrl = "https://testmint.scruple.money",
@@ -239,5 +253,142 @@ class NipScrupleTipsTest {
             seen
         )
         assertEquals(0L, wrongKey)
+    }
+
+    @Test
+    fun `kind 10022 config round-trips pubkey, pubkey_prev, mints, and relays`() {
+        val oldPk = "02".repeat(83)
+        val mint1 = ScrupleMintEntry(fedId, "https://testmint.scruple.money")
+        val mint2 = ScrupleMintEntry("e".repeat(64), "https://mint2.scruple.money/")
+        val tags = NipScrupleTips.buildConfigTags(
+            pubkey = scruplePk.uppercase(),
+            mints = listOf(mint1, mint2),
+            prevPubkeys = listOf(oldPk.uppercase(), scruplePk),
+            relays = listOf("wss://relay.damus.io/", "wss://nos.lol")
+        )
+        val cfgEvent = NostrEvent(
+            id = "1".repeat(64),
+            pubkey = recipient,
+            created_at = 1_800_000_000L,
+            kind = NipScrupleTips.KIND_CONFIG,
+            tags = tags,
+            content = "",
+            sig = "s"
+        )
+        val parsed = NipScrupleTips.parseConfig(cfgEvent)
+        assertNotNull(parsed)
+        assertEquals(scruplePk, parsed!!.pubkey)
+        assertEquals(listOf(oldPk), parsed.prevPubkeys)
+        assertEquals(2, parsed.mints.size)
+        assertEquals("https://mint2.scruple.money", parsed.mints[1].url)
+        assertEquals(listOf("wss://relay.damus.io", "wss://nos.lol"), parsed.relays)
+        assertTrue(NipScrupleTips.matchesConfig(cfgEvent, scruplePk, listOf(mint2, mint1), listOf(oldPk), listOf("wss://nos.lol", "wss://relay.damus.io")))
+    }
+
+    @Test
+    fun `validateForRecipient and collectVerifiedGrains accept rotated pubkey_prev keys`() {
+        val oldPk = "02".repeat(83)
+        val tip = NipScrupleTips.parse(
+            event(NipScrupleTips.buildTags("scashA1old", recipient, fedId, null, 42L, targetEventId = "e".repeat(64)))
+        )!!
+        val oldNote = p2pkNote(0, 1, 42L, receiverPk = oldPk, commitmentHex = "11".repeat(32))
+        val profile = ProfileData(
+            pubkey = recipient, name = "alice", displayName = null, about = null,
+            picture = null, banner = null, nip05 = null, lud16 = null,
+            scruplePk = scruplePk,
+            scruplePrevPks = listOf(oldPk),
+            scrupleMints = listOf(ScrupleMintEntry(fedId, "https://testmint.scruple.money")),
+            updatedAt = 1L
+        )
+        assertNotNull(NipScrupleTips.validateForRecipient(tip, tokenInfo(listOf(oldNote)), profile.allScruplePks, setOf(fedId)))
+        assertEquals(42L, NipScrupleTips.collectVerifiedGrains(tip, tokenInfo(listOf(oldNote)), profile, mutableSetOf()))
+    }
+
+    @Test
+    fun `cm deduplication prevents leaf-index shadowing and altered leaf-index inflation`() {
+        val cmFake = "10".repeat(32)
+        val cmReal = "20".repeat(32)
+        val nfReal = "30".repeat(32)
+        val profile = ProfileData(
+            pubkey = recipient, name = "alice", displayName = null, about = null,
+            picture = null, banner = null, nip05 = null, lud16 = null,
+            scruplePk = scruplePk,
+            scrupleMints = listOf(ScrupleMintEntry(fedId, "https://testmint.scruple.money")),
+            updatedAt = 1L
+        )
+        val tipFake = NipScrupleTips.parse(
+            event(NipScrupleTips.buildTags("scashA1fake", recipient, fedId, null, 1L, targetEventId = "e".repeat(64)))
+        )!!
+        val tipReal = NipScrupleTips.parse(
+            event(NipScrupleTips.buildTags("scashA1real", recipient, fedId, null, 5000L, targetEventId = "e".repeat(64)))
+        )!!
+        val seen = mutableSetOf<String>()
+
+        // Attacker posts a fake note claiming leaf_index = 42 first.
+        val fakeGrains = NipScrupleTips.collectVerifiedGrains(
+            tipFake, tokenInfo(listOf(p2pkNote(0, 42, 1L, commitmentHex = cmFake))), profile, seen
+        )
+        assertEquals(1L, fakeGrains)
+
+        // Real tip at the SAME leaf_index = 42 has a different cm and is NOT shadowed!
+        val realGrains = NipScrupleTips.collectVerifiedGrains(
+            tipReal, tokenInfo(listOf(p2pkNote(0, 42, 5000L, commitmentHex = cmReal, nullifierHex = nfReal))), profile, seen
+        )
+        assertEquals(5000L, realGrains)
+
+        // Re-posting the real note with a forged leaf_index = 99 still has the same cm -> deduped (0)!
+        val inflated = NipScrupleTips.collectVerifiedGrains(
+            tipReal, tokenInfo(listOf(p2pkNote(0, 99, 5000L, commitmentHex = cmReal, nullifierHex = nfReal))), profile, seen
+        )
+        assertEquals(0L, inflated)
+
+        // claimKeys prefers nullifier nf over cm/leaf_index.
+        assertEquals(
+            listOf("nf:$nfReal"),
+            NipScrupleTips.claimKeys(fedId, tokenInfo(listOf(p2pkNote(0, 42, 5000L, commitmentHex = cmReal, nullifierHex = nfReal))))
+        )
+    }
+
+    @Test
+    fun `salt tag round-trips and context attribution rejects mismatched salt`() {
+        val salt = "ab".repeat(32)
+        val tags = NipScrupleTips.buildTags(
+            token = "scashA1ctx", recipientPubkey = recipient, fedId = fedId,
+            fedUrl = null, amountGrains = 100L, targetEventId = "e".repeat(64), salt = salt
+        )
+        val tip = NipScrupleTips.parse(event(tags))!!
+        assertEquals(salt, tip.salt)
+
+        // Malformed salt tag must fail parsing.
+        assertNull(NipScrupleTips.parse(event(tags.map { if (it[0] == "salt") listOf("salt", "nothex") else it })))
+
+        val profile = ProfileData(
+            pubkey = recipient, name = "alice", displayName = null, about = null,
+            picture = null, banner = null, nip05 = null, lud16 = null,
+            scruplePk = scruplePk,
+            scrupleMints = listOf(ScrupleMintEntry(fedId, "https://testmint.scruple.money")),
+            updatedAt = 1L
+        )
+        val note = tokenInfo(listOf(p2pkNote(0, 1, 100L, commitmentHex = "44".repeat(32))))
+        val fakeBlake3: (ByteArray) -> String = { "99".repeat(32) }
+
+        // Rejected when verifier returns false (stolen/copied tip under wrong pubkey or post).
+        assertEquals(
+            0L,
+            NipScrupleTips.collectVerifiedGrains(
+                tip, note, profile, mutableSetOf(),
+                contextVerifier = { _, _, _ -> false },
+                blake3Fn = fakeBlake3
+            )
+        )
+        // Accepted when verifier confirms context_hash + salt matches secret.
+        assertEquals(
+            100L,
+            NipScrupleTips.collectVerifiedGrains(
+                tip, note, profile, mutableSetOf(),
+                contextVerifier = { _, ctx, s -> ctx == "99".repeat(32) && s == salt },
+                blake3Fn = fakeBlake3
+            )
+        )
     }
 }

@@ -84,7 +84,7 @@ class ScrupleTipReceiver(
     private val _claimedNoteKeys = MutableStateFlow<Set<String>>(
         getUserPubkey()?.let { readClaimed(it) } ?: emptySet()
     )
-    /** Note keys (`fedId:treeId:leafIndex`) already claimed into this account's Scruple wallet. */
+    /** Note claim keys (`nf:<nullifier>` or `cm:<commitment>`) already claimed into this wallet. */
     val claimedNoteKeys: StateFlow<Set<String>> = _claimedNoteKeys.asStateFlow()
 
     private val _spentNoteKeys = MutableStateFlow<Set<String>>(emptySet())
@@ -192,7 +192,7 @@ class ScrupleTipReceiver(
                     else "Tip is locked to a different Scruple wallet key"
                 )
 
-            val keys = NipScrupleTips.noteKeys(effectiveFedId, valid)
+            val keys = NipScrupleTips.claimKeys(effectiveFedId, valid)
             if (keys.isEmpty()) return RedeemResult.Failed("No claimable notes in token")
 
             mutex.withLock {
@@ -243,7 +243,7 @@ class ScrupleTipReceiver(
             ?: return NoteTokenRedeemResult.Failed("Invalid eCash token")
 
         val fedId = info.federationId.lowercase()
-        val keys = NipScrupleTips.noteKeys(fedId, info)
+        val keys = NipScrupleTips.claimKeys(fedId, info)
         if (keys.isEmpty()) return NoteTokenRedeemResult.Failed("Token contains no notes")
 
         val myPubkey = getUserPubkey()
@@ -341,7 +341,7 @@ class ScrupleTipReceiver(
         val accepted = scrupleRepo.joinedFedIds.toSet()
         val valid = NipScrupleTips.validateForRecipient(tip, info, myScruplePk, accepted) ?: return
 
-        val keys = NipScrupleTips.noteKeys(tip.fedId, valid)
+        val keys = NipScrupleTips.claimKeys(tip.fedId, valid)
         if (keys.isEmpty()) return
 
         mutex.withLock {

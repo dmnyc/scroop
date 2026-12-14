@@ -145,4 +145,36 @@ class ScrupleProfileTest {
         )
         assertTrue(scrupleTip.isScrupleTip)
     }
+
+    @Test
+    fun `ProfileData withScrupleTipConfig overlays kind 10022 without mutating kind 0 fields`() {
+        val oldPk = "cd".repeat(83)
+        val base = ProfileData(
+            pubkey = "f".repeat(64),
+            name = "alice",
+            displayName = "Alice",
+            about = "bio",
+            picture = null,
+            banner = null,
+            nip05 = null,
+            lud16 = "alice@example.com",
+            updatedAt = 1_700_000_000L
+        )
+        val cfg = NipScrupleTips.ScrupleTipConfig(
+            pubkey = pk,
+            prevPubkeys = listOf(oldPk),
+            mints = listOf(fed1, fed2),
+            relays = listOf("wss://relay.damus.io"),
+            updatedAt = 1_800_000_000L
+        )
+        val merged = base.withScrupleTipConfig(cfg)
+        assertEquals("alice", merged.name)
+        assertEquals("alice@example.com", merged.lud16)
+        assertEquals(pk, merged.scruplePk)
+        assertEquals(listOf(oldPk), merged.scruplePrevPks)
+        assertEquals(setOf(pk, oldPk), merged.allScruplePks)
+        assertEquals(listOf(fed1, fed2), merged.scrupleMints)
+        assertEquals(listOf("wss://relay.damus.io"), merged.scrupleRelays)
+        assertTrue(merged.supportsScrupleTips)
+    }
 }

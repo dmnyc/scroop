@@ -150,7 +150,7 @@ private fun ValidScrupleTokenCard(
         ?: remember { mutableStateOf(emptySet()) })
 
     val noteKeys = remember(info) {
-        NipScrupleTips.noteKeys(info.federationId.lowercase(), info)
+        NipScrupleTips.claimKeys(info.federationId.lowercase(), info)
     }
 
     var isRedeeming by remember(token) { mutableStateOf(false) }

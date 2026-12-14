@@ -218,7 +218,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
         outboxRouter?.requestMissingRelayLists(listOf(pubkey))
 
         // Request fresh profile, posts, follow list, and relay list
-        val profileFilter = Filter(kinds = listOf(0), authors = listOf(pubkey), limit = 1)
+        val profileFilter = Filter(kinds = listOf(0, NipScrupleTips.KIND_CONFIG), authors = listOf(pubkey), limit = 2)
         val postsFilter = Filter(kinds = listOf(1, Nip22.KIND_COMMENT, 5, 6, 1068, 6969, 30023, 20, 21, 22), authors = listOf(pubkey), limit = 50)
         // Gallery posts can be old and curated — fetch separately with no since filter, higher limit
         val galleryFilter = Filter(kinds = listOf(20, 21, 22), authors = listOf(pubkey), limit = 100)
@@ -255,8 +255,8 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
             relayPool.sendToRelayOrEphemeral(url, ClientMessage.req("userfollows", followFilter))
         }
         // Query indexer relays (damus, primal, nos.lol, coracle, nos.social) as a safety net
-        // for profile metadata (kind 0), relay list (kind 10002), and groups list (kind 10009),
-        // so we find newly published profiles/scruple_pk even when the user isn't on our pool.
+        // for profile metadata (kind 0), tip config (kind 10022), relay list (kind 10002), and groups list (kind 10009),
+        // so we find newly published profiles and Scruple tip configs even when the user isn't on our pool.
         _groupsLoading.value = true
         val indexerProfileReq = ClientMessage.req("userprofile", profileFilter)
         val indexerRelayListReq = ClientMessage.req("userrelays", relayFilter)

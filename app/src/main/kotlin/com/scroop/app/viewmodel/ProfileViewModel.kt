@@ -53,12 +53,6 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
     private val _clinkOffer = MutableStateFlow("")
     val clinkOffer: StateFlow<String> = _clinkOffer
 
-    // Scruple advertisement carried through profile edits so editing name/bio never
-    // silently drops `scruple_pk` / `scruple_mints` from kind:0. Overwritten from the
-    // live wallet in publishProfile when the Scruple wallet is connected.
-    private var scruplePk: String? = null
-    private var scrupleMints: List<com.scroop.app.nostr.ScrupleMintEntry> = emptyList()
-
     private val _publishing = MutableStateFlow(false)
     val publishing: StateFlow<Boolean> = _publishing
 
@@ -121,8 +115,6 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
             _banner.value = profile.banner ?: ""
             _lud16.value = profile.lud16 ?: ""
             _clinkOffer.value = profile.clinkOffer ?: ""
-            scruplePk = profile.scruplePk
-            scrupleMints = profile.scrupleMints
         }
 
         // Request fresh profile from relays + public indexers
@@ -150,8 +142,6 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
                     _banner.value = updated.banner ?: ""
                     _lud16.value = updated.lud16 ?: ""
                     _clinkOffer.value = updated.clinkOffer ?: ""
-                    scruplePk = updated.scruplePk
-                    scrupleMints = updated.scrupleMints
                 }
             }
         }
@@ -172,15 +162,6 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
         return try {
             _publishing.value = true
 
-            // Live Scruple wallet wins: publish its key and joined federations.
-            if (scrupleRepo?.isConnected?.value == true) {
-                scrupleRepo.sqisignPubkeyHex?.let { pk ->
-                    scruplePk = pk
-                    val liveMints = scrupleRepo.advertisedMints
-                    if (liveMints.isNotEmpty()) scrupleMints = liveMints
-                }
-            }
-
             val content = buildJsonObject {
                 if (_name.value.isNotBlank()) {
                     put("display_name", JsonPrimitive(_name.value))
@@ -194,37 +175,17 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
                 if (_clinkOffer.value.isNotBlank()) {
                     put("clink_offer", JsonPrimitive(Noffer.stripNostrPrefix(_clinkOffer.value)))
                 }
-                scruplePk?.let { pk ->
-                    put("scruple_pk", JsonPrimitive(pk))
-                    if (scrupleMints.isNotEmpty()) {
-                        put("scruple_mints", kotlinx.serialization.json.buildJsonArray {
-                            scrupleMints.forEach { m ->
-                                add(buildJsonObject {
-                                    put("fed_id", JsonPrimitive(m.fedId))
-                                    put("url", JsonPrimitive(m.url))
-                                })
-                            }
-                        })
-                    }
-                }
             }.toString()
 
-            val advertisedPk = scruplePk
-            val advertisedMints = scrupleMints
             viewModelScope.launch {
                 try {
                     relayPool.ensureWriteRelaysConnected(timeoutMs = 5_000)
                     val event = s.signEvent(kind = 0, content = content)
                     val msg = ClientMessage.event(event)
-                    val outcome = relayPool.publishWithConfirmation(event.id) {
+                    relayPool.publishWithConfirmation(event.id) {
                         relayPool.sendToWriteAndIndexers(msg)
                     }
                     eventRepo?.cacheEvent(event)
-                    if (outcome.confirmed && advertisedPk != null && advertisedMints.isNotEmpty()) {
-                        scrupleRepo?.setLastPublishedProfileSignature(
-                            ProfileData.scrupleAdvertisementSignature(advertisedPk, advertisedMints)
-                        )
-                    }
                     _error.value = null
                 } catch (e: Exception) {
                     _error.value = "Failed to publish: ${e.message}"

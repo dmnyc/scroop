@@ -68,6 +68,18 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             null
         }
     }
+    /** Offline verifier for `kind:9322` `salt` attribution (`scruple-ecash-context-v1`); injectable for JVM unit tests. */
+    internal var scrupleContextVerifier: (String, String, String) -> Boolean = { token, ctxHash, salt ->
+        try {
+            ScrupleToken.verifyContext(token, ctxHash, salt)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+    /** Offline BLAKE3-256 hex digest helper for computing `context_hash`; injectable for JVM unit tests. */
+    internal var scrupleBlake3: (ByteArray) -> String = { data ->
+        ScrupleToken.blake3Hex(data)
+    }
     private val eventCache = ConcurrentHashMap<String, NostrEvent>()
     // Insertion-ordered (not access-ordered, so reads never mutate) and capped: live-stream/
     // emoji-pack spam (kinds 10k/30k) would otherwise grow this forever on long sessions.
@@ -502,7 +514,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     @Volatile private var relaySourceDirtyFlag = false
     @Volatile private var pollVoteDirty = false
 
-    private val WOT_EXEMPT_KINDS = intArrayOf(0, 3, 4, 10002, 10050, 1059, 13, 14, NipScrupleTips.KIND)
+    private val WOT_EXEMPT_KINDS = intArrayOf(0, 3, 4, 10002, 10050, 1059, 13, 14, NipScrupleTips.KIND, NipScrupleTips.KIND_CONFIG)
 
     private fun isWotFiltered(pubkey: String, kind: Int): Boolean {
         if (safetyPrefs?.wotFilterEnabled?.value != true) return false
@@ -567,6 +579,13 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                     profileDirty = true
                     markProfileVersionDirty(event.pubkey)
                     updateAccountRegistryIfKnownAccount(event.pubkey, updated)
+                }
+            }
+            NipScrupleTips.KIND_CONFIG -> {
+                val updated = profileRepo?.updateScrupleConfigFromEvent(event)
+                if (updated != null) {
+                    profileDirty = true
+                    markProfileVersionDirty(event.pubkey)
                 }
             }
             1 -> {
@@ -720,15 +739,22 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         val info = scrupleTokenInspector(tip.token) ?: return
         val recipientProfile = profileRepo?.get(tip.recipientPubkey)
 
-        // Validate federation/P2PK/recipient and dedupe individual eCash notes by
-        // (fed_id, tree_id, leaf_index) per target so re-publishing the same locked token
-        // in multiple events cannot double-count.
+        // Validate federation/P2PK/recipient/salt and dedupe individual eCash notes by
+        // commitment `cm` per target so re-publishing the same locked token in multiple
+        // events cannot double-count and fake tips at the same leaf_index cannot shadow real tips.
         val noteKeySet = synchronized(countedScrupleTipNoteKeys) {
             countedScrupleTipNoteKeys.get(targetId)
                 ?: mutableSetOf<String>().also { countedScrupleTipNoteKeys.put(targetId, it) }
         }
         val grains = synchronized(noteKeySet) {
-            NipScrupleTips.collectVerifiedGrains(tip, info, recipientProfile, noteKeySet)
+            NipScrupleTips.collectVerifiedGrains(
+                tip = tip,
+                info = info,
+                recipientProfile = recipientProfile,
+                countedNoteKeys = noteKeySet,
+                contextVerifier = scrupleContextVerifier,
+                blake3Fn = scrupleBlake3
+            )
         }
         if (grains <= 0L) return
 
@@ -1058,6 +1084,13 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                 updateAccountRegistryIfKnownAccount(event.pubkey, updated)
             }
         }
+        if (event.kind == NipScrupleTips.KIND_CONFIG) {
+            val updated = profileRepo?.updateScrupleConfigFromEvent(event)
+            if (updated != null) {
+                profileDirty = true
+                markProfileVersionDirty(event.pubkey)
+            }
+        }
         // NIP-38: process user status in cacheEvent path too (addEvent dedup may skip it)
         if (event.kind == 30315) processUserStatus(event)
         _quotedEventVersion.value++
@@ -1180,7 +1213,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
      */
     fun seedFromObjectBox(events: List<NostrEvent>) {
         for (event in events) {
-            if (event.kind != 0 && event.kind != 1 && event.kind != Nip22.KIND_COMMENT && event.kind != 20 && event.kind != 21 && event.kind != 22 && event.kind != 1068 && event.kind != 6969 && event.kind != 30023) continue
+            if (event.kind != 0 && event.kind != NipScrupleTips.KIND_CONFIG && event.kind != 1 && event.kind != Nip22.KIND_COMMENT && event.kind != 20 && event.kind != 21 && event.kind != 22 && event.kind != 1068 && event.kind != 6969 && event.kind != 30023) continue
             if (muteRepo?.isBlocked(event.pubkey) == true) continue
             if (!seenEventIds.add(event.id)) continue
             eventCache[event.id] = event
@@ -1188,6 +1221,8 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             if (event.kind == 0) {
                 val updated = profileRepo?.updateFromEvent(event)
                 if (updated != null) updateAccountRegistryIfKnownAccount(event.pubkey, updated)
+            } else if (event.kind == NipScrupleTips.KIND_CONFIG) {
+                profileRepo?.updateScrupleConfigFromEvent(event)
             }
         }
     }
@@ -1197,6 +1232,9 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     fun bumpEventCacheVersion() { _eventCacheVersion.value++ }
 
     fun getProfileData(pubkey: String): ProfileData? = profileRepo?.get(pubkey)
+
+    fun getScrupleTipConfig(pubkey: String): NipScrupleTips.ScrupleTipConfig? =
+        profileRepo?.getScrupleTipConfig(pubkey)
 
     /**
      * Keep the drawer's account switcher in sync with the newest kind 0 for

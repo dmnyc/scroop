@@ -15,17 +15,16 @@ const checks = [
   ["ScrupleRepository wraps the SDK", src("repo/scruple/ScrupleRepository.kt"), /class ScrupleRepository/],
   ["default federation shipped", src("repo/scruple/ScrupleRepository.kt"), /testmint\.scruple\.money/],
 
-  // Kind:0 advertisement
-  ["scruple_pk parsed from kind:0", src("nostr/ProfileData.kt"), /scruple_pk/],
-  ["scruple_mints parsed from kind:0", src("nostr/ProfileData.kt"), /scruple_mints/],
-  ["onboarding publishes scruple_pk", src("viewmodel/OnboardingViewModel.kt"), /put\("scruple_pk"/],
-  ["onboarding publishes scruple_mints", src("viewmodel/OnboardingViewModel.kt"), /put\("scruple_mints"/],
+  // Kind:10022 tip configuration discovery
+  ["kind:10022 config codec", src("nostr/NipScrupleTips.kt"), /const val KIND_CONFIG = 10022/],
+  ["ProfileRepository stores kind:10022 config", src("repo/ProfileRepository.kt"), /updateScrupleConfigFromEvent/],
+  ["onboarding publishes kind:10022 config", src("viewmodel/OnboardingViewModel.kt"), /NipScrupleTips\.KIND_CONFIG/],
+  ["wallet publishes kind:10022 config", src("viewmodel/WalletViewModel.kt"), /NipScrupleTips\.KIND_CONFIG/],
   ["onboarding defaults wallet mode to SCRUPLE", src("viewmodel/OnboardingViewModel.kt"), /setMode\(WalletMode\.SCRUPLE\)/],
-  ["profile edit keeps scruple fields", src("viewmodel/ProfileViewModel.kt"), /scruple_pk/],
 
   // Tips codec + send + receive
   ["kind:9322 codec", src("nostr/NipScrupleTips.kt"), /const val KIND = 9322/],
-  ["tip manager sends P2PK + publishes", src("viewmodel/ScrupleTipManager.kt"), /sendP2pk/],
+  ["tip manager sends context-bound P2PK + publishes", src("viewmodel/ScrupleTipManager.kt"), /sendP2pkWithContext/],
   ["tip receiver auto-claims", src("viewmodel/ScrupleTipReceiver.kt"), /handleTipEvent/],
 
   // Subscription + routing
