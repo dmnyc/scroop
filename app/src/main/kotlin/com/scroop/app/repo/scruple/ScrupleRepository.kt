@@ -48,18 +48,22 @@ fun formatGrains(grains: Long): String =
     "%,d".format(grains) + if (grains == 1L) " grain" else " grains"
 
 /**
+ * Unitless compact grain count for tight icon-column badges (e.g. notification rows),
+ * matching Bitcoin zap's short numeric layout: 500 -> "500", 1_000 -> "1k",
+ * 1_500 -> "1.5k", 100_000 -> "100k", 1_000_000 -> "1M".
+ */
+fun formatGrainsCompact(grains: Long): String = when {
+    grains >= 1_000_000_000L -> formatCompactScaled(grains / 1_000_000_000.0, "B")
+    grains >= 1_000_000L -> formatCompactScaled(grains / 1_000_000.0, "M")
+    grains >= 1_000L -> formatCompactScaled(grains / 1_000.0, "k")
+    else -> grains.toString()
+}
+
+/**
  * Compact grain count for note action bars, e.g. 500 -> "500 gr",
  * 1_000 -> "1k gr", 1_500 -> "1.5k gr", 100_000 -> "100k gr", 1_000_000 -> "1M gr".
  */
-fun formatGrainsShort(grains: Long): String {
-    val compact = when {
-        grains >= 1_000_000_000L -> formatCompactScaled(grains / 1_000_000_000.0, "B")
-        grains >= 1_000_000L -> formatCompactScaled(grains / 1_000_000.0, "M")
-        grains >= 1_000L -> formatCompactScaled(grains / 1_000.0, "k")
-        else -> grains.toString()
-    }
-    return "$compact gr"
-}
+fun formatGrainsShort(grains: Long): String = "${formatGrainsCompact(grains)} gr"
 
 private fun formatCompactScaled(scaled: Double, suffix: String): String {
     val rounded = kotlin.math.round(scaled * 10.0) / 10.0

@@ -176,6 +176,18 @@ class NipScrupleTipsTest {
     }
 
     @Test
+    fun `formatGrainsCompact formats unitless compact grain totals cleanly`() {
+        assertEquals("1", com.scroop.app.repo.scruple.formatGrainsCompact(1L))
+        assertEquals("500", com.scroop.app.repo.scruple.formatGrainsCompact(500L))
+        assertEquals("1k", com.scroop.app.repo.scruple.formatGrainsCompact(1_000L))
+        assertEquals("1.5k", com.scroop.app.repo.scruple.formatGrainsCompact(1_500L))
+        assertEquals("100k", com.scroop.app.repo.scruple.formatGrainsCompact(100_000L))
+        assertEquals("1M", com.scroop.app.repo.scruple.formatGrainsCompact(1_000_000L))
+        assertEquals("2.5M", com.scroop.app.repo.scruple.formatGrainsCompact(2_500_000L))
+        assertEquals("1B", com.scroop.app.repo.scruple.formatGrainsCompact(1_000_000_000L))
+    }
+
+    @Test
     fun `formatGrainsShort formats compact grain totals cleanly`() {
         assertEquals("1 gr", com.scroop.app.repo.scruple.formatGrainsShort(1L))
         assertEquals("500 gr", com.scroop.app.repo.scruple.formatGrainsShort(500L))

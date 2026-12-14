@@ -60,7 +60,11 @@ class ScrupleTipUi(
     val manager: ScrupleTipManager,
     val isWalletConnected: () -> Boolean,
     val refreshProfile: (suspend (String) -> com.scroop.app.nostr.ProfileData?)? = null,
-    val onSelectWalletTab: ((WalletTab) -> Unit)? = null
+    val onSelectWalletTab: ((WalletTab) -> Unit)? = null,
+    val myScruplePubkeyHex: () -> String? = { null },
+    val claimedNoteKeys: kotlinx.coroutines.flow.StateFlow<Set<String>>? = null,
+    val spentNoteKeys: kotlinx.coroutines.flow.StateFlow<Set<String>>? = null,
+    val onRedeemNoteToken: (suspend (String) -> com.scroop.app.viewmodel.ScrupleTipReceiver.NoteTokenRedeemResult)? = null
 )
 
 val LocalScrupleTipUi = compositionLocalOf<ScrupleTipUi?> { null }

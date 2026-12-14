@@ -541,7 +541,35 @@ fun WispNavHost(
             manager = feedViewModel.scrupleTips,
             isWalletConnected = { feedViewModel.scrupleRepo.isConnected.value },
             refreshProfile = feedViewModel::refreshProfile,
-            onSelectWalletTab = { tab -> walletViewModel.selectWalletTab(tab) }
+            onSelectWalletTab = { tab -> walletViewModel.selectWalletTab(tab) },
+            myScruplePubkeyHex = { feedViewModel.scrupleRepo.sqisignPubkeyHex },
+            claimedNoteKeys = feedViewModel.scrupleTipReceiver.claimedNoteKeys,
+            spentNoteKeys = feedViewModel.scrupleTipReceiver.spentNoteKeys,
+            onRedeemNoteToken = { token ->
+                val result = feedViewModel.scrupleTipReceiver.redeemNoteToken(token)
+                when (result) {
+                    is com.scroop.app.viewmodel.ScrupleTipReceiver.NoteTokenRedeemResult.Redeemed -> {
+                        HapticHelper.zapBuzz()
+                        walletViewModel.refreshState()
+                        android.widget.Toast.makeText(
+                            context,
+                            "Redeemed ${com.scroop.app.repo.scruple.formatGrains(result.amountGrains)}",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    com.scroop.app.viewmodel.ScrupleTipReceiver.NoteTokenRedeemResult.NoWallet -> {
+                        android.widget.Toast.makeText(
+                            context,
+                            "Set up or restore your Scruple wallet to redeem",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                        walletViewModel.selectWalletTab(com.scroop.app.repo.WalletTab.SCRUPLE)
+                        navController.navigate(Routes.WALLET)
+                    }
+                    else -> {}
+                }
+                result
+            }
         )
     }
     LaunchedEffect(Unit) {
@@ -3713,8 +3741,7 @@ fun WispNavHost(
                             }
                         }
                     }
-                },
-                onOpenWallet = { navController.navigate(Routes.WALLET) }
+                }
             )
 
             if (showNotifEmojiLibrary) {
