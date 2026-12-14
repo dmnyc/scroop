@@ -43,6 +43,13 @@ data class ZapDetail(
     val receiptEventId: String? = null
 )
 
+data class ScrupleTipDetail(
+    val pubkey: String,
+    val grains: Long,
+    val message: String,
+    val tipEventId: String? = null
+)
+
 class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: MuteRepository? = null, val relayHintStore: RelayHintStore? = null) {
     var metadataFetcher: MetadataFetcher? = null
     var deletedEventsRepo: DeletedEventsRepository? = null
@@ -183,6 +190,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
 
     // Scruple Tip (kind:9322) tracking per target event
     private val scrupleTipGrains = LruCache<String, Long>(15000)
+    private val scrupleTipDetails = LruCache<String, MutableList<ScrupleTipDetail>>(15000)
     private val countedScrupleTipIds = LruCache<String, MutableSet<String>>(15000)
     private val countedScrupleTipNoteKeys = LruCache<String, MutableSet<String>>(15000)
     private val userScrupleTips = LruCache<String, Boolean>(15000)
@@ -727,6 +735,16 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         synchronized(scrupleTipGrains) {
             val current = scrupleTipGrains.get(targetId) ?: 0L
             scrupleTipGrains.put(targetId, current + grains)
+        }
+        val tips = synchronized(scrupleTipDetails) {
+            scrupleTipDetails.get(targetId)
+                ?: java.util.Collections.synchronizedList(mutableListOf<ScrupleTipDetail>()).also {
+                    scrupleTipDetails.put(targetId, it)
+                }
+        }
+        tips.add(ScrupleTipDetail(tip.senderPubkey, grains, tip.message.trim(), tipEventId = event.id))
+        if (getProfileData(tip.senderPubkey) == null) {
+            requestProfileIfMissing(tip.senderPubkey)
         }
         if (tip.senderPubkey == currentUserPubkey) {
             userScrupleTips.put(targetId, true)
@@ -1350,6 +1368,11 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         return synchronized(list) { list.toList() }
     }
 
+    fun getScrupleTipDetails(eventId: String): List<ScrupleTipDetail> {
+        val list = synchronized(scrupleTipDetails) { scrupleTipDetails.get(eventId) } ?: return emptyList()
+        return synchronized(list) { list.toList() }
+    }
+
     fun addReplyCount(parentEventId: String, replyEventId: String): Boolean {
         val seen = countedReplyIds.get(parentEventId)
             ?: mutableSetOf<String>().also { countedReplyIds.put(parentEventId, it) }
@@ -1924,6 +1947,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         replyCounts.evictAll()
         zapSats.evictAll()
         scrupleTipGrains.evictAll()
+        scrupleTipDetails.evictAll()
         countedScrupleTipIds.evictAll()
         countedScrupleTipNoteKeys.evictAll()
         userScrupleTips.evictAll()

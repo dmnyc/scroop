@@ -93,6 +93,7 @@ import com.scroop.app.nostr.hexToByteArray
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.Nip05Repository
 import com.scroop.app.repo.Nip05Status
+import com.scroop.app.repo.ScrupleTipDetail
 import com.scroop.app.repo.ZapDetail
 import com.scroop.app.util.MediaDownloader
 import kotlinx.coroutines.launch
@@ -133,6 +134,7 @@ fun GalleryCard(
     repostTime: Long? = null,
     reactionDetails: Map<String, List<String>> = emptyMap(),
     zapDetails: List<ZapDetail> = emptyList(),
+    scrupleTipDetails: List<ScrupleTipDetail> = emptyList(),
     repostDetails: List<String> = emptyList(),
     reactionEmojiUrls: Map<String, String> = emptyMap(),
     resolvedEmojis: Map<String, String> = emptyMap(),
@@ -202,6 +204,7 @@ fun GalleryCard(
             repostTime = repostTime,
             reactionDetails = reactionDetails,
             zapDetails = zapDetails,
+            scrupleTipDetails = scrupleTipDetails,
             repostDetails = repostDetails,
             reactionEmojiUrls = reactionEmojiUrls,
             resolvedEmojis = resolvedEmojis,
@@ -696,12 +699,16 @@ fun GalleryCard(
             enter = expandVertically() + fadeIn(),
             exit = shrinkVertically() + fadeOut()
         ) {
+            val resolvedScrupleTipDetails = remember(eventRepo, event.id, scrupleEngagementVersion, scrupleTipDetails) {
+                if (scrupleTipDetails.isNotEmpty()) scrupleTipDetails
+                else eventRepo?.getScrupleTipDetails(event.id) ?: emptyList()
+            }
             val profileResolver: (String) -> ProfileData? = { pubkey ->
                 eventRepo?.getProfileData(pubkey)
             }
             val navToProfile = onNavigateToProfileFromDetails ?: onNavigateToProfile ?: {}
             Column {
-                if (hasReactionDetails) {
+                if (hasReactionDetails || resolvedScrupleTipDetails.isNotEmpty()) {
                     ReactionDetailsSection(
                         reactionDetails = reactionDetails,
                         zapDetails = zapDetails,
@@ -709,7 +716,8 @@ fun GalleryCard(
                         resolveProfile = profileResolver,
                         onProfileClick = navToProfile,
                         reactionEmojiUrls = reactionEmojiUrls,
-                        eventRepo = eventRepo
+                        eventRepo = eventRepo,
+                        scrupleTipDetails = resolvedScrupleTipDetails
                     )
                 }
                 if (displayIcons.isNotEmpty()) {

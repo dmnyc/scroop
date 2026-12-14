@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil3.compose.AsyncImage
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import com.scroop.app.R
 import com.scroop.app.ui.util.AmountFormatter
 import com.scroop.app.nostr.Nip88
@@ -57,7 +58,9 @@ import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.ProfileData
 import com.scroop.app.nostr.toNpub
 import com.scroop.app.repo.EventRepository
+import com.scroop.app.repo.ScrupleTipDetail
 import com.scroop.app.repo.ZapDetail
+import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.ui.theme.WispThemeColors
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -233,6 +236,117 @@ fun ZapRow(
     }
 }
 
+internal data class ScrupleTipGroup(
+    val pubkey: String,
+    val totalGrains: Long,
+    val count: Int,
+    /** First non-blank tip message in the group; empty if no tip had one. */
+    val primaryMessage: String,
+    val firstTipEventId: String?,
+)
+
+internal fun groupScrupleTips(scrupleTipDetails: List<ScrupleTipDetail>): List<ScrupleTipGroup> {
+    if (scrupleTipDetails.isEmpty()) return emptyList()
+    val order = mutableListOf<String>()
+    val totals = mutableMapOf<String, Long>()
+    val counts = mutableMapOf<String, Int>()
+    val messages = mutableMapOf<String, String>()
+    val firstEventIds = mutableMapOf<String, String?>()
+    for (tip in scrupleTipDetails) {
+        if (tip.pubkey !in totals) {
+            order.add(tip.pubkey)
+            firstEventIds[tip.pubkey] = tip.tipEventId
+        }
+        totals[tip.pubkey] = (totals[tip.pubkey] ?: 0L) + tip.grains
+        counts[tip.pubkey] = (counts[tip.pubkey] ?: 0) + 1
+        if (messages[tip.pubkey].isNullOrBlank() && tip.message.isNotBlank()) {
+            messages[tip.pubkey] = tip.message.trim()
+        }
+    }
+    return order.map { pk ->
+        ScrupleTipGroup(
+            pubkey = pk,
+            totalGrains = totals[pk] ?: 0L,
+            count = counts[pk] ?: 0,
+            primaryMessage = messages[pk].orEmpty(),
+            firstTipEventId = firstEventIds[pk],
+        )
+    }.sortedByDescending { it.totalGrains }
+}
+
+@Composable
+fun ScrupleTipRow(
+    pubkey: String,
+    grains: Long,
+    message: String,
+    profile: ProfileData?,
+    onProfileClick: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    count: Int = 1,
+    eventRepo: EventRepository? = null,
+    onHashtagClick: ((String) -> Unit)? = null,
+    onNoteClick: ((String) -> Unit)? = null
+) {
+    val accent = scrupleAccentColor()
+    val displayName = remember(profile, pubkey, count) {
+        val base = profile?.displayString
+            ?: pubkey.toNpub().let { "${it.take(12)}...${it.takeLast(4)}" }
+        if (count > 1) "$base (×$count)" else base
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable { onProfileClick(pubkey) }
+            .padding(vertical = 6.dp),
+        verticalAlignment = if (message.isNotBlank()) Alignment.Top else Alignment.CenterVertically
+    ) {
+        ProfilePicture(
+            url = profile?.picture,
+            size = 30
+        )
+        Spacer(Modifier.width(8.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = displayName,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.width(8.dp))
+                Icon(
+                    painter = painterResource(R.drawable.ic_scruple_symbol),
+                    contentDescription = stringResource(R.string.cd_scruple_tip),
+                    tint = accent,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(Modifier.width(2.dp))
+                Text(
+                    text = formatGrains(grains),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = accent,
+                    maxLines = 1
+                )
+            }
+            if (message.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                RichContent(
+                    content = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    eventRepo = eventRepo,
+                    onProfileClick = onProfileClick,
+                    onNoteClick = onNoteClick,
+                    onHashtagClick = onHashtagClick
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun ReactionDetailsSection(
     reactionDetails: Map<String, List<String>>,
@@ -242,8 +356,11 @@ fun ReactionDetailsSection(
     onProfileClick: (String) -> Unit,
     reactionEmojiUrls: Map<String, String> = emptyMap(),
     modifier: Modifier = Modifier,
-    eventRepo: EventRepository? = null
+    eventRepo: EventRepository? = null,
+    scrupleTipDetails: List<ScrupleTipDetail> = emptyList()
 ) {
+    val scrupleTipGroups = remember(scrupleTipDetails) { groupScrupleTips(scrupleTipDetails) }
+
     // Group multiple zaps from the same pubkey into one row showing the
     // combined sat total, matching the notifications-side same-actor
     // collapse. Without this, a spammer hitting one note N times pushes
@@ -292,6 +409,7 @@ fun ReactionDetailsSection(
         }.sortedByDescending { it.totalSats }
     }
 
+    val hasScrupleTips = scrupleTipGroups.isNotEmpty()
     val hasZaps = zapGroups.isNotEmpty()
     val hasReactions = reactionDetails.isNotEmpty()
     val hasReposts = repostDetails.isNotEmpty()
@@ -304,6 +422,28 @@ fun ReactionDetailsSection(
             .padding(horizontal = 8.dp, vertical = 4.dp)
             .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
+        if (hasScrupleTips) {
+            scrupleTipGroups.forEach { group ->
+                val profile = if (eventRepo != null) rememberProfile(eventRepo, group.pubkey) else resolveProfile(group.pubkey)
+                ScrupleTipRow(
+                    pubkey = group.pubkey,
+                    grains = group.totalGrains,
+                    message = group.primaryMessage,
+                    profile = profile,
+                    onProfileClick = onProfileClick,
+                    count = group.count,
+                    eventRepo = eventRepo
+                )
+            }
+        }
+
+        if (hasScrupleTips && (hasZaps || hasReposts || hasReactions)) {
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 6.dp),
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+            )
+        }
+
         if (hasZaps) {
             zapGroups.forEach { group ->
                 val profile = if (eventRepo != null) rememberProfile(eventRepo, group.pubkey) else resolveProfile(group.pubkey)
