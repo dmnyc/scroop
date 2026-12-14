@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.EmojiEmotions
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.CurrencyBitcoin
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.painterResource
 import com.scroop.app.R
@@ -146,7 +147,9 @@ fun WispDrawerContent(
     walletConfigured: Boolean = false,
     walletBalanceMsats: Long? = null,
     isScrupleWallet: Boolean = false,
+    hasBitcoinWallet: Boolean = false,
     scrupleBalanceGrains: Long? = null,
+    onOpenWalletTab: ((com.scroop.app.repo.WalletTab) -> Unit)? = null,
     isWatchOnly: Boolean = false,
 ) {
     ModalDrawerSheet(
@@ -478,8 +481,10 @@ fun WispDrawerContent(
                 walletConfigured = walletConfigured,
                 balanceMsats = walletBalanceMsats,
                 isScrupleWallet = isScrupleWallet,
+                hasBitcoinWallet = hasBitcoinWallet,
                 scrupleBalanceGrains = scrupleBalanceGrains,
-                onOpenWallet = onWallet
+                onOpenWallet = onWallet,
+                onOpenWalletTab = onOpenWalletTab
             )
         }
 
@@ -794,8 +799,10 @@ private fun DrawerMiniWalletRow(
     walletConfigured: Boolean,
     balanceMsats: Long?,
     isScrupleWallet: Boolean = false,
+    hasBitcoinWallet: Boolean = false,
     scrupleBalanceGrains: Long? = null,
-    onOpenWallet: () -> Unit
+    onOpenWallet: () -> Unit,
+    onOpenWalletTab: ((com.scroop.app.repo.WalletTab) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val prefs = remember(pubkey) {
@@ -833,20 +840,11 @@ private fun DrawerMiniWalletRow(
         }
     }
 
-    val balanceText = when {
-        !walletConfigured -> stringResource(R.string.drawer_set_up_wallet)
+    val bitcoinText = when {
         displayMode == WalletBalanceDisplayMode.HIDDEN -> "* * * * *"
-        isScrupleWallet -> scrupleBalanceGrains?.let { formatGrains(it) } ?: "\u2026"
-        balanceMsats == null ->
-            // Never render an unknown balance as "0" — see the matching
-            // comment in WalletScreen's balance card.
-            "\u2026"
+        balanceMsats == null -> "\u2026"
         else -> {
             val sats = balanceMsats / 1000
-            // Wallet-scoped FIAT display mode (set on the dashboard) renders
-            // here too, like zap cooking android #267; app-wide fiat mode
-            // still applies when the wallet is in its default sats state,
-            // mirroring the dashboard's own precedence.
             val fiat = if (fiatMode || displayMode == WalletBalanceDisplayMode.FIAT) {
                 AmountFormatter.formatFiat(sats, fiatCurrency)
             } else null
@@ -859,53 +857,124 @@ private fun DrawerMiniWalletRow(
             }
         }
     }
+    val scrupleText = when {
+        displayMode == WalletBalanceDisplayMode.HIDDEN -> "* * * * *"
+        scrupleBalanceGrains == null -> "\u2026"
+        else -> formatGrains(scrupleBalanceGrains)
+    }
+
+    val bothConnected = isScrupleWallet && hasBitcoinWallet
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-            .clickable(onClick = onOpenWallet)
+            .then(if (!bothConnected) Modifier.clickable(onClick = onOpenWallet) else Modifier)
             // Same leading inset NavigationDrawerItem content gets (12dp row
             // padding + 16dp internal start padding) so the icon and label
             // line up with the rest of the menu; the edge-to-edge background
             // stripe is what sets the widget apart.
-            .padding(start = 28.dp, end = 16.dp, top = 12.dp, bottom = 12.dp)
+            .padding(start = 28.dp, end = 16.dp, top = if (bothConnected) 8.dp else 12.dp, bottom = if (bothConnected) 8.dp else 12.dp)
     ) {
-        if (isScrupleWallet) {
-            Image(
-                painter = painterResource(R.drawable.ic_scruple_logo),
-                contentDescription = "Scruple",
-                modifier = Modifier.size(24.dp)
-            )
+        if (bothConnected) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            onOpenWalletTab?.invoke(com.scroop.app.repo.WalletTab.SCRUPLE) ?: onOpenWallet()
+                        }
+                        .padding(vertical = 3.dp)
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.ic_scruple_logo),
+                        contentDescription = "Scruple",
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = scrupleText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            onOpenWalletTab?.invoke(com.scroop.app.repo.WalletTab.BITCOIN) ?: onOpenWallet()
+                        }
+                        .padding(vertical = 3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CurrencyBitcoin,
+                        contentDescription = "Bitcoin",
+                        tint = com.scroop.app.ui.theme.WispThemeColors.zapColor,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = bitcoinText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         } else {
-            Icon(
-                painter = painterResource(R.drawable.ic_wallet_outlined),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(24.dp)
-            )
+            val balanceText = when {
+                !walletConfigured -> stringResource(R.string.drawer_set_up_wallet)
+                isScrupleWallet -> scrupleText
+                else -> bitcoinText
+            }
+            if (isScrupleWallet) {
+                Image(
+                    painter = painterResource(R.drawable.ic_scruple_logo),
+                    contentDescription = "Scruple",
+                    modifier = Modifier.size(24.dp)
+                )
+            } else {
+                Icon(
+                    painter = painterResource(R.drawable.ic_wallet_outlined),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            // One Text so TalkBack reads the figure as a unit.
+            AnimatedContent(
+                targetState = balanceText,
+                transitionSpec = {
+                    (slideInVertically(tween(250)) { it / 4 } + fadeIn(tween(250))) togetherWith
+                        (slideOutVertically(tween(250)) { -it / 4 } + fadeOut(tween(250)))
+                },
+                label = "miniWalletBalance"
+            ) { text ->
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(Modifier.weight(1f))
         }
-        Spacer(Modifier.width(12.dp))
-        // One Text so TalkBack reads the figure as a unit.
-        AnimatedContent(
-            targetState = balanceText,
-            transitionSpec = {
-                (slideInVertically(tween(250)) { it / 4 } + fadeIn(tween(250))) togetherWith
-                    (slideOutVertically(tween(250)) { -it / 4 } + fadeOut(tween(250)))
-            },
-            label = "miniWalletBalance"
-        ) { text ->
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(Modifier.weight(1f))
         if (walletConfigured) {
             // The eye's own clickable consumes the tap so it doesn't fall
             // through to the stripe's open-wallet action.

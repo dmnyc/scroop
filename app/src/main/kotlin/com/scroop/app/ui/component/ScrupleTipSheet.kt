@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.scroop.app.R
+import com.scroop.app.repo.WalletTab
 import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.viewmodel.ScrupleTipManager
 
@@ -58,7 +59,8 @@ internal val ScrupleWheat = ScrupleGreen
 class ScrupleTipUi(
     val manager: ScrupleTipManager,
     val isWalletConnected: () -> Boolean,
-    val refreshProfile: (suspend (String) -> com.scroop.app.nostr.ProfileData?)? = null
+    val refreshProfile: (suspend (String) -> com.scroop.app.nostr.ProfileData?)? = null,
+    val onSelectWalletTab: ((WalletTab) -> Unit)? = null
 )
 
 val LocalScrupleTipUi = compositionLocalOf<ScrupleTipUi?> { null }
@@ -78,7 +80,9 @@ fun ScrupleTipSheet(
     isWalletConnected: Boolean,
     onDismiss: () -> Unit,
     onGoToWallet: () -> Unit,
-    onSend: (amountGrains: Long, message: String, isAnonymous: Boolean) -> Unit
+    onSend: (amountGrains: Long, message: String, isAnonymous: Boolean) -> Unit,
+    canFallbackToBitcoin: Boolean = false,
+    onFallbackToBitcoin: (() -> Unit)? = null
 ) {
     var selectedPreset by remember { mutableStateOf(TipPresetsGrains[2]) }
     var isCustom by remember { mutableStateOf(false) }
@@ -244,6 +248,13 @@ fun ScrupleTipSheet(
                                 contentColor = Color.Black
                             )
                         ) { Text("Create wallet") }
+                        if (canFallbackToBitcoin && onFallbackToBitcoin != null) {
+                            Spacer(Modifier.height(4.dp))
+                            TextButton(
+                                onClick = onFallbackToBitcoin,
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Zap with Bitcoin instead") }
+                        }
                     }
                 }
             }

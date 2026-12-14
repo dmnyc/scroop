@@ -32,6 +32,7 @@ import com.scroop.app.repo.SparkRepository
 import com.scroop.app.repo.WalletMode
 import com.scroop.app.repo.WalletModeRepository
 import com.scroop.app.repo.WalletProvider
+import com.scroop.app.repo.WalletTab
 import android.util.Log
 import com.scroop.app.repo.WalletTransaction
 import com.scroop.app.repo.ZapSender
@@ -160,8 +161,18 @@ class WalletViewModel(
     private val accountScope = AccountSessionScope(viewModelScope)
     private var accountSuspended = false
 
-    private val _walletMode = MutableStateFlow(walletModeRepo.getMode())
+    /** Configured Bitcoin/Lightning wallet mode ([WalletMode.NONE], [WalletMode.NWC], or [WalletMode.SPARK]). */
+    private val _walletMode = MutableStateFlow(walletModeRepo.getBitcoinMode())
     val walletMode: StateFlow<WalletMode> = _walletMode
+    val bitcoinWalletMode: StateFlow<WalletMode> = _walletMode
+
+    /** Whether the account's Scruple eCash wallet is active (independent of [bitcoinWalletMode]). */
+    private val _scrupleEnabled = MutableStateFlow(walletModeRepo.isScrupleEnabled())
+    val scrupleEnabled: StateFlow<Boolean> = _scrupleEnabled
+
+    /** Active tab shown in the Wallet screen ([WalletTab.SCRUPLE] or [WalletTab.BITCOIN]). */
+    private val _activeWalletTab = MutableStateFlow(walletModeRepo.getActiveTab())
+    val activeWalletTab: StateFlow<WalletTab> = _activeWalletTab
 
     private val _balanceUnit = MutableStateFlow(walletModeRepo.getBalanceUnit())
     val balanceUnit: StateFlow<BalanceUnit> = _balanceUnit
@@ -171,16 +182,45 @@ class WalletViewModel(
         _balanceUnit.value = unit
     }
 
+    fun selectWalletTab(tab: WalletTab) {
+        if (_activeWalletTab.value == tab) return
+        walletModeRepo.setActiveTab(tab)
+        _activeWalletTab.value = tab
+        if (tab == WalletTab.BITCOIN) {
+            refreshBitcoinState()
+        } else {
+            refreshScrupleState()
+        }
+    }
+
     private val activeProvider: WalletProvider
         get() = when (_walletMode.value) {
             WalletMode.SPARK -> sparkRepo
             else -> nwcRepo
         }
 
+    /** Bitcoin/Lightning wallet connection state (Spark or NWC). */
     private val _walletState = MutableStateFlow<WalletState>(
-        if (activeProvider.hasConnection()) WalletState.Connecting else WalletState.NotConnected
+        if (_walletMode.value != WalletMode.NONE && activeProvider.hasConnection()) {
+            WalletState.Connecting
+        } else {
+            WalletState.NotConnected
+        }
     )
     val walletState: StateFlow<WalletState> = _walletState
+
+    /** Scruple eCash wallet connection state (independent of [walletState]). */
+    private val _scrupleWalletState = MutableStateFlow<WalletState>(
+        when {
+            scrupleRepo?.isConnected?.value == true ->
+                WalletState.ConnectedScruple(scrupleRepo.balance?.value ?: 0L)
+            _scrupleEnabled.value && scrupleRepo?.hasWallet() == true ->
+                WalletState.Connecting
+            else ->
+                WalletState.NotConnected
+        }
+    )
+    val scrupleWalletState: StateFlow<WalletState> = _scrupleWalletState
 
     private val _connectionString = MutableStateFlow("")
     val connectionString: StateFlow<String> = _connectionString
@@ -346,6 +386,7 @@ class WalletViewModel(
     private var statusCollectJob: Job? = null
     private var connectionMonitorJob: Job? = null
     private var syncPollJob: Job? = null
+    private var scrupleConnectJob: Job? = null
     private val httpClient get() = com.scroop.app.relay.HttpClientFactory.createRelayClient()
 
     init {
@@ -358,25 +399,34 @@ class WalletViewModel(
         relayPool.registerDedupBypass("delete-backup-")
         relayPool.registerDedupBypass("nwc-restore-")
 
-        val mode = walletModeRepo.getMode()
-        when (mode) {
+        walletModeRepo.migrateIfNeeded(
+            hasSparkMnemonic = sparkRepo.hasMnemonic(),
+            hasNwcConnection = nwcRepo.hasConnection(),
+            hasScrupleWallet = scrupleRepo?.hasWallet() == true
+        )
+        _walletMode.value = walletModeRepo.getBitcoinMode()
+        _scrupleEnabled.value = walletModeRepo.isScrupleEnabled()
+        _activeWalletTab.value = walletModeRepo.getActiveTab()
+
+        // Connect both Bitcoin (Spark/NWC) and Scruple wallets concurrently when configured
+        // so non-Scruple recipients can still be zapped with Bitcoin without switching.
+        val btcMode = _walletMode.value
+        when (btcMode) {
             WalletMode.NWC -> {
                 if (nwcRepo.hasConnection()) {
                     _connectionString.value = nwcRepo.getConnectionString() ?: ""
-                    connectNwcWallet(nwcRepo.getConnectionString() ?: "")
+                    connectNwcWallet(nwcRepo.getConnectionString() ?: "", silent = true)
                 }
             }
             WalletMode.SPARK -> {
                 if (sparkRepo.hasMnemonic()) {
-                    connectSparkWallet()
+                    connectSparkWallet(silent = true)
                 }
             }
-            WalletMode.SCRUPLE -> {
-                if (scrupleRepo?.hasWallet() == true) {
-                    connectScrupleWallet()
-                }
-            }
-            WalletMode.NONE -> {}
+            else -> {}
+        }
+        if (_scrupleEnabled.value && scrupleRepo?.hasWallet() == true) {
+            connectScrupleWallet(silent = true)
         }
 
         // Auto-navigate to success screen when an incoming payment is received
@@ -407,7 +457,7 @@ class WalletViewModel(
         }
 
         // Auto-fetch lightning address when Spark connected
-        if (mode == WalletMode.SPARK && sparkRepo.hasMnemonic()) {
+        if (btcMode == WalletMode.SPARK && sparkRepo.hasMnemonic()) {
             accountScope.launch {
                 sparkRepo.isConnected.first { it }
                 fetchLightningAddress()
@@ -858,13 +908,22 @@ class WalletViewModel(
             return
         }
 
-        walletModeRepo.setMode(WalletMode.NWC)
+        if (sparkRepo.isConnected.value) {
+            sparkRepo.disconnect()
+        }
+        walletModeRepo.setBitcoinMode(WalletMode.NWC)
         _walletMode.value = WalletMode.NWC
+        if (!silent) {
+            walletModeRepo.setActiveTab(WalletTab.BITCOIN)
+            _activeWalletTab.value = WalletTab.BITCOIN
+        }
         skipAutoCreate = false
         walletModeRepo.setAutoCreateSkipped(false)
 
         _statusLines.value = emptyList()
-        if (!silent) _walletState.value = WalletState.Connecting
+        if (!silent || _walletState.value is WalletState.NotConnected) {
+            _walletState.value = WalletState.Connecting
+        }
         nwcRepo.saveConnectionString(trimmed)
         _connectionString.value = trimmed
 
@@ -922,31 +981,33 @@ class WalletViewModel(
     val scrupleBackupMnemonic: StateFlow<String?> = _scrupleBackupMnemonic
 
     /**
-     * Create (or open) the account's Scruple wallet and make it the active wallet.
-     * Zero-config: the wallet auto-joins the default testnet federation, and the fresh
-     * mnemonic is surfaced once via [scrupleBackupMnemonic] for the backup prompt.
+     * Create (or open) the account's Scruple wallet without disturbing any connected
+     * Bitcoin wallet. Zero-config: auto-joins the default testnet federation, and the
+     * fresh mnemonic is surfaced once via [scrupleBackupMnemonic] for the backup prompt.
      */
     fun createScrupleWallet() {
         val repo = scrupleRepo ?: run {
-            _walletState.value = WalletState.Error("Scruple wallet unavailable")
+            _scrupleWalletState.value = WalletState.Error("Scruple wallet unavailable")
             return
         }
-        clearWalletDisplayState()
-        walletModeRepo.setMode(WalletMode.SCRUPLE)
-        _walletMode.value = WalletMode.SCRUPLE
+        walletModeRepo.setScrupleEnabled(true)
+        _scrupleEnabled.value = true
+        walletModeRepo.setActiveTab(WalletTab.SCRUPLE)
+        _activeWalletTab.value = WalletTab.SCRUPLE
         skipAutoCreate = false
         walletModeRepo.setAutoCreateSkipped(false)
-        _walletState.value = WalletState.Connecting
-        accountScope.launch {
+        _scrupleWalletState.value = WalletState.Connecting
+        scrupleConnectJob?.cancel()
+        scrupleConnectJob = accountScope.launch {
             try {
                 val mnemonic = repo.openOrCreate()
                 if (mnemonic != null) _scrupleBackupMnemonic.value = mnemonic
-                _walletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
+                _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
                 rescanScrupleTips()
                 repo.recoverPending()
                 publishScrupleProfile(repo)
             } catch (e: Exception) {
-                _walletState.value = WalletState.Error(e.message ?: "Failed to create Scruple wallet")
+                _scrupleWalletState.value = WalletState.Error(e.message ?: "Failed to create Scruple wallet")
             }
         }
     }
@@ -966,18 +1027,21 @@ class WalletViewModel(
 
     fun connectScrupleWallet(silent: Boolean = false) {
         val repo = scrupleRepo ?: return
-        walletModeRepo.setMode(WalletMode.SCRUPLE)
-        _walletMode.value = WalletMode.SCRUPLE
-        if (!silent) _walletState.value = WalletState.Connecting
-        accountScope.launch {
+        walletModeRepo.setScrupleEnabled(true)
+        _scrupleEnabled.value = true
+        if (!silent || _scrupleWalletState.value is WalletState.NotConnected) {
+            _scrupleWalletState.value = WalletState.Connecting
+        }
+        scrupleConnectJob?.cancel()
+        scrupleConnectJob = accountScope.launch {
             try {
                 repo.openOrCreate()
-                _walletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
+                _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
                 rescanScrupleTips()
                 repo.recoverPending()
                 publishScrupleProfile(repo)
             } catch (e: Exception) {
-                if (!silent) _walletState.value = WalletState.Error(e.message ?: "Scruple wallet failed to connect")
+                if (!silent) _scrupleWalletState.value = WalletState.Error(e.message ?: "Scruple wallet failed to connect")
             }
         }
     }
@@ -1145,18 +1209,21 @@ class WalletViewModel(
         }
     }
 
-    private fun refreshScrupleState() {
-        val repo = scrupleRepo ?: run {
-            _walletState.value = WalletState.NotConnected
+    fun refreshScrupleState() {
+        val repo = scrupleRepo
+        if (!_scrupleEnabled.value || repo == null) {
+            _scrupleWalletState.value = WalletState.NotConnected
             return
         }
         if (repo.isConnected.value) {
             accountScope.launch { repo.refresh() }
-            _walletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
+            _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
         } else if (repo.hasWallet()) {
-            connectScrupleWallet(silent = true)
+            if (scrupleConnectJob?.isActive != true) {
+                connectScrupleWallet(silent = _scrupleWalletState.value is WalletState.ConnectedScruple)
+            }
         } else {
-            _walletState.value = WalletState.NotConnected
+            _scrupleWalletState.value = WalletState.NotConnected
         }
     }
 
@@ -1183,11 +1250,20 @@ class WalletViewModel(
     }
 
     private fun connectSparkWallet(silent: Boolean = false) {
-        walletModeRepo.setMode(WalletMode.SPARK)
+        if (nwcRepo.isConnected.value) {
+            nwcRepo.disconnect()
+        }
+        walletModeRepo.setBitcoinMode(WalletMode.SPARK)
         _walletMode.value = WalletMode.SPARK
+        if (!silent) {
+            walletModeRepo.setActiveTab(WalletTab.BITCOIN)
+            _activeWalletTab.value = WalletTab.BITCOIN
+        }
 
         _statusLines.value = emptyList()
-        if (!silent) _walletState.value = WalletState.Connecting
+        if (!silent || _walletState.value is WalletState.NotConnected) {
+            _walletState.value = WalletState.Connecting
+        }
 
         startStatusCollection(sparkRepo)
         sparkRepo.connect()
@@ -1296,6 +1372,7 @@ class WalletViewModel(
         }
     }
 
+    /** Delete / disconnect the configured Bitcoin wallet (Spark or NWC). Leaves Scruple untouched. */
     fun deleteWallet() {
         if (_walletMode.value == WalletMode.SPARK
             && _deleteConfirmText.value != "DELETE"
@@ -1304,6 +1381,7 @@ class WalletViewModel(
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        stopSyncPolling()
 
         when (_walletMode.value) {
             WalletMode.NWC -> {
@@ -1314,13 +1392,10 @@ class WalletViewModel(
                 sparkRepo.disconnect()
                 sparkRepo.clearMnemonic()
             }
-            WalletMode.SCRUPLE -> {
-                scrupleRepo?.deleteWallet()
-            }
-            WalletMode.NONE -> {}
+            WalletMode.SCRUPLE, WalletMode.NONE -> {}
         }
 
-        walletModeRepo.setMode(WalletMode.NONE)
+        walletModeRepo.setBitcoinMode(WalletMode.NONE)
         _walletMode.value = WalletMode.NONE
         _walletState.value = WalletState.NotConnected
         _connectionString.value = ""
@@ -1329,9 +1404,7 @@ class WalletViewModel(
         _deleteConfirmText.value = ""
 
         // Suppress the auto-create on the next navigateHome — the user
-        // explicitly disconnected to choose a different wallet. They'll land
-        // on the wallet-mode picker (Spark vs NWC), matching iOS. Persist
-        // so the choice survives app restarts.
+        // explicitly disconnected to choose a different Bitcoin wallet.
         skipAutoCreate = true
         walletModeRepo.setAutoCreateSkipped(true)
 
@@ -1340,10 +1413,12 @@ class WalletViewModel(
         _currentPage.value = WalletPage.Home
     }
 
+    /** Disconnect the configured Bitcoin wallet (Spark or NWC). Leaves Scruple untouched. */
     fun disconnectWallet() {
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
+        stopSyncPolling()
 
         when (_walletMode.value) {
             WalletMode.NWC -> {
@@ -1354,13 +1429,10 @@ class WalletViewModel(
                 sparkRepo.disconnect()
                 sparkRepo.clearMnemonic()
             }
-            WalletMode.SCRUPLE -> {
-                scrupleRepo?.disconnect()
-            }
-            WalletMode.NONE -> {}
+            WalletMode.SCRUPLE, WalletMode.NONE -> {}
         }
 
-        walletModeRepo.setMode(WalletMode.NONE)
+        walletModeRepo.setBitcoinMode(WalletMode.NONE)
         _walletMode.value = WalletMode.NONE
         _walletState.value = WalletState.NotConnected
         _connectionString.value = ""
@@ -1369,13 +1441,33 @@ class WalletViewModel(
         navigateHome()
     }
 
+    /** Close the Scruple wallet without erasing its on-device files. Leaves Bitcoin untouched. */
+    fun disconnectScrupleWallet() {
+        scrupleConnectJob?.cancel()
+        scrupleRepo?.disconnect()
+        walletModeRepo.setScrupleEnabled(false)
+        _scrupleEnabled.value = false
+        _scrupleWalletState.value = WalletState.NotConnected
+    }
+
+    /** Permanently erase the Scruple wallet from this device. Leaves Bitcoin untouched. */
+    fun deleteScrupleWallet() {
+        scrupleConnectJob?.cancel()
+        scrupleRepo?.deleteWallet()
+        walletModeRepo.setScrupleEnabled(false)
+        _scrupleEnabled.value = false
+        _scrupleWalletState.value = WalletState.NotConnected
+        _scrupleBackupMnemonic.value = null
+    }
+
     /**
-     * Suspend the active wallet connection for an account switch without clearing
-     * stored credentials. The new account's wallet will be loaded by refreshState()
+     * Suspend active wallet connections for an account switch without clearing
+     * stored credentials. The new account's wallets will be loaded by refreshState()
      * after the repo reload completes.
      */
     suspend fun suspendForAccountSwitch() {
         accountSuspended = true
+        scrupleConnectJob?.cancel()
         navigateHome()
         accountScope.stop()
         nwcRepo.disconnectAndJoin()
@@ -1383,7 +1475,10 @@ class WalletViewModel(
         scrupleRepo?.disconnect()
 
         _walletMode.value = WalletMode.NONE
+        _scrupleEnabled.value = false
         _walletState.value = WalletState.NotConnected
+        _scrupleWalletState.value = WalletState.NotConnected
+        _scrupleBackupMnemonic.value = null
         _connectionString.value = ""
         _statusLines.value = emptyList()
         clearWalletDisplayState()
@@ -1411,41 +1506,55 @@ class WalletViewModel(
     fun refreshState() {
         accountScope.start()
         accountSuspended = false
+        walletModeRepo.migrateIfNeeded(
+            hasSparkMnemonic = sparkRepo.hasMnemonic(),
+            hasNwcConnection = nwcRepo.hasConnection(),
+            hasScrupleWallet = scrupleRepo?.hasWallet() == true
+        )
         _balanceUnit.value = walletModeRepo.getBalanceUnit()
-        _walletMode.value = walletModeRepo.getMode()
+        _walletMode.value = walletModeRepo.getBitcoinMode()
+        _scrupleEnabled.value = walletModeRepo.isScrupleEnabled()
+        _activeWalletTab.value = walletModeRepo.getActiveTab()
         _seedBackupAcked.value = sparkRepo.isSeedBackupAcknowledged()
         skipAutoCreate = walletModeRepo.isAutoCreateSkipped()
-        val mode = _walletMode.value
 
-        // Scruple is not a Lightning provider — its state comes from the SDK snapshot.
-        if (mode == WalletMode.SCRUPLE && scrupleRepo != null) {
-            refreshScrupleState()
+        // Refresh both wallets independently so Scruple and Bitcoin stay live side-by-side.
+        refreshBitcoinState()
+        refreshScrupleState()
+    }
+
+    fun refreshBitcoinState() {
+        val mode = _walletMode.value
+        if (mode != WalletMode.NWC && mode != WalletMode.SPARK) {
+            _walletState.value = WalletState.NotConnected
             return
         }
         val provider = activeProvider
-
         if (!provider.hasConnection()) {
             _walletState.value = WalletState.NotConnected
             return
         }
-
         if (provider.isConnected.value) {
-            refreshBalance()
+            if (connectionMonitorJob?.isActive != true) {
+                startConnectionMonitor(provider)
+            } else {
+                refreshBalance()
+            }
             if (mode == WalletMode.SPARK) fetchLightningAddress()
+        } else if (connectJob?.isActive == true && _walletState.value is WalletState.Connecting) {
+            // Connection already in flight.
+            return
         } else if (_walletState.value is WalletState.Connected) {
-            // Was previously connected — reconnect silently
             when (mode) {
                 WalletMode.NWC -> connectNwcWallet(nwcRepo.getConnectionString() ?: "", silent = true)
                 WalletMode.SPARK -> connectSparkWallet(silent = true)
-                WalletMode.SCRUPLE -> connectScrupleWallet(silent = true)
-                WalletMode.NONE -> {}
+                else -> {}
             }
         } else {
             when (mode) {
-                WalletMode.NWC -> connectNwcWallet(nwcRepo.getConnectionString() ?: "")
-                WalletMode.SPARK -> connectSparkWallet()
-                WalletMode.SCRUPLE -> connectScrupleWallet()
-                WalletMode.NONE -> {}
+                WalletMode.NWC -> connectNwcWallet(nwcRepo.getConnectionString() ?: "", silent = _activeWalletTab.value != WalletTab.BITCOIN)
+                WalletMode.SPARK -> connectSparkWallet(silent = _activeWalletTab.value != WalletTab.BITCOIN)
+                else -> {}
             }
         }
     }

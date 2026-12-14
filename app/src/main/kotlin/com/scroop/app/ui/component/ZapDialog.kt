@@ -203,12 +203,21 @@ fun ZapDialog(
 
     val scrupleRecipientProfile = refreshedProfile ?: lookedUpProfile
     val resolvedHasLud16 = scrupleRecipientProfile?.let { !it.lud16.isNullOrBlank() } ?: recipientHasLud16
-    if (scrupleTipUi != null && recipientPubkey != null && scrupleRecipientProfile?.supportsScrupleTips == true) {
+    var preferBitcoinForRecipient by remember(recipientPubkey) { mutableStateOf(false) }
+    if (!preferBitcoinForRecipient &&
+        scrupleTipUi != null &&
+        recipientPubkey != null &&
+        scrupleRecipientProfile?.supportsScrupleTips == true
+    ) {
+        val scrupleConnected = scrupleTipUi.isWalletConnected()
         ScrupleTipSheet(
             recipientLabel = scrupleRecipientProfile.displayName ?: recipientPubkey.take(12),
-            isWalletConnected = scrupleTipUi.isWalletConnected(),
+            isWalletConnected = scrupleConnected,
             onDismiss = onDismiss,
-            onGoToWallet = onGoToWallet,
+            onGoToWallet = {
+                scrupleTipUi.onSelectWalletTab?.invoke(com.scroop.app.repo.WalletTab.SCRUPLE)
+                onGoToWallet()
+            },
             onSend = { amountGrains, msg, anon ->
                 scrupleTipUi.manager.sendTip(
                     recipientPubkey = recipientPubkey,
@@ -218,21 +227,27 @@ fun ZapDialog(
                     eventId = tipTargetEventId,
                     aTag = tipATag
                 )
-            }
+            },
+            canFallbackToBitcoin = !scrupleConnected && isWalletConnected && resolvedHasLud16,
+            onFallbackToBitcoin = { preferBitcoinForRecipient = true }
         )
         return
     }
 
-    // Lightning zapping needs a connected wallet and a recipient lightning address.
+    // Lightning zapping needs a connected Bitcoin wallet and a recipient lightning address.
     // When either is missing but the author published NIP-A3 payment targets, show
     // those instead of dead-ending.
+    val openBitcoinWallet = {
+        scrupleTipUi?.onSelectWalletTab?.invoke(com.scroop.app.repo.WalletTab.BITCOIN)
+        onGoToWallet()
+    }
     if (!isWalletConnected || !resolvedHasLud16) {
         if (paymentTargets.isNotEmpty()) {
             PaymentTargetsOnlyDialog(
                 targets = paymentTargets,
                 showGoToWallet = !isWalletConnected,
                 onTargetClick = { selectedTarget = it },
-                onGoToWallet = onGoToWallet,
+                onGoToWallet = openBitcoinWallet,
                 onDismiss = onDismiss
             )
             return
@@ -245,7 +260,7 @@ fun ZapDialog(
                 confirmButton = {
                     TextButton(onClick = {
                         onDismiss()
-                        onGoToWallet()
+                        openBitcoinWallet()
                     }) { Text(stringResource(R.string.btn_go_to_wallet)) }
                 },
                 dismissButton = {

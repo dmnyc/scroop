@@ -329,6 +329,11 @@ class StartupCoordinator(
         scrupleRepo?.disconnect()
         scrupleRepo?.reload(newPubkey)
         walletModeRepo.reload(newPubkey)
+        walletModeRepo.migrateIfNeeded(
+            hasSparkMnemonic = sparkRepo.hasMnemonic(),
+            hasNwcConnection = nwcRepo.hasConnection(),
+            hasScrupleWallet = scrupleRepo?.hasWallet() == true
+        )
         relayScoreBoard.reload(newPubkey)
         healthTracker.reload(newPubkey)
         extendedNetworkRepo.reload(newPubkey)

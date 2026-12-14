@@ -532,11 +532,16 @@ fun WispNavHost(
 
     // Scruple Tips: ambient handle for ZapDialog's tip-mode swap and per-note
     // pulse/burst animations, plus haptics and toasts for claims/errors.
+    val bitcoinWalletMode by walletViewModel.bitcoinWalletMode.collectAsState()
+    val scrupleEnabled by walletViewModel.scrupleEnabled.collectAsState()
+    val isBitcoinWalletConnected = bitcoinWalletMode != com.scroop.app.repo.WalletMode.NONE &&
+        feedViewModel.hasBitcoinWallet
     val scrupleTipUi = remember {
         com.scroop.app.ui.component.ScrupleTipUi(
             manager = feedViewModel.scrupleTips,
             isWalletConnected = { feedViewModel.scrupleRepo.isConnected.value },
-            refreshProfile = feedViewModel::refreshProfile
+            refreshProfile = feedViewModel::refreshProfile,
+            onSelectWalletTab = { tab -> walletViewModel.selectWalletTab(tab) }
         )
     }
     LaunchedEffect(Unit) {
@@ -940,15 +945,20 @@ fun WispNavHost(
                 onSwitchAccount = onSwitchAccount,
                 onAddAccount = onAddAccount,
                 onMoveAccount = { pubkeyHex, offset -> authViewModel.moveAccount(pubkeyHex, offset) },
-                hasEmbeddedWallet = walletViewModel.walletMode.collectAsState().value == com.scroop.app.repo.WalletMode.SPARK,
+                hasEmbeddedWallet = bitcoinWalletMode == com.scroop.app.repo.WalletMode.SPARK,
                 // Mini-wallet widget state (wisp-ios #474). The balance is
                 // null whenever it's unknown so the stripe shows "…" rather
                 // than a bogus "0".
-                walletConfigured = walletViewModel.walletMode.collectAsState().value != com.scroop.app.repo.WalletMode.NONE,
+                walletConfigured = scrupleEnabled || bitcoinWalletMode != com.scroop.app.repo.WalletMode.NONE,
                 walletBalanceMsats = (walletViewModel.walletState.collectAsState().value as? com.scroop.app.viewmodel.WalletState.Connected)?.balanceMsats,
-                isScrupleWallet = walletViewModel.walletMode.collectAsState().value == com.scroop.app.repo.WalletMode.SCRUPLE,
+                isScrupleWallet = scrupleEnabled,
+                hasBitcoinWallet = isBitcoinWalletConnected,
                 scrupleBalanceGrains = feedViewModel.scrupleRepo.snapshot.collectAsState().value?.totalUnspent?.value
-                    ?: (walletViewModel.walletState.collectAsState().value as? com.scroop.app.viewmodel.WalletState.ConnectedScruple)?.balanceGrains,
+                    ?: (walletViewModel.scrupleWalletState.collectAsState().value as? com.scroop.app.viewmodel.WalletState.ConnectedScruple)?.balanceGrains,
+                onOpenWalletTab = { tab ->
+                    walletViewModel.selectWalletTab(tab)
+                    navController.navigate(Routes.WALLET)
+                },
                 onWalletRefresh = { walletViewModel.refreshState() },
                 onLogout = {
                     var hasRemaining = false
@@ -1268,7 +1278,7 @@ fun WispNavHost(
                 },
                 zapPrefs = feedViewModel.zapPrefs,
                 userPubkey = feedViewModel.getUserPubkey(),
-                isWalletConnected = feedViewModel.activeWalletProvider.hasConnection(),
+                isWalletConnected = isBitcoinWalletConnected,
                 onWallet = { navController.navigate(Routes.WALLET) },
                 zapSuccess = feedViewModel.zapSuccess,
                 zapError = feedViewModel.zapError,
@@ -1376,7 +1386,7 @@ fun WispNavHost(
                     }
                 }
                 ZapDialog(
-                    isWalletConnected = feedViewModel.activeWalletProvider.hasConnection(),
+                    isWalletConnected = isBitcoinWalletConnected,
                     onDismiss = { searchZapTarget = null },
                     onZap = { amountMsats, message, isAnonymous, isPrivate ->
                         val event = searchZapTarget ?: return@ZapDialog
@@ -1511,6 +1521,7 @@ fun WispNavHost(
                     navController.navigate("forum/topic/${android.net.Uri.encode(topicId)}")
                 },
                 onGoToWallet = {
+                    walletViewModel.selectWalletTab(com.scroop.app.repo.WalletTab.SCRUPLE)
                     navController.navigate(Routes.WALLET)
                 }
             )
@@ -1601,7 +1612,7 @@ fun WispNavHost(
                 signer = activeSigner,
                 socialActionManager = feedViewModel.socialActions,
                 fetchPaymentTargets = feedViewModel::fetchPaymentTargets,
-                isWalletConnected = feedViewModel.activeWalletProvider.hasConnection(),
+                isWalletConnected = isBitcoinWalletConnected,
                 onGoToWallet = { navController.navigate(Routes.WALLET) },
                 zapPrefs = feedViewModel.zapPrefs,
                 noteActions = remember {
@@ -1691,7 +1702,7 @@ fun WispNavHost(
                 signer = activeSigner,
                 socialActionManager = feedViewModel.socialActions,
                 fetchPaymentTargets = feedViewModel::fetchPaymentTargets,
-                isWalletConnected = feedViewModel.activeWalletProvider.hasConnection(),
+                isWalletConnected = isBitcoinWalletConnected,
                 onGoToWallet = { navController.navigate(Routes.WALLET) },
                 zapPrefs = feedViewModel.zapPrefs,
                 noteActions = remember {
@@ -1791,7 +1802,7 @@ fun WispNavHost(
                     groupRoomZapAnimatingIds = groupRoomZapAnimatingIds - eventId
                 }
             }
-            val isNwcConnected = feedViewModel.activeWalletProvider.hasConnection()
+            val isNwcConnected = isBitcoinWalletConnected
 
             if (groupRoomZapTarget != null) {
                 val zapRecipient = groupRoomZapTarget!!.pubkey
@@ -2069,7 +2080,7 @@ fun WispNavHost(
             var threadZapTarget by remember { mutableStateOf<NostrEvent?>(null) }
             val threadZapInProgress by feedViewModel.zapInProgress.collectAsState()
             var threadZapAnimatingIds by remember { mutableStateOf(emptySet<String>()) }
-            val isNwcConnected = feedViewModel.activeWalletProvider.hasConnection()
+            val isNwcConnected = isBitcoinWalletConnected
             var showThreadEmojiLibrary by remember { mutableStateOf(false) }
 
             LaunchedEffect(Unit) {
@@ -2255,7 +2266,7 @@ fun WispNavHost(
             var hashtagZapTarget by remember { mutableStateOf<NostrEvent?>(null) }
             val hashtagZapInProgress by feedViewModel.zapInProgress.collectAsState()
             var hashtagZapAnimatingIds by remember { mutableStateOf(emptySet<String>()) }
-            val isHashtagNwcConnected = feedViewModel.activeWalletProvider.hasConnection()
+            val isHashtagNwcConnected = isBitcoinWalletConnected
 
             LaunchedEffect(Unit) {
                 feedViewModel.zapSuccess.collect { eventId ->
@@ -2421,7 +2432,7 @@ fun WispNavHost(
             var setFeedZapTarget by remember { mutableStateOf<NostrEvent?>(null) }
             val setFeedZapInProgress by feedViewModel.zapInProgress.collectAsState()
             var setFeedZapAnimatingIds by remember { mutableStateOf(emptySet<String>()) }
-            val isSetFeedNwcConnected = feedViewModel.activeWalletProvider.hasConnection()
+            val isSetFeedNwcConnected = isBitcoinWalletConnected
 
             LaunchedEffect(Unit) {
                 feedViewModel.zapSuccess.collect { eventId ->
@@ -2594,7 +2605,7 @@ fun WispNavHost(
             var articleZapTarget by remember { mutableStateOf<com.scroop.app.nostr.NostrEvent?>(null) }
             val articleZapInProgress by feedViewModel.zapInProgress.collectAsState()
             var articleZapAnimatingIds by remember { mutableStateOf(emptySet<String>()) }
-            val isNwcConnected = feedViewModel.activeWalletProvider.hasConnection()
+            val isNwcConnected = isBitcoinWalletConnected
             val articleSetListedIds by feedViewModel.bookmarkSetRepo.allListedEventIds.collectAsState()
             val articleBookmarkedIds by feedViewModel.bookmarkRepo.bookmarkedIds.collectAsState()
             val articleListedIds = remember(articleSetListedIds, articleBookmarkedIds) { articleSetListedIds + articleBookmarkedIds }
@@ -2806,7 +2817,7 @@ fun WispNavHost(
             var liveZapRecipientOverride by remember { mutableStateOf<String?>(null) }
             var liveZapATag by remember { mutableStateOf<String?>(null) }
             var liveZapError by remember { mutableStateOf<String?>(null) }
-            val isNwcConnected = feedViewModel.activeWalletProvider.hasConnection()
+            val isNwcConnected = isBitcoinWalletConnected
             LaunchedEffect(Unit) {
                 feedViewModel.zapSuccess.collect { eventId ->
                     liveZapAnimatingIds = liveZapAnimatingIds + eventId
@@ -3411,7 +3422,7 @@ fun WispNavHost(
             val notifSetListedIds by feedViewModel.bookmarkSetRepo.allListedEventIds.collectAsState()
             val notifBookmarkedIds by feedViewModel.bookmarkRepo.bookmarkedIds.collectAsState()
             val notifListedIds = remember(notifSetListedIds, notifBookmarkedIds) { notifSetListedIds + notifBookmarkedIds }
-            val isNwcConnected = feedViewModel.activeWalletProvider.hasConnection()
+            val isNwcConnected = isBitcoinWalletConnected
             var showNotifEmojiLibrary by remember { mutableStateOf(false) }
 
             LaunchedEffect(Unit) {
@@ -3690,6 +3701,7 @@ fun WispNavHost(
                                     "Set up or restore your Scruple wallet to redeem",
                                     android.widget.Toast.LENGTH_LONG
                                 ).show()
+                                walletViewModel.selectWalletTab(com.scroop.app.repo.WalletTab.SCRUPLE)
                                 navController.navigate(Routes.WALLET)
                             }
                             is com.scroop.app.viewmodel.ScrupleTipReceiver.RedeemResult.Failed -> {
