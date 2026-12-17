@@ -3,11 +3,15 @@ package com.scroop.app.repo.scruple
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import money.scruple.ecash.MintQuote
 import money.scruple.ecash.MintQuoteState
+import money.scruple.ecash.RecoverySummary
 import money.scruple.ecash.ScrupleError
 import money.scruple.ecash.WalletNote
 import money.scruple.ecash.WalletSnapshot
@@ -35,14 +39,20 @@ enum class MintClaimFailureKind {
     }
 }
 
+private const val HTTP_UNAUTHORIZED = 401
+private const val API_CODE_MINT_AUTH_FAILED = 1007
+
 internal fun classifyMintClaimFailure(error: Throwable): MintClaimFailureKind? {
-    if (error is ScrupleError.ApiError && (error.httpStatus == 401 || error.code == 1007)) {
-        val lower = "${error.detail} ${error.message}".lowercase()
-        return if ("has no bound claim_pubkey" in lower) {
-            MintClaimFailureKind.LEGACY_UNBOUND_QUOTE
-        } else {
-            MintClaimFailureKind.MINT_AUTH_FAILED
+    if (error is ScrupleError.ApiError) {
+        val combined = "${error.detail} ${error.message}"
+        if (error.httpStatus == HTTP_UNAUTHORIZED && error.code == API_CODE_MINT_AUTH_FAILED) {
+            return if ("has no bound claim_pubkey" in combined.lowercase()) {
+                MintClaimFailureKind.LEGACY_UNBOUND_QUOTE
+            } else {
+                MintClaimFailureKind.MINT_AUTH_FAILED
+            }
         }
+        return classifyMintClaimFailureMessage(combined)
     }
     return classifyMintClaimFailureMessage(error.message.orEmpty())
 }
@@ -53,7 +63,6 @@ internal fun classifyMintClaimFailureMessage(message: String): MintClaimFailureK
         "has no bound claim_pubkey" in lower -> MintClaimFailureKind.LEGACY_UNBOUND_QUOTE
         "mint_auth_failed" in lower -> MintClaimFailureKind.MINT_AUTH_FAILED
         "http 401" in lower && "code 1007" in lower -> MintClaimFailureKind.MINT_AUTH_FAILED
-        "code 1007" in lower -> MintClaimFailureKind.MINT_AUTH_FAILED
         "does not own the sqisign claim_pubkey" in lower -> MintClaimFailureKind.MINT_AUTH_FAILED
         else -> null
     }
@@ -79,6 +88,157 @@ internal fun formatMintErrorForUser(error: Throwable, fallback: String): String 
 
 internal fun formatRecoveryErrorForUser(errorLine: String): String =
     classifyMintClaimFailureMessage(errorLine)?.userMessage() ?: errorLine
+
+/**
+ * Tracks pending deposit `quoteId`s that hit a terminal owner-authentication or legacy-unbound
+ * failure so passive polling and manual pending checks stop retrying unclaimable quotes until
+ * they settle, expire, or are cleared.
+ */
+internal class BlockedMintQuoteTracker(
+    private val onChanged: () -> Unit = {},
+) {
+    private val _blocked = MutableStateFlow<Map<String, MintClaimFailureKind>>(emptyMap())
+    val blocked: StateFlow<Map<String, MintClaimFailureKind>> = _blocked.asStateFlow()
+
+    val blockedIds: Set<String> get() = _blocked.value.keys
+
+    operator fun get(quoteId: String): MintClaimFailureKind? = _blocked.value[quoteId]
+
+    fun markBlocked(quoteId: String, kind: MintClaimFailureKind): Boolean {
+        val changed = synchronized(this) {
+            val current = _blocked.value
+            if (current[quoteId] == kind) {
+                false
+            } else {
+                _blocked.value = current + (quoteId to kind)
+                true
+            }
+        }
+        if (changed) onChanged()
+        return changed
+    }
+
+    fun clear(quoteId: String): Boolean {
+        val changed = synchronized(this) {
+            val current = _blocked.value
+            if (quoteId !in current) {
+                false
+            } else {
+                _blocked.value = current - quoteId
+                true
+            }
+        }
+        if (changed) onChanged()
+        return changed
+    }
+
+    fun clearAll() {
+        synchronized(this) {
+            if (_blocked.value.isNotEmpty()) {
+                _blocked.value = emptyMap()
+            }
+        }
+    }
+
+    /** Clears [quote] from the blocked map once it leaves UI-pending states (e.g. ISSUED/EXPIRED). */
+    fun onQuotePolled(
+        quote: MintQuote,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+    ): Boolean = if (!quote.isPendingForUi(nowEpochSec)) clear(quote.quoteId) else false
+
+    /** Records a terminal failure from a `mint()` attempt if [error] classifies as one. */
+    fun onMintFailure(quoteId: String, error: Throwable): MintClaimFailureKind? {
+        val kind = classifyMintClaimFailure(error) ?: return null
+        markBlocked(quoteId, kind)
+        return kind
+    }
+
+    /** Clears any blocked marker after a successful `mint()` claim. */
+    fun onMintSuccess(quoteId: String): Boolean = clear(quoteId)
+
+    /**
+     * Reconciles blocked quotes after a `recoverPending()` pass:
+     * - drops quotes that are no longer pending in the UI (`ISSUED`, `EXPIRED`, etc.),
+     * - drops quotes reported in [recoveredMints],
+     * - marks any quote that failed with a terminal owner-auth / legacy-unbound error.
+     */
+    fun reconcileRecovery(
+        recoveryErrors: List<String>,
+        recoveredMints: List<String>,
+        afterPendingMints: List<MintQuote>,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+    ): Boolean {
+        val changed = synchronized(this) {
+            val activePendingIds = afterPendingMints
+                .filter { it.isPendingForUi(nowEpochSec) }
+                .map { it.quoteId }
+                .toSet()
+            val updated = _blocked.value.toMutableMap()
+            updated.keys.retainAll(activePendingIds)
+            for (recovered in recoveredMints) {
+                updated.remove(recovered)
+            }
+            for (errorLine in recoveryErrors) {
+                val parsed = parseRecoveryMintError(errorLine) ?: continue
+                updated[parsed.first] = parsed.second
+            }
+            if (updated == _blocked.value) {
+                false
+            } else {
+                _blocked.value = updated.toMap()
+                true
+            }
+        }
+        if (changed) onChanged()
+        return changed
+    }
+}
+
+/**
+ * Coordinates an active pending-deposit check (`recoverPending`, plus optional per-quote polling
+ * and claiming for unblocked `PAID` quotes) while skipping redundant `mint` retries on quotes
+ * already marked blocked in [blockedTracker].
+ */
+internal suspend fun runCheckPendingDeposits(
+    pollQuoteStates: Boolean,
+    blockedTracker: BlockedMintQuoteTracker,
+    recoverPending: suspend () -> RecoverySummary?,
+    currentPendingMints: () -> List<MintQuote>,
+    pollMintQuote: suspend (quoteId: String, federationId: String?) -> MintQuote,
+    mintQuote: suspend (quoteId: String, federationId: String?) -> Unit,
+    onQuoteError: (quoteId: String, error: Exception, userMessage: String) -> Unit = { _, _, _ -> },
+    nowEpochSec: () -> Long = { System.currentTimeMillis() / 1000L },
+): List<String> {
+    val errors = linkedSetOf<String>()
+    val summary = recoverPending()
+    if (summary != null) {
+        summary.errors.forEach { err ->
+            errors.add(formatRecoveryErrorForUser(err))
+        }
+    }
+    if (pollQuoteStates) {
+        val now = nowEpochSec()
+        val openQuotes = currentPendingMints().filter { it.isPendingForUi(now) }
+        for (quote in openQuotes) {
+            try {
+                val updated = pollMintQuote(quote.quoteId, quote.federationId)
+                if (updated.state == MintQuoteState.PAID) {
+                    val blocked = blockedTracker[updated.quoteId]
+                    if (blocked != null) {
+                        errors.add(blocked.userMessage())
+                    } else {
+                        mintQuote(updated.quoteId, updated.federationId ?: quote.federationId)
+                    }
+                }
+            } catch (e: Exception) {
+                val msg = formatMintErrorForUser(e, "Could not check deposit ${quote.quoteId.take(8)}")
+                onQuoteError(quote.quoteId, e, msg)
+                errors.add(msg)
+            }
+        }
+    }
+    return errors.toList()
+}
 
 /**
  * Pure policy for deciding whether a [WalletSnapshot] has active work that warrants

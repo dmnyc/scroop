@@ -614,30 +614,40 @@ private fun ScrupleHomeContent(
                     .fillMaxWidth()
                     .padding(vertical = 4.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                formatGrains(quote.amount.value),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                mintQuoteStatusLabel(quote, failure),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (failure != null) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         Text(
-                            formatGrains(quote.amount.value),
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            mintQuoteStatusLabel(quote, failure),
+                            "View",
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (failure != null) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant
+                            fontWeight = FontWeight.Medium,
+                            color = WheatGoldDark
                         )
                     }
-                    Text(
-                        "View",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium,
-                        color = WheatGoldDark
-                    )
+                    if (failure != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            failure.userMessage(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }

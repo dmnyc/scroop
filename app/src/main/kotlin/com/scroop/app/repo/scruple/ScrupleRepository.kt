@@ -148,19 +148,21 @@ class ScrupleRepository(
     /** True while actively polling/recovering pending L1 deposits or interrupted operations. */
     val isCheckingPending: StateFlow<Boolean> = _isCheckingPending.asStateFlow()
 
-    private val _blockedMintQuotes = MutableStateFlow<Map<String, MintClaimFailureKind>>(emptyMap())
+    private val blockedMintQuoteTracker = BlockedMintQuoteTracker(
+        onChanged = { notifyPendingWorkChanged() },
+    )
     /**
      * Pending deposit `quoteId`s that failed with a terminal owner-auth or legacy-unbound error
      * (`HTTP 401 / 1007 MINT_AUTH_FAILED` or pre-upgrade `claim_pubkey == None`) and require
      * operator-assisted recovery rather than repeated automatic retries.
      */
-    val blockedMintQuotes: StateFlow<Map<String, MintClaimFailureKind>> = _blockedMintQuotes.asStateFlow()
+    val blockedMintQuotes: StateFlow<Map<String, MintClaimFailureKind>> = blockedMintQuoteTracker.blocked
 
     private val pendingMonitor = ScruplePendingMonitor(
         scope = mirrorScope,
         hasActiveWork = {
             (wallet?.state?.value ?: _snapshot.value)?.hasActivePendingWork(
-                blockedQuoteIds = _blockedMintQuotes.value.keys
+                blockedQuoteIds = blockedMintQuoteTracker.blockedIds
             ) == true
         },
         runCheck = { recoverPending() },
@@ -363,9 +365,7 @@ class ScrupleRepository(
     suspend fun pollMintQuote(quoteId: String, federationId: String? = null): MintQuote = withWalletLock {
         val w = requireWallet()
         val quote = w.pollMintQuote(quoteId, federationId)
-        if (!quote.isPendingForUi()) {
-            clearBlockedMintQuote(quoteId)
-        }
+        blockedMintQuoteTracker.onQuotePolled(quote)
         _snapshot.value = w.state.value
         pendingMonitor.notifyWorkChanged()
         quote
@@ -377,13 +377,10 @@ class ScrupleRepository(
         val receipt = try {
             w.mint(quoteId, federationId)
         } catch (e: Exception) {
-            classifyMintClaimFailure(e)?.let { kind ->
-                markBlockedMintQuote(quoteId, kind)
-                pendingMonitor.notifyWorkChanged()
-            }
+            blockedMintQuoteTracker.onMintFailure(quoteId, e)
             throw e
         }
-        clearBlockedMintQuote(quoteId)
+        blockedMintQuoteTracker.onMintSuccess(quoteId)
         _snapshot.value = w.state.value
         recordMintedDeposit(
             quoteId = quoteId,
@@ -485,7 +482,7 @@ class ScrupleRepository(
             if (summary.errors.isNotEmpty()) {
                 Log.w(TAG, "recoverPending errors: ${summary.errors.joinToString("; ")}")
             }
-            reconcileBlockedMintQuotes(
+            blockedMintQuoteTracker.reconcileRecovery(
                 recoveryErrors = summary.errors,
                 recoveredMints = summary.recoveredMints,
                 afterPendingMints = afterSnap.pendingMints,
@@ -539,36 +536,18 @@ class ScrupleRepository(
      *
      * Returns any non-fatal error messages encountered (empty on full success).
      */
-    suspend fun checkPendingDepositsNow(pollQuoteStates: Boolean = false): List<String> {
-        val errors = linkedSetOf<String>()
-        val summary = recoverPending()
-        if (summary != null) {
-            summary.errors.forEach { err ->
-                errors.add(formatRecoveryErrorForUser(err))
-            }
-        }
-        if (pollQuoteStates) {
-            val openQuotes = (_snapshot.value?.pendingMints ?: emptyList()).filter { it.isPendingForUi() }
-            for (quote in openQuotes) {
-                try {
-                    val updated = pollMintQuote(quote.quoteId, quote.federationId)
-                    if (updated.state == MintQuoteState.PAID) {
-                        val blocked = _blockedMintQuotes.value[updated.quoteId]
-                        if (blocked != null) {
-                            errors.add(blocked.userMessage())
-                        } else {
-                            mintQuote(updated.quoteId, updated.federationId ?: quote.federationId)
-                        }
-                    }
-                } catch (e: Exception) {
-                    val msg = formatMintErrorForUser(e, "Could not check deposit ${quote.quoteId.take(8)}")
-                    Log.w(TAG, "pollMintQuote(${quote.quoteId}) failed: ${e.message ?: msg}")
-                    errors.add(msg)
-                }
-            }
-        }
-        return errors.toList()
-    }
+    suspend fun checkPendingDepositsNow(pollQuoteStates: Boolean = false): List<String> =
+        runCheckPendingDeposits(
+            pollQuoteStates = pollQuoteStates,
+            blockedTracker = blockedMintQuoteTracker,
+            recoverPending = { recoverPending() },
+            currentPendingMints = { _snapshot.value?.pendingMints ?: emptyList() },
+            pollMintQuote = { quoteId, fedId -> pollMintQuote(quoteId, fedId) },
+            mintQuote = { quoteId, fedId -> mintQuote(quoteId, fedId) },
+            onQuoteError = { quoteId, e, msg ->
+                Log.w(TAG, "pollMintQuote($quoteId) failed: ${e.message ?: msg}")
+            },
+        )
 
     /** Notify the passive deposit monitor that the app moved to the background. */
     fun onAppPause() {
@@ -596,7 +575,7 @@ class ScrupleRepository(
         snapshotJob = null
         wallet = null
         mintedRecorded.clear()
-        _blockedMintQuotes.value = emptyMap()
+        blockedMintQuoteTracker.clearAll()
         _isConnected.value = false
         _isCheckingPending.value = false
         _snapshot.value = null
@@ -647,39 +626,8 @@ class ScrupleRepository(
     private fun requireWallet(): ScrupleWallet =
         wallet ?: throw IllegalStateException("Scruple wallet is not open")
 
-    private fun markBlockedMintQuote(quoteId: String, kind: MintClaimFailureKind) {
-        val current = _blockedMintQuotes.value
-        if (current[quoteId] != kind) {
-            _blockedMintQuotes.value = current + (quoteId to kind)
-        }
-    }
-
-    private fun clearBlockedMintQuote(quoteId: String) {
-        val current = _blockedMintQuotes.value
-        if (quoteId in current) {
-            _blockedMintQuotes.value = current - quoteId
-        }
-    }
-
-    private fun reconcileBlockedMintQuotes(
-        recoveryErrors: List<String>,
-        recoveredMints: List<String>,
-        afterPendingMints: List<MintQuote>,
-    ) {
-        val activePendingIds = afterPendingMints.filter { it.isPendingForUi() }.map { it.quoteId }.toSet()
-        val updated = _blockedMintQuotes.value.toMutableMap()
-        updated.keys.retainAll(activePendingIds)
-        for (recovered in recoveredMints) {
-            updated.remove(recovered)
-        }
-        for (errorLine in recoveryErrors) {
-            val parsed = parseRecoveryMintError(errorLine) ?: continue
-            updated[parsed.first] = parsed.second
-        }
-        if (updated != _blockedMintQuotes.value) {
-            _blockedMintQuotes.value = updated.toMap()
-            pendingMonitor.notifyWorkChanged()
-        }
+    private fun notifyPendingWorkChanged() {
+        pendingMonitor.notifyWorkChanged()
     }
 
     private fun recordMintedDeposit(quoteId: String, amountGrains: Long, federationId: String?) {
@@ -715,7 +663,7 @@ class ScrupleRepository(
                     Log.i(TAG, "snapshot balance ${prev} -> ${it.totalUnspent.value} grains")
                 }
                 _snapshot.value = it
-                if (it.hasActivePendingWork(blockedQuoteIds = _blockedMintQuotes.value.keys)) {
+                if (it.hasActivePendingWork(blockedQuoteIds = blockedMintQuoteTracker.blockedIds)) {
                     pendingMonitor.notifyWorkChanged()
                 }
             }
