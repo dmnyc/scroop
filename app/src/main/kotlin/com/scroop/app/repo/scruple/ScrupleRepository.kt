@@ -50,7 +50,7 @@ const val GRAINS_PER_XSL = 100_000_000L
 /**
  * Format a grain amount for display with thousands separators, e.g.
  * 1000000 -> "1,000,000 grains". Scroop shows raw grains rather than XSL
- * decimals: testnet amounts are tiny fractions of an XSL and read far
+ * decimals: tip amounts are small fractions of an XSL and read far
  * better as whole grains.
  */
 fun formatGrains(grains: Long): String =
@@ -89,8 +89,9 @@ private fun formatCompactScaled(scaled: Double, suffix: String): String {
  *
  * One [ScrupleWallet] per Nostr account: the SDK stores wallet state under
  * `filesDir/scruple-ecash/<walletName>` with a hardware-Keystore-encrypted passphrase, and
- * this repository names that directory after the account's pubkey so switching accounts
- * swaps wallets. New wallets auto-join [DEFAULT_FEDERATION_URL] (the public testnet mint),
+ * this repository names that directory after the network and account pubkey (`mainnet_<pubkey>`)
+ * so switching accounts swaps wallets and upgrading from testnet never collides with legacy
+ * testnet wallet files. New wallets auto-join [DEFAULT_FEDERATION_URL] (the default mainnet mint),
  * which makes Scruple a zero-config default wallet.
  *
  * All SDK calls are suspend functions run on [ioDispatcher] (`Dispatchers.IO`) and serialized
@@ -106,13 +107,13 @@ class ScrupleRepository(
     companion object {
         private const val TAG = "ScrupleRepo"
 
-        /** Default (testnet) federation shipped with Scroop and published in `scruple_mints`. */
-        const val DEFAULT_FEDERATION_URL = "https://testmint.scruple.money"
+        /** Default (mainnet) federation shipped with Scroop and advertised via `kind:10022`. */
+        const val DEFAULT_FEDERATION_URL = "https://scruple.grownostr.org"
 
-        /** Scroop ships against the public testnet mint; flip to MAINNET for a release build. */
-        val NETWORK: ScrupleNetwork = ScrupleNetwork.TESTNET
+        /** Active Scruple network for Scroop's built-in eCash wallet and tips. */
+        val NETWORK: ScrupleNetwork = ScrupleNetwork.MAINNET
 
-        private const val PREFS_BASE = "wisp_scruple_"
+        private const val PREFS_BASE = "wisp_scruple_mainnet_"
     }
 
     private var prefsName = pubkeyHex?.let { PREFS_BASE + it } ?: PREFS_BASE
@@ -163,15 +164,15 @@ class ScrupleRepository(
         history.reload(pubkeyHex)
     }
 
-    /** This wallet's SQIsign Round-3 L1 public key (166 hex chars) — published as `scruple_pk`. */
+    /** This wallet's SQIsign Round-3 L1 public key (166 hex chars) — advertised via `kind:10022`. */
     val sqisignPubkeyHex: String? get() = wallet?.sqisignPubkeyHex
 
-    /** Federation ids currently joined, for `#u` tip subscriptions and `scruple_mints` publishing. */
+    /** Federation ids currently joined, for `#u` tip subscriptions and `kind:10022` `mint` tags. */
     val joinedFedIds: List<String>
         get() = (wallet?.state?.value ?: _snapshot.value)?.federations?.map { it.federationId } ?: emptyList()
 
     /**
-     * Joined federations formatted for `kind:0`'s `scruple_mints` array. Reads directly from the
+     * Joined federations formatted for `kind:10022` `mint` tags. Reads directly from the
      * SDK's `StateFlow.value` when attached so callers right after [openOrCreate] or
      * [joinFederation] never observe a stale pre-join [_snapshot].
      */
@@ -181,6 +182,18 @@ class ScrupleRepository(
                 com.scroop.app.nostr.ScrupleMintEntry(fed.federationId, url)
             }
         } ?: emptyList()
+
+    /** Federation `swap_fee_grains` for a joined federation, or null if not joined / unknown. */
+    fun swapFeeGrains(federationId: String): Long? =
+        (wallet?.state?.value ?: _snapshot.value)?.federations
+            ?.firstOrNull { it.federationId.equals(federationId, ignoreCase = true) }
+            ?.info?.swapFee?.value
+
+    /** Spendable unspent balance in grains on a specific joined federation. */
+    fun balanceForFederation(federationId: String): Long =
+        (wallet?.state?.value ?: _snapshot.value)?.balances
+            ?.firstOrNull { it.federationId.equals(federationId, ignoreCase = true) }
+            ?.unspent?.value ?: 0L
 
     val balance: Grains? get() = (wallet?.state?.value ?: _snapshot.value)?.totalUnspent
 
@@ -567,7 +580,7 @@ class ScrupleRepository(
         prefs.edit().putBoolean("seed_backup_acked", acked).apply()
     }
 
-    /** Last `(scruple_pk, scruple_mints)` signature confirmed published to at least one relay. */
+    /** Last `kind:10022` configuration signature confirmed published to at least one relay. */
     fun getLastPublishedProfileSignature(): String? = prefs.getString("published_profile_sig", null)
 
     fun setLastPublishedProfileSignature(sig: String) {
@@ -582,7 +595,8 @@ class ScrupleRepository(
 
     private fun walletName(): String {
         val pub = prefsName.removePrefix(PREFS_BASE)
-        return if (pub.isBlank() || pub == prefsName) "default" else pub
+        val base = if (pub.isBlank() || pub == prefsName) "default" else pub
+        return "mainnet_$base"
     }
 
     /**

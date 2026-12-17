@@ -13,7 +13,8 @@ const checks = [
   // Wallet mode + repository
   ["SCRUPLE wallet mode exists", src("repo/WalletModeRepository.kt"), /SCRUPLE/],
   ["ScrupleRepository wraps the SDK", src("repo/scruple/ScrupleRepository.kt"), /class ScrupleRepository/],
-  ["default federation shipped", src("repo/scruple/ScrupleRepository.kt"), /testmint\.scruple\.money/],
+  ["default mainnet federation shipped", src("repo/scruple/ScrupleRepository.kt"), /scruple\.grownostr\.org/],
+  ["mainnet network configured", src("repo/scruple/ScrupleRepository.kt"), /ScrupleNetwork\.MAINNET/],
 
   // Kind:10022 tip configuration discovery
   ["kind:10022 config codec", src("nostr/NipScrupleTips.kt"), /const val KIND_CONFIG = 10022/],
@@ -36,14 +37,13 @@ const checks = [
   // ViewModel + UI wiring
   ["FeedViewModel constructs scruple deps", src("viewmodel/FeedViewModel.kt"), /ScrupleTipReceiver\(/],
   ["FeedViewModel exposes ScrupleTipManager", src("viewmodel/FeedViewModel.kt"), /ScrupleTipManager\(/],
-  ["WalletViewModel handles SCRUPLE mode", src("viewmodel/WalletViewModel.kt"), /WalletMode\.SCRUPLE ->/],
+  ["WalletViewModel supports SCRUPLE wallet tab", src("viewmodel/WalletViewModel.kt"), /WalletTab\.SCRUPLE/],
   ["WalletScreen branches to Scruple screen", src("ui/screen/WalletScreen.kt"), /ScrupleWalletScreen\(/],
-  ["mode picker offers Scruple", src("ui/screen/WalletScreen.kt"), /onSelectScruple/],
+  ["WalletScreen switcher offers Scruple tab", src("ui/screen/WalletScreen.kt"), /onSelectTab\(WalletTab\.SCRUPLE\)/],
   ["Scruple wallet screen exists", src("ui/screen/ScrupleWalletScreen.kt"), /fun ScrupleWalletScreen/],
-  ["ZapDialog swaps to tip mode on scruple_pk", src("ui/component/ZapDialog.kt"), /recipientScruplePk != null/],
+  ["ZapDialog swaps to tip mode on Scruple tip config", src("ui/component/ZapDialog.kt"), /supportsScrupleTips == true/],
   ["tip sheet composer exists", src("ui/component/ScrupleTipSheet.kt"), /fun ScrupleTipSheet/],
-  ["wheat animation component", src("ui/component/WheatTipAnimation.kt"), /fun WheatTipAnimation/],
-  ["Navigation plays wheat animation", src("Navigation.kt"), /WheatTipAnimation\(/],
+  ["Scruple burst animation component", src("ui/component/ScrupleTipAnimation.kt"), /fun ScrupleBurstEffect/],
   ["Navigation provides tip UI handle", src("Navigation.kt"), /LocalScrupleTipUi provides/],
   ["Navigation reacts to claimed tips", src("Navigation.kt"), /scrupleTipReceiver\.claimed/],
 ];

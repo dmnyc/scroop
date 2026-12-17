@@ -992,20 +992,30 @@ class StartupCoordinator(
         val notifReqMsg = ClientMessage.req("notif", notifFilter)
         relayPool.sendToReadRelays(notifReqMsg)
 
-        // Scruple Tips (kind:9322) addressed to us. Subscribe on both our read relays AND
-        // public indexers (damus, primal, nos.lol, coracle, nos.social) so tips arrive even
-        // when the sender didn't know our inbox relays. EventRouter feeds both NotificationRepo
-        // and ScrupleTipReceiver.
+        // Scruple Tips (kind:9322) addressed to us. Per Appendix F of the Scruple Tips NIP,
+        // query relays advertised in our kind:10022 config (falling back to NIP-65 read relays)
+        // plus public indexers so tips arrive even when the sender didn't know our inbox relays.
+        val tipConfig = eventRepo.getScrupleTipConfig(myPubkey)
         val tipFilter = Filter(
             kinds = listOf(NipScrupleTips.KIND),
             pTags = listOf(myPubkey),
+            uTags = tipConfig?.mints?.map { it.fedId }?.takeIf { it.isNotEmpty() },
             limit = 100
         )
         val tipReqMsg = ClientMessage.req("tips", tipFilter)
+        val configuredTipRelays = tipConfig?.relays.orEmpty()
+        val queriedTipRelays = mutableSetOf<String>()
+        if (configuredTipRelays.isNotEmpty()) {
+            for (url in configuredTipRelays) {
+                relayPool.sendToRelayOrEphemeral(url, tipReqMsg, skipBadCheck = true)
+                queriedTipRelays.add(url)
+            }
+        }
         relayPool.sendToReadRelays(tipReqMsg)
         val readUrls = relayPool.getReadRelayUrls().toSet()
+        queriedTipRelays.addAll(readUrls)
         for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            if (url !in readUrls) {
+            if (url !in queriedTipRelays) {
                 relayPool.sendToRelayOrEphemeral(url, tipReqMsg, skipBadCheck = true)
             }
         }

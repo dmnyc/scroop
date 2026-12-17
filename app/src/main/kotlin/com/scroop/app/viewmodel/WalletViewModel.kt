@@ -996,7 +996,7 @@ class WalletViewModel(
 
     /**
      * Create (or open) the account's Scruple wallet without disturbing any connected
-     * Bitcoin wallet. Zero-config: auto-joins the default testnet federation, and the
+     * Bitcoin wallet. Zero-config: auto-joins the default mainnet federation, and the
      * fresh mnemonic is surfaced once via [scrupleBackupMnemonic] for the backup prompt.
      */
     fun createScrupleWallet() {
@@ -1032,7 +1032,7 @@ class WalletViewModel(
         scrupleRepo?.setSeedBackupAcknowledged(true)
     }
 
-    /** Re-advertises `scruple_pk` + `scruple_mints` on `kind:0` (e.g. after joining a federation). */
+    /** Re-advertises the user's Scruple Tip configuration via `kind:10022` (e.g. after joining a federation). */
     fun republishScrupleProfile() {
         val repo = scrupleRepo ?: return
         accountScope.launch {
@@ -1242,22 +1242,33 @@ class WalletViewModel(
     }
 
     /**
-     * Re-run the `tips` REQ after the wallet opens: relays replay recent kind:9322 events,
-     * so tips that arrived while the wallet was closed get claimed now.
+     * Re-run the `tips` REQ after the wallet opens: queries our `kind:10022` tip relays
+     * (falling back to NIP-65 read relays) + indexers filtering by `#p` and joined `#u`
+     * federation IDs per Appendix F so tips that arrived while closed get claimed now.
      */
     private fun rescanScrupleTips() {
         val me = keyRepo.getPubkeyHex() ?: return
+        val tipConfig = eventRepo.getScrupleTipConfig(me)
+        val acceptedFeds = scrupleRepo?.joinedFedIds?.takeIf { it.isNotEmpty() }
+            ?: tipConfig?.mints?.map { it.fedId }?.takeIf { it.isNotEmpty() }
         val filter = com.scroop.app.nostr.Filter(
             kinds = listOf(com.scroop.app.nostr.NipScrupleTips.KIND),
             pTags = listOf(me),
+            uTags = acceptedFeds,
             since = System.currentTimeMillis() / 1000 - 30L * 24 * 3600,
             limit = 100
         )
         val reqMsg = com.scroop.app.nostr.ClientMessage.req("tips", filter)
+        val configuredTipRelays = tipConfig?.relays.orEmpty()
+        val queriedRelays = mutableSetOf<String>()
+        for (url in configuredTipRelays) {
+            relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
+            queriedRelays.add(url)
+        }
         relayPool.sendToReadRelays(reqMsg)
-        val readUrls = relayPool.getReadRelayUrls().toSet()
+        queriedRelays.addAll(relayPool.getReadRelayUrls())
         for (url in RelayConfig.DEFAULT_INDEXER_RELAYS) {
-            if (url !in readUrls) {
+            if (url !in queriedRelays) {
                 relayPool.sendToRelayOrEphemeral(url, reqMsg, skipBadCheck = true)
             }
         }

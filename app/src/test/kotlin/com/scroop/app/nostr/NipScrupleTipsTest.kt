@@ -47,7 +47,7 @@ class NipScrupleTipsTest {
     )
 
     private fun tokenInfo(notes: List<TokenNoteInfo>, fed: String = fedId) = TokenInfo(
-        version = 4, suiteId = 0, federationId = fed, gatewayUrl = "https://testmint.scruple.money",
+        version = 4, suiteId = 0, federationId = fed, gatewayUrl = "https://scruple.grownostr.org",
         memo = "", totalAmount = Grains.of(notes.sumOf { it.amount.value }),
         noteCount = notes.size, notes = notes
     )
@@ -56,7 +56,7 @@ class NipScrupleTipsTest {
     fun `buildTags emits scash p u amount and lowercases ids`() {
         val tags = NipScrupleTips.buildTags(
             token = " scashA1abc ", recipientPubkey = recipient.uppercase(),
-            fedId = fedId.uppercase(), fedUrl = "https://testmint.scruple.money/",
+            fedId = fedId.uppercase(), fedUrl = "https://scruple.grownostr.org/",
             amountGrains = 100_000_000L, targetEventId = "e".repeat(64).uppercase(),
             targetRelayHint = "wss://relay.damus.io", targetKind = 1
         )
@@ -64,7 +64,7 @@ class NipScrupleTipsTest {
         assertEquals(recipient, tags.first { it[0] == "p" }[1])
         val u = tags.first { it[0] == "u" }
         assertEquals(fedId, u[1])
-        assertEquals("https://testmint.scruple.money", u[2])
+        assertEquals("https://scruple.grownostr.org", u[2])
         assertEquals("100000000", tags.first { it[0] == "amount" }[1])
         val e = tags.first { it[0] == "e" }
         assertEquals("e".repeat(64), e[1])
@@ -389,6 +389,112 @@ class NipScrupleTipsTest {
                 contextVerifier = { _, ctx, s -> ctx == "99".repeat(32) && s == salt },
                 blake3Fn = fakeBlake3
             )
+        )
+    }
+
+    @Test
+    fun `collectVerifiedTip ignores locktime notes and prefers salt-attributed event on cm collision`() {
+        val cm = "55".repeat(32)
+        val cmLock = "66".repeat(32)
+        val salt = "cd".repeat(32)
+        val targetId = "e".repeat(64)
+        val config = NipScrupleTips.ScrupleTipConfig(
+            pubkey = scruplePk,
+            mints = listOf(ScrupleMintEntry(fedId, "https://scruple.grownostr.org")),
+            relays = listOf("wss://relay.damus.io"),
+            updatedAt = 1_800_000_000L
+        )
+        val noteWithLocktime = tokenInfo(
+            listOf(
+                p2pkNote(0, 1, 500L, locktime = 0L, commitmentHex = cm),
+                p2pkNote(0, 2, 9_000L, locktime = 1_900_000_000L, commitmentHex = cmLock)
+            )
+        )
+        val unattributedEvent = event(
+            NipScrupleTips.buildTags("scashA1copy", recipient, fedId, null, 500L, targetEventId = targetId)
+        ).copy(id = "1".repeat(64), pubkey = "2".repeat(64))
+        val attributedEvent = event(
+            NipScrupleTips.buildTags("scashA1real", recipient, fedId, null, 500L, targetEventId = targetId, salt = salt)
+        ).copy(id = "3".repeat(64), pubkey = sender)
+
+        val unattributedTip = NipScrupleTips.parse(unattributedEvent)!!
+        val attributedTip = NipScrupleTips.parse(attributedEvent)!!
+        val counted = mutableMapOf<String, NipScrupleTips.CountedNoteRecord>()
+        val fakeBlake3: (ByteArray) -> String = { "aa".repeat(32) }
+
+        // Validates directly against kind:10022 config even when kind:0 ProfileData is null,
+        // and excludes the refundable locktime > 0 note (9,000 grains).
+        val first = NipScrupleTips.collectVerifiedTip(
+            tip = unattributedTip,
+            info = noteWithLocktime,
+            recipientConfig = config,
+            recipientProfile = null,
+            countedNotesByCm = counted,
+            contextVerifier = { _, _, _ -> true },
+            blake3Fn = fakeBlake3
+        )
+        assertEquals(500L, first.addedGrains)
+        assertEquals(500L, first.displayGrains)
+        assertTrue(first.supersededEventIds.isEmpty())
+
+        // Real sender's salt-attributed event arrives later with the same cm:
+        // does not double-count grains, supersedes the unattributed copy, and takes credit.
+        val second = NipScrupleTips.collectVerifiedTip(
+            tip = attributedTip,
+            info = noteWithLocktime,
+            recipientConfig = config,
+            recipientProfile = null,
+            countedNotesByCm = counted,
+            contextVerifier = { _, ctx, s -> ctx == "aa".repeat(32) && s == salt },
+            blake3Fn = fakeBlake3
+        )
+        assertEquals(0L, second.addedGrains)
+        assertEquals(500L, second.displayGrains)
+        assertEquals(setOf(unattributedEvent.id), second.supersededEventIds)
+
+        // Another unattributed copy arriving after the attributed event is ignored.
+        val third = NipScrupleTips.collectVerifiedTip(
+            tip = unattributedTip.copy(eventId = "4".repeat(64)),
+            info = noteWithLocktime,
+            recipientConfig = config,
+            recipientProfile = null,
+            countedNotesByCm = counted,
+            contextVerifier = { _, _, _ -> true },
+            blake3Fn = fakeBlake3
+        )
+        assertEquals(0L, third.addedGrains)
+        assertEquals(0L, third.displayGrains)
+        assertTrue(third.supersededEventIds.isEmpty())
+    }
+
+    @Test
+    fun `parseConfig accepts onion gateway urls with ports and rejects clearnet http`() {
+        val onionMint = listOf("mint", fedId, "http://scruplemint1234567890.onion:3338/")
+        val badClearnetMint = listOf("mint", "f".repeat(64), "http://insecure.example.com")
+        val cfgEvent = NostrEvent(
+            id = "9".repeat(64),
+            pubkey = recipient,
+            created_at = 1_800_000_000L,
+            kind = NipScrupleTips.KIND_CONFIG,
+            tags = listOf(listOf("pubkey", scruplePk), onionMint, badClearnetMint),
+            content = "",
+            sig = "s"
+        )
+        val parsed = NipScrupleTips.parseConfig(cfgEvent)
+        assertNotNull(parsed)
+        assertEquals(1, parsed!!.mints.size)
+        assertEquals("http://scruplemint1234567890.onion:3338", parsed.mints[0].url)
+    }
+
+    @Test
+    fun `ScrupleRepository defaults to mainnet and scruple grownostr mint`() {
+        assertEquals(
+            money.scruple.ecash.ScrupleNetwork.MAINNET,
+            com.scroop.app.repo.scruple.ScrupleRepository.NETWORK
+        )
+        assertEquals(
+            "https://scruple.grownostr.org",
+            com.scroop.app.repo.scruple.ScrupleRepository.DEFAULT_FEDERATION_URL
         )
     }
 }

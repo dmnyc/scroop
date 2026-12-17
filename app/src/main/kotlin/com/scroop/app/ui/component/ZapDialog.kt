@@ -177,24 +177,35 @@ fun ZapDialog(
         PaymentTargetSheet(target = target) { selectedTarget = null }
     }
 
-    // Scruple Tips take over whenever the recipient advertises `scruple_pk` + `scruple_mints`
-    // and the app provides the tip manager (Navigation root): eCash tips replace Lightning
-    // zaps for that recipient. Everyone else keeps the zap flow below.
-    // Refresh kind:0 on demand from the recipient's write relays + public indexers when the
-    // cached profile doesn't yet advertise Scruple tips, so stale pre-wallet caches upgrade
-    // automatically without needing to visit their profile first.
+    // Scruple Tips take over whenever the recipient advertises a valid kind:10022 Scruple Tip
+    // configuration (or legacy kind:0 fallback) and the app provides the tip manager (Navigation
+    // root): eCash tips replace Lightning zaps for that recipient. Everyone else keeps the zap
+    // flow below.
+    // Refresh kind:0 + kind:10022 on demand from the recipient's write relays + public indexers
+    // (throttled in FeedViewModel.refreshProfile) so stale pre-wallet or legacy testnet caches
+    // upgrade automatically without needing to visit their profile first.
     val scrupleTipUi = LocalScrupleTipUi.current
     val lookedUpProfile = recipientPubkey?.let { profileLookup(it) }
     var refreshedProfile by remember(recipientPubkey) { mutableStateOf(lookedUpProfile) }
     if (lookedUpProfile != null &&
-        (refreshedProfile == null || lookedUpProfile.updatedAt > refreshedProfile!!.updatedAt)
+        (
+            refreshedProfile == null ||
+                lookedUpProfile.updatedAt > refreshedProfile!!.updatedAt ||
+                (
+                    lookedUpProfile.updatedAt >= refreshedProfile!!.updatedAt &&
+                        (
+                            lookedUpProfile.scruplePk != refreshedProfile!!.scruplePk ||
+                                lookedUpProfile.scrupleMints != refreshedProfile!!.scrupleMints ||
+                                lookedUpProfile.scrupleRelays != refreshedProfile!!.scrupleRelays
+                        )
+                )
+        )
     ) {
         refreshedProfile = lookedUpProfile
     }
     LaunchedEffect(recipientPubkey, scrupleTipUi) {
         val pk = recipientPubkey ?: return@LaunchedEffect
         val refresher = scrupleTipUi?.refreshProfile ?: return@LaunchedEffect
-        if (refreshedProfile?.supportsScrupleTips == true) return@LaunchedEffect
         val fresh = refresher(pk)
         if (fresh != null) {
             refreshedProfile = fresh

@@ -104,7 +104,7 @@ object NipScrupleTips {
                 val fedId = tag[1].trim().lowercase()
                 if (fedId.length != 64 || !fedId.isHex()) return@mapNotNull null
                 val url = tag[2].trim().trimEnd('/')
-                if (url.isEmpty() || !(url.startsWith("https://") || url.endsWith(".onion"))) {
+                if (!isValidMintUrl(url)) {
                     return@mapNotNull null
                 }
                 ScrupleMintEntry(fedId, url)
@@ -431,6 +431,106 @@ object NipScrupleTips {
     fun claimKeys(fedId: String, info: TokenInfo): List<String> =
         info.notes.map { claimKey(fedId, it) }
 
+    /** Per-note observer deduplication state for NIP-XX Appendix E step 6. */
+    data class CountedNoteRecord(
+        val eventId: String,
+        val attributed: Boolean
+    )
+
+    /** Result of validating and deduplicating a `kind:9322` tip for observer display. */
+    data class VerifiedTipAggregation(
+        /** Newly counted grains to add to the target's total (never double-counts an existing `cm`). */
+        val addedGrains: Long,
+        /** Grains attributable to this tip event (includes grains upgraded from unattributed -> salt-verified). */
+        val displayGrains: Long,
+        /** Prior unattributed event IDs superseded because this salt-attributed event proved ownership of the same `cm`. */
+        val supersededEventIds: Set<String> = emptySet()
+    )
+
+    /**
+     * Validates a decoded [info] for observer note-total aggregation per NIP-XX Appendix E:
+     * - Enforces federation match, P2PK locks, `kind:10022` (or legacy `kind:0`) recipient keys & mints,
+     *   and `salt` context binding when present.
+     * - Ignores refundable notes with `locktime > 0` (Appendix E step 5).
+     * - Deduplicates notes by commitment `cm` (Appendix E step 6), and when a verified `salt`-attributed
+     *   event arrives for a `cm` previously recorded only by an unattributed event, transfers attribution
+     *   to the attributed event without double-counting grains.
+     */
+    fun collectVerifiedTip(
+        tip: ScrupleTip,
+        info: TokenInfo,
+        recipientConfig: ScrupleTipConfig?,
+        recipientProfile: ProfileData?,
+        countedNotesByCm: MutableMap<String, CountedNoteRecord>,
+        contextVerifier: ((token: String, contextHashHex: String, saltHex: String) -> Boolean)? = null,
+        blake3Fn: (ByteArray) -> String = ScrupleToken::blake3Hex
+    ): VerifiedTipAggregation {
+        val empty = VerifiedTipAggregation(addedGrains = 0L, displayGrains = 0L)
+        if (info.federationId.lowercase() != tip.fedId || info.notes.isEmpty()) return empty
+        if (info.notes.any { it.lock !is TokenLockInfo.P2pk }) return empty
+        if (tip.salt != null && !verifyTipAttribution(tip, contextVerifier, blake3Fn)) return empty
+
+        val validPks: Set<String>?
+        val acceptedFeds: Set<String>?
+        when {
+            recipientConfig != null && recipientConfig.isValid -> {
+                validPks = recipientConfig.allPubkeys
+                acceptedFeds = recipientConfig.mints.map { it.fedId.lowercase() }.toSet()
+            }
+            recipientProfile != null && recipientProfile.supportsScrupleTips -> {
+                validPks = recipientProfile.allScruplePks
+                acceptedFeds = recipientProfile.scrupleMints.map { it.fedId.lowercase() }.toSet()
+            }
+            else -> {
+                validPks = null
+                acceptedFeds = null
+            }
+        }
+        if (validPks != null && acceptedFeds != null) {
+            validateForRecipient(
+                tip = tip,
+                info = info,
+                recipientValidPks = validPks,
+                acceptedFedIds = acceptedFeds,
+                contextVerifier = contextVerifier,
+                blake3Fn = blake3Fn
+            ) ?: return empty
+        }
+
+        val isAttributed = tip.salt != null
+        var addedGrains = 0L
+        var displayGrains = 0L
+        val superseded = mutableSetOf<String>()
+        for (note in info.notes) {
+            val lock = note.lock as? TokenLockInfo.P2pk ?: continue
+            // Appendix E step 5: ignore refundable notes with locktime > 0 in observer tallies.
+            if (lock.locktime != 0L) continue
+            val key = noteKey(tip.fedId, note)
+            val existing = countedNotesByCm[key]
+            when {
+                existing == null -> {
+                    countedNotesByCm[key] = CountedNoteRecord(tip.eventId, attributed = isAttributed)
+                    addedGrains += note.amount.value
+                    displayGrains += note.amount.value
+                }
+                !existing.attributed && isAttributed -> {
+                    // Appendix E step 6: prefer the salt-attributed event on cm collision
+                    // without double-counting the note's grains.
+                    countedNotesByCm[key] = CountedNoteRecord(tip.eventId, attributed = true)
+                    displayGrains += note.amount.value
+                    if (existing.eventId != tip.eventId) {
+                        superseded.add(existing.eventId)
+                    }
+                }
+            }
+        }
+        return VerifiedTipAggregation(
+            addedGrains = addedGrains,
+            displayGrains = displayGrains,
+            supersededEventIds = superseded
+        )
+    }
+
     /**
      * Validates a decoded [info] for note-total aggregation and returns the sum of grains
      * from notes not already present in [countedNoteKeys] (mutating [countedNoteKeys] with
@@ -445,28 +545,18 @@ object NipScrupleTips {
         contextVerifier: ((token: String, contextHashHex: String, saltHex: String) -> Boolean)? = null,
         blake3Fn: (ByteArray) -> String = ScrupleToken::blake3Hex
     ): Long {
-        if (info.federationId.lowercase() != tip.fedId || info.notes.isEmpty()) return 0L
-        if (info.notes.any { it.lock !is TokenLockInfo.P2pk }) return 0L
-        if (tip.salt != null && !verifyTipAttribution(tip, contextVerifier, blake3Fn)) return 0L
-        if (recipientProfile != null && recipientProfile.supportsScrupleTips) {
-            val acceptedFeds = recipientProfile.scrupleMints.map { it.fedId }.toSet()
-            validateForRecipient(
-                tip = tip,
-                info = info,
-                recipientValidPks = recipientProfile.allScruplePks,
-                acceptedFedIds = acceptedFeds,
-                contextVerifier = contextVerifier,
-                blake3Fn = blake3Fn
-            ) ?: return 0L
-        }
-        var grains = 0L
-        for (note in info.notes) {
-            val key = noteKey(tip.fedId, note)
-            if (countedNoteKeys.add(key)) {
-                grains += note.amount.value
-            }
-        }
-        return grains
+        val mapView = countedNoteKeys.associateWith { CountedNoteRecord(eventId = "", attributed = true) }.toMutableMap()
+        val result = collectVerifiedTip(
+            tip = tip,
+            info = info,
+            recipientConfig = null,
+            recipientProfile = recipientProfile,
+            countedNotesByCm = mapView,
+            contextVerifier = contextVerifier,
+            blake3Fn = blake3Fn
+        )
+        countedNoteKeys.addAll(mapView.keys)
+        return result.addedGrains
     }
 
     /** True when [tip] targets [eventId] via its `e` tag or the addressable coordinate [aTag]. */
@@ -491,6 +581,14 @@ object NipScrupleTips {
         out.write((value ushr 8) and 0xFF)
         out.write((value ushr 16) and 0xFF)
         out.write((value ushr 24) and 0xFF)
+    }
+
+    private fun isValidMintUrl(url: String): Boolean {
+        if (url.isEmpty()) return false
+        if (url.startsWith("https://")) return true
+        if (url.endsWith(".onion")) return true
+        val host = url.removePrefix("http://").substringBefore('/').substringBefore(':')
+        return host.endsWith(".onion") && host.length > ".onion".length
     }
 
     private fun String.isHex(): Boolean = all { it in '0'..'9' || it in 'a'..'f' }

@@ -218,7 +218,7 @@ class UserProfileViewModel(app: Application) : AndroidViewModel(app) {
         outboxRouter?.requestMissingRelayLists(listOf(pubkey))
 
         // Request fresh profile, posts, follow list, and relay list
-        val profileFilter = Filter(kinds = listOf(0, NipScrupleTips.KIND_CONFIG), authors = listOf(pubkey), limit = 2)
+        val profileFilter = Filter(kinds = listOf(0, NipScrupleTips.KIND_CONFIG), authors = listOf(pubkey), limit = 4)
         val postsFilter = Filter(kinds = listOf(1, Nip22.KIND_COMMENT, 5, 6, 1068, 6969, 30023, 20, 21, 22), authors = listOf(pubkey), limit = 50)
         // Gallery posts can be old and curated — fetch separately with no since filter, higher limit
         val galleryFilter = Filter(kinds = listOf(20, 21, 22), authors = listOf(pubkey), limit = 100)

@@ -22,7 +22,7 @@ enum class ScrupleTxKind {
     /** eCash melted out to a Scruple L1 address (Withdraw screen). */
     WITHDRAW,
 
-    /** Scruple Tip (kind:9322) sent to someone's `scruple_pk`. */
+    /** Scruple Tip (kind:9322) sent to someone's `kind:10022` SQIsign key. */
     TIP_SENT,
 
     /** Scruple Tip auto-claimed from the relay feed. */
@@ -57,7 +57,7 @@ class ScrupleTxHistory(private val context: Context) {
 
     companion object {
         const val MAX_ENTRIES = 200
-        private const val PREFS_BASE = "wisp_scruple_tx_"
+        private const val PREFS_BASE = "wisp_scruple_mainnet_tx_"
         private const val KEY = "tx_history_v1"
         private val json = Json { ignoreUnknownKeys = true }
     }
