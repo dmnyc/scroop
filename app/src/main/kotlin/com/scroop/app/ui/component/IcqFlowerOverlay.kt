@@ -1,15 +1,12 @@
 package com.scroop.app.ui.component
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.SoundPool
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,11 +36,6 @@ fun IcqFlowerBurstEffect(
     soundEnabled: Boolean = true
 ) {
     val context = LocalContext.current
-    val replySound = remember { ReplySound(context) }
-
-    DisposableEffect(Unit) {
-        onDispose { replySound.release() }
-    }
 
     var petalCount by remember { mutableStateOf(8) }
     val progress = remember { Animatable(0f) }
@@ -57,7 +49,7 @@ fun IcqFlowerBurstEffect(
         if (!isActive) return@LaunchedEffect
 
         petalCount = (6..8).random()
-        if (soundEnabled) replySound.play()
+        if (soundEnabled) SharedSoundEffects.play(context, "icq_reply", 0.4f)
 
         progress.snapTo(0f)
         rotation.snapTo(0f)
@@ -205,40 +197,13 @@ private fun DrawScope.drawPetal(
 }
 
 class ReplySound(context: Context) {
-    private var pool: SoundPool? = null
-    private var soundId: Int = 0
-    @Volatile private var loaded = false
-
-    init {
-        val resId = context.resources.getIdentifier("icq_reply", "raw", context.packageName)
-        if (resId != 0) {
-            try {
-                val p = SoundPool.Builder()
-                    .setMaxStreams(2)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_GAME)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
-                    .build()
-                p.setOnLoadCompleteListener { _, _, status ->
-                    if (status == 0) loaded = true
-                }
-                soundId = p.load(context, resId, 1)
-                pool = p
-            } catch (_: Exception) { }
-        }
-    }
+    private val appContext = context.applicationContext ?: context
 
     fun play() {
-        if (loaded) {
-            pool?.play(soundId, 0.4f, 0.4f, 1, 0, 1f)
-        }
+        SharedSoundEffects.play(appContext, "icq_reply", 0.4f)
     }
 
     fun release() {
-        pool?.release()
-        pool = null
+        // Shared across the process via SharedSoundEffects.
     }
 }

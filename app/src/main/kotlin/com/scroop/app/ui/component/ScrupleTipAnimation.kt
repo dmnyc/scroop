@@ -11,7 +11,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -117,11 +116,6 @@ fun ScrupleBurstEffect(
     soundEnabled: Boolean = true
 ) {
     val context = LocalContext.current
-    val chimeSound = remember { NotifBlipSound(context) }
-
-    DisposableEffect(Unit) {
-        onDispose { chimeSound.release() }
-    }
 
     var symbols by remember { mutableStateOf<List<ScrupleParticle>>(emptyList()) }
     var sparks by remember { mutableStateOf<List<ScrupleSpark>>(emptyList()) }
@@ -135,7 +129,7 @@ fun ScrupleBurstEffect(
         val rng = Random(System.nanoTime())
         symbols = generateScrupleParticles(rng)
         sparks = generateScrupleSparks(rng)
-        if (soundEnabled) chimeSound.play()
+        if (soundEnabled) SharedSoundEffects.play(context, "notif_blip", 0.2f)
 
         progress.snapTo(0f)
         progress.animateTo(1f, animationSpec = tween(1100, easing = FastOutSlowInEasing))

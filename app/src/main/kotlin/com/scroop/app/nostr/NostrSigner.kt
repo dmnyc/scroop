@@ -99,25 +99,15 @@ class RemoteSigner(
         val uri = Uri.parse("content://${signerPackage}.SIGN_EVENT")
         val projection = arrayOf(eventJson, "", npub)
         android.util.Log.d("RemoteSigner", "tryContentResolverSign: uri=$uri, npub=$npub, kind=${unsigned.kind}")
-        val cursor = contentResolver.query(uri, projection, null, null, null)
-            ?: return@withContext null // no cursor → need intent fallback
+        val cursor = try {
+            contentResolver.query(uri, projection, null, null, null)
+        } catch (e: Exception) {
+            android.util.Log.w("RemoteSigner", "tryContentResolverSign query failed: ${e.message}")
+            null
+        } ?: return@withContext null // no cursor → need intent fallback
 
         cursor.use {
-            if (!it.moveToFirst()) return@withContext null
-            if (it.getColumnIndex("rejected") >= 0) throw SignerRejectedException("Signer rejected SIGN_EVENT kind=${unsigned.kind}")
-
-            val eventIdx = it.getColumnIndex("event")
-            if (eventIdx >= 0) {
-                val signedJson = it.getString(eventIdx)
-                if (!signedJson.isNullOrBlank()) {
-                    return@withContext NostrEvent.fromJson(signedJson)
-                }
-            }
-
-            val sig = it.getString(it.getColumnIndex("signature"))
-                ?: it.getString(it.getColumnIndex("result"))
-                ?: return@withContext null
-            return@withContext unsigned.withSignature(sig)
+            return@withContext parseSignEventCursor(it, unsigned)
         }
     }
 
@@ -129,20 +119,15 @@ class RemoteSigner(
         val uri = Uri.parse("content://${signerPackage}.$method")
         val projection = arrayOf(data, peerPubkey, npub)
         android.util.Log.d("RemoteSigner", "tryContentResolver: uri=$uri, method=$method")
-        val cursor = contentResolver.query(uri, projection, null, null, null)
-            ?: return@withContext null
+        val cursor = try {
+            contentResolver.query(uri, projection, null, null, null)
+        } catch (e: Exception) {
+            android.util.Log.w("RemoteSigner", "tryContentResolver($method) query failed: ${e.message}")
+            null
+        } ?: return@withContext null
 
         cursor.use {
-            if (!it.moveToFirst()) return@withContext null
-            if (it.getColumnIndex("rejected") >= 0) throw SignerRejectedException("Signer rejected $method")
-
-            val resIdx = it.getColumnIndex("result")
-            if (resIdx >= 0) return@withContext it.getString(resIdx)
-
-            val sigIdx = it.getColumnIndex("signature")
-            if (sigIdx >= 0) return@withContext it.getString(sigIdx)
-
-            return@withContext it.getString(0)
+            return@withContext parseMethodCursor(it, method)
         }
     }
 
@@ -204,6 +189,49 @@ class RemoteSigner(
             extras()
         }
     }
+}
+
+internal fun parseSignEventCursor(
+    cursor: android.database.Cursor,
+    unsigned: NostrEvent
+): NostrEvent? {
+    if (!cursor.moveToFirst()) return null
+    if (cursor.getColumnIndex("rejected") >= 0) {
+        throw SignerRejectedException("Signer rejected SIGN_EVENT kind=${unsigned.kind}")
+    }
+
+    val eventIdx = cursor.getColumnIndex("event")
+    if (eventIdx >= 0) {
+        val signedJson = cursor.getString(eventIdx)
+        if (!signedJson.isNullOrBlank()) {
+            return NostrEvent.fromJson(signedJson)
+        }
+    }
+
+    val sigIdx = cursor.getColumnIndex("signature")
+    val resIdx = cursor.getColumnIndex("result")
+    val sig = (if (sigIdx >= 0) cursor.getString(sigIdx) else null)
+        ?: (if (resIdx >= 0) cursor.getString(resIdx) else null)
+        ?: return null
+    return unsigned.withSignature(sig)
+}
+
+internal fun parseMethodCursor(
+    cursor: android.database.Cursor,
+    method: String
+): String? {
+    if (!cursor.moveToFirst()) return null
+    if (cursor.getColumnIndex("rejected") >= 0) {
+        throw SignerRejectedException("Signer rejected $method")
+    }
+
+    val resIdx = cursor.getColumnIndex("result")
+    if (resIdx >= 0) return cursor.getString(resIdx)
+
+    val sigIdx = cursor.getColumnIndex("signature")
+    if (sigIdx >= 0) return cursor.getString(sigIdx)
+
+    return if (cursor.columnCount > 0) cursor.getString(0) else null
 }
 
 /**

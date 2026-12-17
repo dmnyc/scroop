@@ -14,6 +14,7 @@ import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.scruple.ScrupleRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -101,7 +102,7 @@ class ScrupleTipManager(
             return
         }
         val inFlightKey = eventId ?: aTag ?: recipientPubkey
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             inFlightTracker.acquire(inFlightKey)
             try {
                 val fed = pickFederation(mints, amountGrains)
@@ -178,6 +179,9 @@ class ScrupleTipManager(
             } catch (e: Exception) {
                 Log.e("ScrupleTips", "Tip failed", e)
                 _tipError.tryEmit(e.message ?: "Tip failed")
+            } catch (e: LinkageError) {
+                Log.e("ScrupleTips", "Tip failed (native linkage)", e)
+                _tipError.tryEmit("Scruple native library error: ${e.message ?: e::class.simpleName}")
             } finally {
                 inFlightTracker.release(inFlightKey)
             }
