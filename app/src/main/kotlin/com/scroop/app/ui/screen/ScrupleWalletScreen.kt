@@ -1111,7 +1111,7 @@ private fun ScrupleReceiveContent(repo: ScrupleRepository, onDone: () -> Unit) {
     )
     Spacer(Modifier.height(4.dp))
     Text(
-        "People who know this key can tip you directly (published on your profile as `scruple_pk`).",
+        "People who know this key can tip you directly (published via your kind:10022 Scruple Tip configuration).",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
@@ -1549,7 +1549,7 @@ private fun ScrupleFederationsContent(
     val balances = snapshot?.balances ?: emptyList()
     if (balances.isEmpty()) {
         Text(
-            "No federations yet. Join one below — Scroop ships with the public testnet mint.",
+            "No federations yet. Join one below — Scroop ships with the mainnet mint (scruple.grownostr.org).",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -1593,6 +1593,7 @@ private fun ScrupleFederationsContent(
         value = url,
         onValueChange = { url = it.trim() },
         label = { Text("Guardian gateway URL") },
+        placeholder = { Text(ScrupleRepository.DEFAULT_FEDERATION_URL) },
         singleLine = true,
         modifier = Modifier.fillMaxWidth()
     )

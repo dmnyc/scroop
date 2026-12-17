@@ -204,7 +204,8 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     private val scrupleTipGrains = LruCache<String, Long>(15000)
     private val scrupleTipDetails = LruCache<String, MutableList<ScrupleTipDetail>>(15000)
     private val countedScrupleTipIds = LruCache<String, MutableSet<String>>(15000)
-    private val countedScrupleTipNoteKeys = LruCache<String, MutableSet<String>>(15000)
+    private val countedScrupleTipNoteKeys =
+        LruCache<String, MutableMap<String, NipScrupleTips.CountedNoteRecord>>(15000)
     private val userScrupleTips = LruCache<String, Boolean>(15000)
 
     // Relay provenance tracking: eventId -> set of relay URLs
@@ -737,30 +738,36 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         synchronized(dedupSet) { if (!dedupSet.add(event.id)) return }
 
         val info = scrupleTokenInspector(tip.token) ?: return
+        val recipientConfig = profileRepo?.getScrupleTipConfig(tip.recipientPubkey)
         val recipientProfile = profileRepo?.get(tip.recipientPubkey)
 
-        // Validate federation/P2PK/recipient/salt and dedupe individual eCash notes by
-        // commitment `cm` per target so re-publishing the same locked token in multiple
-        // events cannot double-count and fake tips at the same leaf_index cannot shadow real tips.
-        val noteKeySet = synchronized(countedScrupleTipNoteKeys) {
+        // Validate federation/P2PK/recipient/salt, ignore locktime > 0 notes, and dedupe
+        // individual eCash notes by commitment `cm` per target (preferring salt-attributed
+        // events over unattributed copies on `cm` collision per NIP-XX Appendix E step 6).
+        val noteKeyMap = synchronized(countedScrupleTipNoteKeys) {
             countedScrupleTipNoteKeys.get(targetId)
-                ?: mutableSetOf<String>().also { countedScrupleTipNoteKeys.put(targetId, it) }
+                ?: mutableMapOf<String, NipScrupleTips.CountedNoteRecord>().also {
+                    countedScrupleTipNoteKeys.put(targetId, it)
+                }
         }
-        val grains = synchronized(noteKeySet) {
-            NipScrupleTips.collectVerifiedGrains(
+        val result = synchronized(noteKeyMap) {
+            NipScrupleTips.collectVerifiedTip(
                 tip = tip,
                 info = info,
+                recipientConfig = recipientConfig,
                 recipientProfile = recipientProfile,
-                countedNoteKeys = noteKeySet,
+                countedNotesByCm = noteKeyMap,
                 contextVerifier = scrupleContextVerifier,
                 blake3Fn = scrupleBlake3
             )
         }
-        if (grains <= 0L) return
+        if (result.addedGrains <= 0L && result.displayGrains <= 0L) return
 
-        synchronized(scrupleTipGrains) {
-            val current = scrupleTipGrains.get(targetId) ?: 0L
-            scrupleTipGrains.put(targetId, current + grains)
+        if (result.addedGrains > 0L) {
+            synchronized(scrupleTipGrains) {
+                val current = scrupleTipGrains.get(targetId) ?: 0L
+                scrupleTipGrains.put(targetId, current + result.addedGrains)
+            }
         }
         val tips = synchronized(scrupleTipDetails) {
             scrupleTipDetails.get(targetId)
@@ -768,7 +775,14 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
                     scrupleTipDetails.put(targetId, it)
                 }
         }
-        tips.add(ScrupleTipDetail(tip.senderPubkey, grains, tip.message.trim(), tipEventId = event.id))
+        synchronized(tips) {
+            if (result.supersededEventIds.isNotEmpty()) {
+                tips.removeAll { it.tipEventId in result.supersededEventIds }
+            }
+            if (result.displayGrains > 0L) {
+                tips.add(ScrupleTipDetail(tip.senderPubkey, result.displayGrains, tip.message.trim(), tipEventId = event.id))
+            }
+        }
         if (getProfileData(tip.senderPubkey) == null) {
             requestProfileIfMissing(tip.senderPubkey)
         }

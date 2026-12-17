@@ -24,8 +24,8 @@ import java.util.concurrent.ConcurrentHashMap
  * For each incoming tip: parse the event, strictly decode the `scashA...` token offline,
  * verify the token's federation matches the `u` tag and a joined federation, verify every
  * note is P2PK-locked to this wallet's SQIsign key, skip notes already claimed (tracked by
- * `(fed_id, tree_id, leaf_index)` per the NIP's dedupe rule), then hand the token to the
- * SDK which performs the mandatory swap-on-receipt into a fresh seed-derived HD note.
+ * spend nullifier `nf` / commitment `cm` per Appendix F of the Scruple Tips NIP), then hand
+ * the token to the SDK which performs the mandatory swap-on-receipt into a fresh HD note.
  *
  * Also tracks claimed tip event IDs reactively via [claimedEventIds] and [claimingEventIds]
  * so the Notifications screen can offer a manual "Redeem to wallet" action for any tip that
@@ -37,7 +37,7 @@ class ScrupleTipReceiver(
     private val getUserPubkey: () -> String?
 ) {
     companion object {
-        private const val PREFS_BASE = "wisp_scruple_claimed_"
+        private const val PREFS_BASE = "wisp_scruple_mainnet_claimed_"
         private const val KEY_CLAIMED = "claimed_notes"
         private const val KEY_CLAIMED_EVENTS = "claimed_events"
     }

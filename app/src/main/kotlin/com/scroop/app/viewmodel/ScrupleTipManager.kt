@@ -25,12 +25,14 @@ import money.scruple.ecash.Grains
 import java.security.SecureRandom
 
 /**
- * Sends Scruple Tips (`kind:9322`): locks eCash to the recipient's advertised `scruple_pk`
- * via [ScrupleRepository.sendP2pk], embeds the resulting `scashA...` token in a tip event,
- * and publishes it to the recipient's inbox relays plus our write/indexer relays.
+ * Sends Scruple Tips (`kind:9322`): locks eCash to the recipient's advertised `kind:10022`
+ * active SQIsign `pubkey` via [ScrupleRepository.sendP2pkWithContext], embeds the resulting
+ * `scashA...` token and attribution `salt` in a tip event, and publishes it to the recipient's
+ * `kind:10022` relays (plus NIP-65 inbox fallback, write relays, and indexers).
  *
- * Tips coexist with zaps: callers show this flow when the recipient's kind-0 advertises
- * `scruple_pk`, and fall back to the NIP-57 zap flow otherwise.
+ * Tips coexist with zaps: callers show this flow when the recipient advertises a valid Scruple
+ * tip configuration (`kind:10022`, with legacy `kind:0` fallback), and fall back to the NIP-57
+ * zap flow otherwise.
  *
  * Anonymous tips are signed with a fresh ephemeral Nostr keypair per the NIP's privacy
  * guidance, so relays cannot link the tip back to the sender's identity.
@@ -102,7 +104,12 @@ class ScrupleTipManager(
         scope.launch {
             inFlightTracker.acquire(inFlightKey)
             try {
-                val fed = pickFederation(mints)
+                val fed = pickFederation(mints, amountGrains)
+                val swapFee = scrupleRepo.swapFeeGrains(fed.fedId)
+                if (swapFee != null && amountGrains <= swapFee) {
+                    _tipError.tryEmit("Tip amount must exceed federation swap fee ($swapFee grains)")
+                    return@launch
+                }
                 // Choose the signing identity before creating the note so context_hash binds
                 // the exact `kind:9322` pubkey (including ephemeral keys for anonymous tips).
                 val eventSigner: NostrSigner = if (isAnonymous) {
@@ -178,17 +185,38 @@ class ScrupleTipManager(
     }
 
     /**
-     * Picks a federation from the recipient's advertised `scruple_mints`: prefers one we have
-     * already joined, otherwise joins their first advertised gateway on demand (the SDK
-     * validates quorum safety and the deterministic federation id before accepting).
+     * Picks a federation from the recipient's advertised `kind:10022` `mint` tags: prefers one
+     * we have already joined (favoring one with enough balance for [amountGrains]), otherwise
+     * tries joining each advertised gateway in order (the SDK validates network match,
+     * `3M > 2N` quorum safety, and deterministic `federation_id` before accepting).
      */
-    private suspend fun pickFederation(mints: List<ScrupleMintEntry>): ScrupleMintEntry {
-        val joined = scrupleRepo.joinedFedIds.toSet()
-        mints.firstOrNull { it.fedId in joined }?.let { return it }
-        val target = mints.first()
-        Log.i("ScrupleTips", "Joining recipient federation ${target.url}")
-        scrupleRepo.ensureFederationJoined(target.fedId, target.url)
-        return target
+    private suspend fun pickFederation(
+        mints: List<ScrupleMintEntry>,
+        amountGrains: Long
+    ): ScrupleMintEntry {
+        val joined = scrupleRepo.joinedFedIds.map { it.lowercase() }.toSet()
+        val joinedCandidates = mints.filter { it.fedId.lowercase() in joined }
+        if (joinedCandidates.isNotEmpty()) {
+            val funded = joinedCandidates.firstOrNull { candidate ->
+                val fee = scrupleRepo.swapFeeGrains(candidate.fedId) ?: 0L
+                scrupleRepo.balanceForFederation(candidate.fedId) >= amountGrains + fee
+            }
+            return funded ?: joinedCandidates.first()
+        }
+        var lastError: Exception? = null
+        for (target in mints) {
+            try {
+                Log.i("ScrupleTips", "Joining recipient federation ${target.url}")
+                scrupleRepo.ensureFederationJoined(target.fedId, target.url)
+                return target
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("ScrupleTips", "Failed to join recipient federation ${target.url}: ${e.message}")
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("Could not join any of the recipient's Scruple mints")
     }
 }
 

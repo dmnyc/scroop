@@ -52,9 +52,10 @@ internal val ScrupleWheat = ScrupleGreen
 /**
  * Ambient handle for the Scruple tip flow, provided once at the Navigation root.
  *
- * [ZapDialog] consults it whenever the recipient's kind-0 advertises `scruple_pk`:
- * if present, the sheet swaps the Lightning zap composer for [ScrupleTipSheet]
- * without any of the 13 zap call sites needing to know tips exist.
+ * [ZapDialog] consults it whenever the recipient advertises a valid Scruple Tip
+ * configuration (`kind:10022`, with legacy `kind:0` fallback): if present, the sheet swaps
+ * the Lightning zap composer for [ScrupleTipSheet] without any of the 13 zap call sites
+ * needing to know tips exist.
  */
 class ScrupleTipUi(
     val manager: ScrupleTipManager,
@@ -74,8 +75,8 @@ private val TipPresetsGrains = listOf(1_000L, 10_000L, 100_000L, 1_000_000L)
 /**
  * Scruple tip composer — the eCash counterpart of the zap sheet. Amounts are
  * in whole grains (1 XSL = 100,000,000 grains); sending locks the chosen
- * amount to the recipient's `scruple_pk` and publishes a `kind:9322` tip
- * event via [ScrupleTipManager].
+ * amount to the recipient's `kind:10022` SQIsign `pubkey` and publishes a
+ * `kind:9322` tip event via [ScrupleTipManager].
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

@@ -858,14 +858,15 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /**
-     * Fetches the freshest `kind:0` for [pubkey] from their known write relays AND
-     * [RelayConfig.DEFAULT_INDEXER_RELAYS] (damus, primal, nos.lol, coracle, nos.social),
-     * updating [EventRepository] / [ProfileRepository] with the newest event by `created_at`.
+     * Fetches the freshest `kind:0` and `kind:10022` Scruple Tip config for [pubkey] from their
+     * known write relays AND [RelayConfig.DEFAULT_INDEXER_RELAYS] (damus, primal, nos.lol,
+     * coracle, nos.social), updating [EventRepository] / [ProfileRepository] with the newest
+     * event by `created_at`.
      *
-     * Used on demand when opening [ZapDialog] so a cached pre-wallet profile refreshes and
-     * picks up newly advertised `scruple_pk` / `scruple_mints` (or `lud16`) without requiring
-     * the user to visit the recipient's profile screen first. Throttled per pubkey to avoid
-     * redundant relay traffic on repeated taps.
+     * Used on demand when opening [ZapDialog] so a cached pre-wallet or legacy testnet profile
+     * refreshes and picks up newly advertised `kind:10022` tip settings (or `lud16`) without
+     * requiring the user to visit the recipient's profile screen first. Throttled per pubkey to
+     * avoid redundant relay traffic on repeated taps.
      */
     suspend fun refreshProfile(
         pubkey: String,
@@ -874,7 +875,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         val now = System.currentTimeMillis()
         val last = profileRefreshTimestamps[pubkey] ?: 0L
         val cached = eventRepo.getProfileData(pubkey)
-        if (!force && cached?.supportsScrupleTips == true && now - last < 60_000L) {
+        val cachedConfig = eventRepo.getScrupleTipConfig(pubkey)
+        if (!force && cachedConfig?.isValid == true && now - last < 60_000L) {
             return cached
         }
         if (!force && now - last < 30_000L) {
@@ -888,7 +890,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         val filter = Filter(
             kinds = listOf(0, com.scroop.app.nostr.NipScrupleTips.KIND_CONFIG),
             authors = listOf(pubkey),
-            limit = 2
+            limit = 4
         )
         val reqMsg = ClientMessage.req(subId, filter)
         outboxRouter.subscribeToUserWriteRelays(subId, pubkey, filter)

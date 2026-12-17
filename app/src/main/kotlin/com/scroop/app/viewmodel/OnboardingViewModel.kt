@@ -204,8 +204,8 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             // Pre-open the Scruple eCash wallet (the default wallet): creates the
-            // wallet and joins the default federation so finishProfile can advertise
-            // `scruple_pk` in kind:0 without waiting on first open.
+            // wallet and joins the default mainnet federation so finishProfile can publish
+            // the user's kind:10022 tip configuration without waiting on first open.
             if (scrupleRepo != null) {
                 launch {
                     try {
@@ -268,8 +268,8 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             }
 
             // Scruple eCash is Scroop's default wallet: open it (creating the wallet
-            // and joining the default federation if needed), make it the active mode,
-            // and collect the fields to advertise in kind:0.
+            // and joining the default mainnet federation if needed), make it the active mode,
+            // and collect the fields to advertise in kind:10022.
             var scruplePk: String? = null
             var scrupleMints: List<com.scroop.app.nostr.ScrupleMintEntry> = emptyList()
             if (scrupleRepo != null) {
