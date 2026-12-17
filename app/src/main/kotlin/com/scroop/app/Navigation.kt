@@ -309,7 +309,12 @@ fun WispNavHost(
     val pendingSignRequest by SignerIntentBridge.pendingRequest.collectAsState()
     LaunchedEffect(pendingSignRequest) {
         pendingSignRequest?.let { request ->
-            signerLauncher.launch(request.intent)
+            try {
+                signerLauncher.launch(request.intent)
+            } catch (e: Exception) {
+                android.util.Log.e("SignerBridge", "Failed to launch external signer", e)
+                SignerIntentBridge.deliverResult(SignResult.Cancelled)
+            }
         }
     }
 

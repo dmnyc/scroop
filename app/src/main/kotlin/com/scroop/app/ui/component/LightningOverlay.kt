@@ -1,15 +1,12 @@
 package com.scroop.app.ui.component
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.SoundPool
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -41,11 +38,6 @@ fun ZapBurstEffect(
     soundEnabled: Boolean = true
 ) {
     val context = LocalContext.current
-    val zapSound = remember { ZapSound(context) }
-
-    DisposableEffect(Unit) {
-        onDispose { zapSound.release() }
-    }
 
     var bolts by remember { mutableStateOf<List<BoltParticle>>(emptyList()) }
     var sparks by remember { mutableStateOf<List<SparkParticle>>(emptyList()) }
@@ -61,7 +53,7 @@ fun ZapBurstEffect(
         val rng = Random(System.nanoTime())
         bolts = generateBoltParticles(rng)
         sparks = generateSparkParticles(rng)
-        if (soundEnabled) zapSound.play()
+        if (soundEnabled) SharedSoundEffects.play(context, "zap_thunder", 0.4f)
 
         progress.snapTo(0f)
         progress.animateTo(1f, animationSpec = tween(1100, easing = FastOutSlowInEasing))
@@ -230,84 +222,17 @@ private fun DrawScope.drawSparkParticle(
 }
 
 /**
- * Wraps SoundPool with proper async loading.
- * SoundPool.load() is async — play() silently fails if called before loading completes.
- * We track the loaded state via setOnLoadCompleteListener.
+ * Thin handle for the notification blip sound backed by [SharedSoundEffects].
+ * Kept as a class for callers like `Navigation`; [release] is a no-op because the pool is shared.
  */
 class NotifBlipSound(context: Context) {
-    private var pool: SoundPool? = null
-    private var soundId: Int = 0
-    @Volatile private var loaded = false
-
-    init {
-        val resId = context.resources.getIdentifier("notif_blip", "raw", context.packageName)
-        if (resId != 0) {
-            try {
-                val p = SoundPool.Builder()
-                    .setMaxStreams(2)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_GAME)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
-                    .build()
-                p.setOnLoadCompleteListener { _, _, status ->
-                    if (status == 0) loaded = true
-                }
-                soundId = p.load(context, resId, 1)
-                pool = p
-            } catch (_: Exception) { }
-        }
-    }
+    private val appContext = context.applicationContext ?: context
 
     fun play() {
-        if (loaded) {
-            pool?.play(soundId, 0.2f, 0.2f, 1, 0, 1f)
-        }
+        SharedSoundEffects.play(appContext, "notif_blip", 0.2f)
     }
 
     fun release() {
-        pool?.release()
-        pool = null
-    }
-}
-
-private class ZapSound(context: Context) {
-    private var pool: SoundPool? = null
-    private var soundId: Int = 0
-    @Volatile private var loaded = false
-
-    init {
-        val resId = context.resources.getIdentifier("zap_thunder", "raw", context.packageName)
-        if (resId != 0) {
-            try {
-                val p = SoundPool.Builder()
-                    .setMaxStreams(3)
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_GAME)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
-                    .build()
-                p.setOnLoadCompleteListener { _, _, status ->
-                    if (status == 0) loaded = true
-                }
-                soundId = p.load(context, resId, 1)
-                pool = p
-            } catch (_: Exception) { }
-        }
-    }
-
-    fun play() {
-        if (loaded) {
-            pool?.play(soundId, 0.4f, 0.4f, 1, 0, 1f)
-        }
-    }
-
-    fun release() {
-        pool?.release()
-        pool = null
+        // Shared across the process via SharedSoundEffects.
     }
 }

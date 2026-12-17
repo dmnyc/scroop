@@ -59,8 +59,12 @@
 # Breez SDK Spark (UniFFI bindings)
 -keep class breez_sdk_spark.** { *; }
 -dontwarn breez_sdk_spark.**
-# JNA (used by Breez SDK UniFFI)
+# Scruple eCash SDK (UniFFI bindings — mirrors AAR consumer rules for defense in depth)
+-keep class money.scruple.ecash.ffi.** { *; }
+-dontwarn money.scruple.ecash.ffi.**
+# JNA (used by Breez SDK and Scruple SDK UniFFI)
 -keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
 -dontwarn com.sun.jna.**
 
 # kmp-tor (embedded Tor) — kmp-process probes JVM-only management APIs behind
