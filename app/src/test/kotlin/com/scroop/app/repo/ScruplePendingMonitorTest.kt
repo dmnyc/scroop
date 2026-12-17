@@ -1,10 +1,15 @@
 package com.scroop.app.repo
 
+import com.scroop.app.repo.scruple.MintClaimFailureKind
 import com.scroop.app.repo.scruple.ScruplePendingMonitor
+import com.scroop.app.repo.scruple.classifyMintClaimFailure
 import com.scroop.app.repo.scruple.extractRecoveredDeposits
+import com.scroop.app.repo.scruple.formatMintErrorForUser
+import com.scroop.app.repo.scruple.formatRecoveryErrorForUser
 import com.scroop.app.repo.scruple.hasActivePendingWork
 import com.scroop.app.repo.scruple.isActivelyWatchable
 import com.scroop.app.repo.scruple.isPendingForUi
+import com.scroop.app.repo.scruple.parseRecoveryMintError
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -20,11 +25,13 @@ import money.scruple.ecash.Grains
 import money.scruple.ecash.MintQuote
 import money.scruple.ecash.MintQuoteState
 import money.scruple.ecash.NoteState
+import money.scruple.ecash.ScrupleError
 import money.scruple.ecash.ScrupleNetwork
 import money.scruple.ecash.WalletNote
 import money.scruple.ecash.WalletSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -215,5 +222,75 @@ class ScruplePendingMonitorTest {
         assertEquals(1, deposits.size)
         assertEquals(250_000L, deposits[0].amountGrains)
         assertEquals("fed1", deposits[0].federationId)
+    }
+
+    @Test
+    fun `classifyMintClaimFailure recognizes 401-1007 auth failure and legacy unbound quotes`() {
+        assertEquals(
+            MintClaimFailureKind.MINT_AUTH_FAILED,
+            classifyMintClaimFailure(ScrupleError.ApiError(401, 1007, "MINT_AUTH_FAILED: invalid claim_sig")),
+        )
+        assertEquals(
+            MintClaimFailureKind.LEGACY_UNBOUND_QUOTE,
+            classifyMintClaimFailure(
+                ScrupleError.ProtocolError("mint quote mq_0000000000000001 has no bound claim_pubkey and cannot be minted")
+            ),
+        )
+        assertEquals(
+            MintClaimFailureKind.MINT_AUTH_FAILED,
+            classifyMintClaimFailure(
+                ScrupleError.InvalidArgument("wallet does not own the SQIsign claim_pubkey bound to mint quote mq_abcdef")
+            ),
+        )
+        assertNull(classifyMintClaimFailure(ScrupleError.ApiError(503, 5001, "SERVICE_UNAVAILABLE")))
+        assertNull(classifyMintClaimFailure(ScrupleError.TransportError("timeout")))
+    }
+
+    @Test
+    fun `parseRecoveryMintError extracts blocked quoteId and failure kind from recoverPending errors`() {
+        val legacy = parseRecoveryMintError(
+            "mint mq_000000000000002a: invalid gateway response: mint quote mq_000000000000002a has no bound claim_pubkey and cannot be minted"
+        )
+        assertEquals("mq_000000000000002a" to MintClaimFailureKind.LEGACY_UNBOUND_QUOTE, legacy)
+
+        val auth = parseRecoveryMintError(
+            "mint mq_0123456789abcdef0123456789abcdef: gateway API error (HTTP 401, code 1007): MINT_AUTH_FAILED"
+        )
+        assertEquals("mq_0123456789abcdef0123456789abcdef" to MintClaimFailureKind.MINT_AUTH_FAILED, auth)
+
+        assertNull(parseRecoveryMintError("mint mq_1234: HTTP transport / failover error: connection reset"))
+        assertNull(parseRecoveryMintError("send req_1: timeout"))
+    }
+
+    @Test
+    fun `blocked PAID quote stops hasActivePendingWork and formats user-friendly recovery guidance`() {
+        val legacyPaid = quote(id = "mq_legacy", state = MintQuoteState.PAID, expiryUnix = 1L)
+        val freshUnpaid = quote(id = "mq_fresh", state = MintQuoteState.UNPAID, expiryUnix = 2_000L)
+
+        assertTrue(snapshot(listOf(legacyPaid)).hasActivePendingWork(nowEpochSec = 1_000L))
+        assertFalse(
+            snapshot(listOf(legacyPaid)).hasActivePendingWork(
+                nowEpochSec = 1_000L,
+                blockedQuoteIds = setOf("mq_legacy"),
+            )
+        )
+        // Other unblocked pending quotes still keep active monitoring running.
+        assertTrue(
+            snapshot(listOf(legacyPaid, freshUnpaid)).hasActivePendingWork(
+                nowEpochSec = 1_000L,
+                blockedQuoteIds = setOf("mq_legacy"),
+            )
+        )
+
+        val legacyMsg = formatMintErrorForUser(
+            ScrupleError.ProtocolError("mint quote mq_legacy has no bound claim_pubkey and cannot be minted"),
+            fallback = "Mint watch failed",
+        )
+        assertTrue("Expected operator recovery guidance, got: $legacyMsg", "pre-upgrade" in legacyMsg && "operator" in legacyMsg)
+
+        val authMsg = formatRecoveryErrorForUser(
+            "mint mq_abc: gateway API error (HTTP 401, code 1007): MINT_AUTH_FAILED"
+        )
+        assertTrue("Expected owner auth recovery guidance, got: $authMsg", "401 / 1007" in authMsg && "operator" in authMsg)
     }
 }

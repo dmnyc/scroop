@@ -8,8 +8,77 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import money.scruple.ecash.MintQuote
 import money.scruple.ecash.MintQuoteState
+import money.scruple.ecash.ScrupleError
 import money.scruple.ecash.WalletNote
 import money.scruple.ecash.WalletSnapshot
+
+/**
+ * Terminal owner-authentication failure categories for L1 deposit mint claims (`POST /v1/mint/xsl`).
+ *
+ * Quotes failing with one of these causes cannot succeed on automatic retries (the federation
+ * enforces SQIsign owner authentication and fails closed on pre-upgrade unbound quotes), so
+ * passive background polling must stop retrying them and the UI should surface operator-recovery
+ * guidance instead of spinning on "Confirmed — claiming…".
+ */
+enum class MintClaimFailureKind {
+    /** Pre-upgrade deposit quote with `claim_pubkey == None`; fails closed after owner-auth cutover. */
+    LEGACY_UNBOUND_QUOTE,
+
+    /** Federation rejected `POST /v1/mint/xsl` with HTTP 401 / code 1007 (`MINT_AUTH_FAILED`) or wallet lacks the bound claim key. */
+    MINT_AUTH_FAILED;
+
+    fun userMessage(): String = when (this) {
+        LEGACY_UNBOUND_QUOTE ->
+            "This deposit used a pre-upgrade address without owner authentication and cannot be claimed automatically. Contact the federation operator for manual recovery."
+        MINT_AUTH_FAILED ->
+            "Deposit claim was rejected by the mint (owner authentication failed, HTTP 401 / 1007). If this deposit used a pre-upgrade address or restored wallet, contact the federation operator for recovery."
+    }
+}
+
+internal fun classifyMintClaimFailure(error: Throwable): MintClaimFailureKind? {
+    if (error is ScrupleError.ApiError && (error.httpStatus == 401 || error.code == 1007)) {
+        val lower = "${error.detail} ${error.message}".lowercase()
+        return if ("has no bound claim_pubkey" in lower) {
+            MintClaimFailureKind.LEGACY_UNBOUND_QUOTE
+        } else {
+            MintClaimFailureKind.MINT_AUTH_FAILED
+        }
+    }
+    return classifyMintClaimFailureMessage(error.message.orEmpty())
+}
+
+internal fun classifyMintClaimFailureMessage(message: String): MintClaimFailureKind? {
+    val lower = message.lowercase()
+    return when {
+        "has no bound claim_pubkey" in lower -> MintClaimFailureKind.LEGACY_UNBOUND_QUOTE
+        "mint_auth_failed" in lower -> MintClaimFailureKind.MINT_AUTH_FAILED
+        "http 401" in lower && "code 1007" in lower -> MintClaimFailureKind.MINT_AUTH_FAILED
+        "code 1007" in lower -> MintClaimFailureKind.MINT_AUTH_FAILED
+        "does not own the sqisign claim_pubkey" in lower -> MintClaimFailureKind.MINT_AUTH_FAILED
+        else -> null
+    }
+}
+
+/**
+ * Parses a per-quote error entry emitted by `wallet.recoverPending()` (format: `"mint <quoteId>: <detail>"`)
+ * and returns `(quoteId, failureKind)` when it represents a terminal owner-auth / legacy-unbound failure.
+ */
+internal fun parseRecoveryMintError(errorLine: String): Pair<String, MintClaimFailureKind>? {
+    if (!errorLine.startsWith("mint ")) return null
+    val colonIdx = errorLine.indexOf(':')
+    if (colonIdx <= 5) return null
+    val quoteId = errorLine.substring(5, colonIdx).trim()
+    if (quoteId.isEmpty()) return null
+    val detail = errorLine.substring(colonIdx + 1)
+    val kind = classifyMintClaimFailureMessage(detail) ?: return null
+    return quoteId to kind
+}
+
+internal fun formatMintErrorForUser(error: Throwable, fallback: String): String =
+    classifyMintClaimFailure(error)?.userMessage() ?: error.message ?: fallback
+
+internal fun formatRecoveryErrorForUser(errorLine: String): String =
+    classifyMintClaimFailureMessage(errorLine)?.userMessage() ?: errorLine
 
 /**
  * Pure policy for deciding whether a [WalletSnapshot] has active work that warrants
@@ -26,9 +95,12 @@ import money.scruple.ecash.WalletSnapshot
 internal fun WalletSnapshot.hasActivePendingWork(
     nowEpochSec: Long = System.currentTimeMillis() / 1000L,
     graceWindowSec: Long = 3_600L,
+    blockedQuoteIds: Set<String> = emptySet(),
 ): Boolean {
     if (hasPendingOperations) return true
-    return pendingMints.any { it.isActivelyWatchable(nowEpochSec, graceWindowSec) }
+    return pendingMints.any {
+        it.quoteId !in blockedQuoteIds && it.isActivelyWatchable(nowEpochSec, graceWindowSec)
+    }
 }
 
 internal fun MintQuote.isActivelyWatchable(
