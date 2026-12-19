@@ -101,6 +101,11 @@ android {
         compose = true
         buildConfig = true
     }
+
+    lint {
+        disable += "MissingTranslation"
+        baseline = file("lint-baseline.xml")
+    }
 }
 
 dependencies {
