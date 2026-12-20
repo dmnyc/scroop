@@ -15,6 +15,7 @@ import com.scroop.app.nostr.FlatNotificationItem
 import com.scroop.app.nostr.NotificationGroup
 import com.scroop.app.nostr.NotificationSummary
 import com.scroop.app.nostr.NotificationType
+import com.scroop.app.nostr.ProfileData
 import com.scroop.app.nostr.ZapEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,9 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import money.scruple.ecash.ScrupleToken
+import money.scruple.ecash.TokenInfo
+import money.scruple.ecash.TokenLockInfo
 
 class NotificationRepository(
     private val context: Context,
@@ -39,6 +43,29 @@ class NotificationRepository(
     var safetyPrefs: SafetyPreferences? = null
     var contactRepo: ContactRepository? = null
     var extendedNetworkRepo: com.scroop.app.repo.ExtendedNetworkRepository? = null
+
+    /** Offline decoder for `kind:9322` Scruple Tip `scashA...` tokens; injectable for JVM unit tests. */
+    internal var scrupleTokenInspector: (String) -> TokenInfo? = { token ->
+        eventRepo?.scrupleTokenInspector?.invoke(token) ?: try {
+            ScrupleToken.inspectOrNull(token)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Offline verifier for `kind:9322` `salt` attribution (`scruple-ecash-context-v1`); injectable for JVM unit tests. */
+    internal var scrupleContextVerifier: (String, String, String) -> Boolean = { token, ctxHash, salt ->
+        eventRepo?.scrupleContextVerifier?.invoke(token, ctxHash, salt) ?: try {
+            ScrupleToken.verifyContext(token, ctxHash, salt)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** Offline BLAKE3-256 hex digest helper for computing `context_hash`; injectable for JVM unit tests. */
+    internal var scrupleBlake3: (ByteArray) -> String = { data ->
+        eventRepo?.scrupleBlake3?.invoke(data) ?: ScrupleToken.blake3Hex(data)
+    }
 
     @Volatile private var currentPubkeyHex: String? = pubkeyHex
 
@@ -57,6 +84,7 @@ class NotificationRepository(
     private val lock = Any()
     private val groupMap = mutableMapOf<String, NotificationGroup>()
     private val zapEventIdsByGroup = mutableMapOf<String, MutableSet<String>>()
+    private val countedScrupleTipNotesByCm = mutableMapOf<String, NipScrupleTips.CountedNoteRecord>()
     private val rebuildScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val rebuildSignals = Channel<Unit>(Channel.CONFLATED)
 
@@ -247,6 +275,22 @@ class NotificationRepository(
         // the main thread — long enough to trip the input-dispatch ANR.
         if (event.kind == 1 || event.kind == Nip22.KIND_COMMENT) warmSpamScore(event)
 
+        // Strictly decode & verify `kind:9322` Scruple Tip `scashA...` tokens (and any
+        // `salt` attribution) off-lock before mutating notification state so forged,
+        // malformed, wrong-federation, or unparseable events are rejected before touching
+        // `seenEvents` or `latestNotifTs` and native FFI never runs while holding `lock`.
+        val prevalidatedScrupleTip = if (event.kind == NipScrupleTips.KIND) {
+            prevalidateScrupleTipEvent(
+                event = event,
+                myPubkey = myPubkey,
+                tokenInspector = scrupleTokenInspector,
+                contextVerifier = scrupleContextVerifier,
+                blake3Fn = scrupleBlake3
+            ) ?: return
+        } else {
+            null
+        }
+
         synchronized(lock) {
             // Atomic check-then-put inside lock to prevent race when the same
             // event arrives from multiple relays concurrently (e.g. user-engage
@@ -266,7 +310,7 @@ class NotificationRepository(
                 7 -> mergeReaction(event)
                 1, Nip22.KIND_COMMENT -> mergeKind1(event)
                 9735 -> mergeZap(event)
-                NipScrupleTips.KIND -> mergeScrupleTip(event, myPubkey)
+                NipScrupleTips.KIND -> mergeScrupleTip(event, myPubkey, prevalidatedScrupleTip!!)
                 Nip88.KIND_POLL_RESPONSE -> mergeVote(event)
                 else -> false
             }
@@ -335,6 +379,7 @@ class NotificationRepository(
             seenEvents.evictAll()
             groupMap.clear()
             zapEventIdsByGroup.clear()
+            countedScrupleTipNotesByCm.clear()
             flatItems.clear()
             flatItemIds.clear()
             _notifications.value = emptyList()
@@ -708,89 +753,30 @@ class NotificationRepository(
         return true
     }
 
-    private fun mergeScrupleTip(event: NostrEvent, myPubkey: String): Boolean {
-        val tip = NipScrupleTips.parse(event) ?: return false
-        if (tip.recipientPubkey != myPubkey) return false
-        val grains = tip.amountGrains ?: 0L
-        val targetId = tip.targetEventId
-        val emoji = NotificationGroup.ZAP_EMOJI
-
-        if (targetId != null) {
-            val key = "reactions:$targetId"
-            val zapEventIds = zapEventIdsByGroup.getOrPut(key) { mutableSetOf() }
-            if (!zapEventIds.add(event.id)) return false
-            val entry = ZapEntry(
-                pubkey = tip.senderPubkey,
-                sats = 0L,
-                message = tip.message,
-                createdAt = event.created_at,
-                receiptEventId = event.id
-            )
-            val existing = groupMap[key] as? NotificationGroup.ReactionGroup
-            if (existing != null) {
-                val currentPubkeys = existing.reactions[emoji] ?: emptyList()
-                val updatedReactions = existing.reactions.toMutableMap()
-                if (tip.senderPubkey !in currentPubkeys) {
-                    updatedReactions[emoji] = currentPubkeys + tip.senderPubkey
-                }
-                val updatedTimestamps = existing.reactionTimestamps.toMutableMap()
-                updatedTimestamps[tip.senderPubkey] = event.created_at
-                groupMap[key] = existing.copy(
-                    reactions = updatedReactions,
-                    reactionTimestamps = updatedTimestamps,
-                    zapEntries = existing.zapEntries + entry,
-                    latestTimestamp = maxOf(existing.latestTimestamp, event.created_at)
-                )
-            } else {
-                groupMap[key] = NotificationGroup.ReactionGroup(
-                    groupId = key,
-                    referencedEventId = targetId,
-                    reactions = mapOf(emoji to listOf(tip.senderPubkey)),
-                    reactionTimestamps = mapOf(tip.senderPubkey to event.created_at),
-                    zapEntries = listOf(entry),
-                    latestTimestamp = event.created_at
-                )
-            }
-
-            val flatId = "scrupletip:${event.id}"
-            if (flatItemIds.add(flatId)) {
-                flatItems.add(
-                    FlatNotificationItem(
-                        id = flatId,
-                        type = NotificationType.ZAP,
-                        actorPubkey = tip.senderPubkey,
-                        referencedEventId = targetId,
-                        timestamp = event.created_at,
-                        zapMessage = tip.message,
-                        scrupleGrains = grains,
-                        scrupleTipEventId = event.id,
-                        scrupleToken = tip.token,
-                        scrupleFedId = tip.fedId,
-                        scrupleFedUrl = tip.fedUrl
-                    )
-                )
-            }
-        } else {
-            val flatId = "scrupleprofiletip:${event.id}"
-            if (flatItemIds.add(flatId)) {
-                flatItems.add(
-                    FlatNotificationItem(
-                        id = flatId,
-                        type = NotificationType.PROFILE_ZAP,
-                        actorPubkey = tip.senderPubkey,
-                        referencedEventId = tip.recipientPubkey,
-                        timestamp = event.created_at,
-                        zapMessage = tip.message,
-                        scrupleGrains = grains,
-                        scrupleTipEventId = event.id,
-                        scrupleToken = tip.token,
-                        scrupleFedId = tip.fedId,
-                        scrupleFedUrl = tip.fedUrl
-                    )
-                )
-            }
-        }
-        return true
+    private fun mergeScrupleTip(
+        event: NostrEvent,
+        myPubkey: String,
+        prevalidated: Pair<NipScrupleTips.ScrupleTip, TokenInfo>
+    ): Boolean {
+        val (tip, info) = prevalidated
+        val recipientConfig = eventRepo?.getScrupleTipConfig(myPubkey)
+        val recipientProfile = eventRepo?.getProfileData(myPubkey)
+        return mergeValidatedScrupleTipLocked(
+            event = event,
+            tip = tip,
+            info = info,
+            recipientConfig = recipientConfig,
+            recipientProfile = recipientProfile,
+            countedNotesByCm = countedScrupleTipNotesByCm,
+            groupMap = groupMap,
+            zapEventIdsByGroup = zapEventIdsByGroup,
+            flatItems = flatItems,
+            flatItemIds = flatItemIds,
+            // `salt` attribution was already cryptographically verified off-lock in
+            // `prevalidateScrupleTipEvent` so native FFI never runs while holding `lock`.
+            contextVerifier = { _, _, _ -> true },
+            blake3Fn = scrupleBlake3
+        )
     }
 
     private fun mergeKind1(event: NostrEvent): Boolean {
@@ -1069,4 +1055,214 @@ class NotificationRepository(
         private const val RECENT_WINDOW_SECONDS = 600L // 10 minutes
         private const val SUMMARY_WINDOW_SECONDS = 86400L // 24 hours
     }
+}
+
+/**
+ * Pure, off-lock pre-validation for an incoming `kind:9322` Scruple Tip notification per NIP-XX
+ * Appendix B & Appendix E: strictly decodes `scashA...`, verifies federation match and P2PK locks,
+ * and verifies `salt` attribution (`scruple-ecash-context-v1`) when a `salt` tag is present.
+ */
+internal fun prevalidateScrupleTipEvent(
+    event: NostrEvent,
+    myPubkey: String,
+    tokenInspector: (String) -> TokenInfo?,
+    contextVerifier: (String, String, String) -> Boolean,
+    blake3Fn: (ByteArray) -> String = ScrupleToken::blake3Hex
+): Pair<NipScrupleTips.ScrupleTip, TokenInfo>? {
+    val tip = NipScrupleTips.parse(event) ?: return null
+    if (tip.recipientPubkey != myPubkey.lowercase()) return null
+    val info = tokenInspector(tip.token) ?: return null
+    if (info.federationId.lowercase() != tip.fedId || info.notes.isEmpty()) return null
+    if (info.notes.any { it.lock !is TokenLockInfo.P2pk }) return null
+    if (tip.salt != null && !NipScrupleTips.verifyTipAttribution(tip, contextVerifier, blake3Fn)) {
+        return null
+    }
+    return tip to info
+}
+
+/**
+ * Merges a pre-validated `kind:9322` Scruple Tip into notification state using the decoded
+ * `scashA...` note amounts (ignoring the optional/informational `amount` tag per NIP-XX Appendix B
+ * & Appendix E step 7), validating recipient `kind:10022` (or legacy `kind:0`) keys & mints,
+ * excluding refundable `locktime > 0` notes, and deduplicating by commitment `cm` (superseding
+ * prior unattributed copies when a `salt`-attributed tip arrives for the same `cm`).
+ */
+internal fun mergeValidatedScrupleTipLocked(
+    event: NostrEvent,
+    tip: NipScrupleTips.ScrupleTip,
+    info: TokenInfo,
+    recipientConfig: NipScrupleTips.ScrupleTipConfig?,
+    recipientProfile: ProfileData?,
+    countedNotesByCm: MutableMap<String, NipScrupleTips.CountedNoteRecord>,
+    groupMap: MutableMap<String, NotificationGroup>,
+    zapEventIdsByGroup: MutableMap<String, MutableSet<String>>,
+    flatItems: MutableList<FlatNotificationItem>,
+    flatItemIds: MutableSet<String>,
+    contextVerifier: (String, String, String) -> Boolean = ScrupleToken::verifyContext,
+    blake3Fn: (ByteArray) -> String = ScrupleToken::blake3Hex
+): Boolean {
+    val result = NipScrupleTips.collectVerifiedTip(
+        tip = tip,
+        info = info,
+        recipientConfig = recipientConfig,
+        recipientProfile = recipientProfile,
+        countedNotesByCm = countedNotesByCm,
+        contextVerifier = contextVerifier,
+        blake3Fn = blake3Fn
+    )
+    val grains = result.displayGrains
+    if (grains <= 0L) return false
+
+    if (result.supersededEventIds.isNotEmpty()) {
+        removeSupersededScrupleTipsLocked(
+            supersededEventIds = result.supersededEventIds,
+            groupMap = groupMap,
+            zapEventIdsByGroup = zapEventIdsByGroup,
+            flatItems = flatItems,
+            flatItemIds = flatItemIds
+        )
+    }
+
+    val targetId = tip.targetEventId
+    val emoji = NotificationGroup.ZAP_EMOJI
+
+    if (targetId != null) {
+        val key = "reactions:$targetId"
+        val zapEventIds = zapEventIdsByGroup.getOrPut(key) { mutableSetOf() }
+        if (!zapEventIds.add(event.id)) return false
+        val entry = ZapEntry(
+            pubkey = tip.senderPubkey,
+            sats = 0L,
+            message = tip.message,
+            createdAt = event.created_at,
+            receiptEventId = event.id
+        )
+        val existing = groupMap[key] as? NotificationGroup.ReactionGroup
+        if (existing != null) {
+            val currentPubkeys = existing.reactions[emoji] ?: emptyList()
+            val updatedReactions = existing.reactions.toMutableMap()
+            if (tip.senderPubkey !in currentPubkeys) {
+                updatedReactions[emoji] = currentPubkeys + tip.senderPubkey
+            }
+            val updatedTimestamps = existing.reactionTimestamps.toMutableMap()
+            updatedTimestamps[tip.senderPubkey] = event.created_at
+            groupMap[key] = existing.copy(
+                reactions = updatedReactions,
+                reactionTimestamps = updatedTimestamps,
+                zapEntries = existing.zapEntries + entry,
+                latestTimestamp = maxOf(existing.latestTimestamp, event.created_at)
+            )
+        } else {
+            groupMap[key] = NotificationGroup.ReactionGroup(
+                groupId = key,
+                referencedEventId = targetId,
+                reactions = mapOf(emoji to listOf(tip.senderPubkey)),
+                reactionTimestamps = mapOf(tip.senderPubkey to event.created_at),
+                zapEntries = listOf(entry),
+                latestTimestamp = event.created_at
+            )
+        }
+
+        val flatId = "scrupletip:${event.id}"
+        if (flatItemIds.add(flatId)) {
+            flatItems.add(
+                FlatNotificationItem(
+                    id = flatId,
+                    type = NotificationType.ZAP,
+                    actorPubkey = tip.senderPubkey,
+                    referencedEventId = targetId,
+                    timestamp = event.created_at,
+                    zapMessage = tip.message,
+                    scrupleGrains = grains,
+                    scrupleTipEventId = event.id,
+                    scrupleToken = tip.token,
+                    scrupleFedId = tip.fedId,
+                    scrupleFedUrl = tip.fedUrl
+                )
+            )
+        }
+    } else {
+        val flatId = "scrupleprofiletip:${event.id}"
+        if (flatItemIds.add(flatId)) {
+            flatItems.add(
+                FlatNotificationItem(
+                    id = flatId,
+                    type = NotificationType.PROFILE_ZAP,
+                    actorPubkey = tip.senderPubkey,
+                    referencedEventId = tip.recipientPubkey,
+                    timestamp = event.created_at,
+                    zapMessage = tip.message,
+                    scrupleGrains = grains,
+                    scrupleTipEventId = event.id,
+                    scrupleToken = tip.token,
+                    scrupleFedId = tip.fedId,
+                    scrupleFedUrl = tip.fedUrl
+                )
+            )
+        }
+    }
+    return true
+}
+
+private fun removeSupersededScrupleTipsLocked(
+    supersededEventIds: Set<String>,
+    groupMap: MutableMap<String, NotificationGroup>,
+    zapEventIdsByGroup: MutableMap<String, MutableSet<String>>,
+    flatItems: MutableList<FlatNotificationItem>,
+    flatItemIds: MutableSet<String>
+) {
+    flatItems.removeAll { item ->
+        if (item.scrupleTipEventId != null && item.scrupleTipEventId in supersededEventIds) {
+            flatItemIds.remove(item.id)
+            true
+        } else {
+            false
+        }
+    }
+    val groupsToRemove = mutableListOf<String>()
+    val groupsToUpdate = mutableMapOf<String, NotificationGroup>()
+    for ((groupKey, group) in groupMap) {
+        if (group !is NotificationGroup.ReactionGroup) continue
+        val removedZaps = group.zapEntries.filter { it.receiptEventId in supersededEventIds }
+        if (removedZaps.isEmpty()) continue
+        zapEventIdsByGroup[groupKey]?.removeAll(supersededEventIds)
+        val remainingZaps = group.zapEntries.filterNot { it.receiptEventId in supersededEventIds }
+        val removedSenders = removedZaps.map { it.pubkey }.toSet()
+        val remainingZapSenders = remainingZaps.map { it.pubkey }.toSet()
+        val sendersToPrune = removedSenders - remainingZapSenders
+        val updatedReactions = if (sendersToPrune.isEmpty()) {
+            group.reactions
+        } else {
+            val currentZappers = group.reactions[NotificationGroup.ZAP_EMOJI].orEmpty()
+            val nextZappers = currentZappers.filterNot { it in sendersToPrune }
+            val mutable = group.reactions.toMutableMap()
+            if (nextZappers.isEmpty()) {
+                mutable.remove(NotificationGroup.ZAP_EMOJI)
+            } else {
+                mutable[NotificationGroup.ZAP_EMOJI] = nextZappers
+            }
+            mutable
+        }
+        if (updatedReactions.isEmpty() && remainingZaps.isEmpty()) {
+            groupsToRemove.add(groupKey)
+        } else {
+            val remainingReactors = updatedReactions.values.flatten().toSet()
+            val updatedTimestamps = group.reactionTimestamps.filterKeys { it in remainingReactors }
+            val updatedLatest = maxOf(
+                updatedTimestamps.values.maxOrNull() ?: 0L,
+                remainingZaps.maxOfOrNull { it.createdAt } ?: 0L
+            )
+            groupsToUpdate[groupKey] = group.copy(
+                reactions = updatedReactions,
+                reactionTimestamps = updatedTimestamps,
+                zapEntries = remainingZaps,
+                latestTimestamp = updatedLatest
+            )
+        }
+    }
+    groupsToRemove.forEach {
+        groupMap.remove(it)
+        zapEventIdsByGroup.remove(it)
+    }
+    groupsToUpdate.forEach { (k, v) -> groupMap[k] = v }
 }
