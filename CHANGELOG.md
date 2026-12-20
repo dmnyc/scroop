@@ -2,6 +2,14 @@
 
 All notable changes to Scroop are documented here.
 
+## [0.2.0] — 2026-12-20
+
+- Switch built-in Scruple eCash wallet and tips to Mainnet (`https://scruple.grownostr.org`).
+- Migrate Scruple Tips to NIP-XX v2 (`kind:10022` configuration, `pubkey_prev` key rotation, SIP-0002 §3.7 `salt` attribution, and `cm`/`nf` deduplication).
+- Upgrade Scruple eCash SDK to `0.2.0` with SQIsign mint-quote owner authentication and terminal owner-auth / legacy-quote handling in the wallet UI and pending deposit monitor.
+- Strictly decode and validate `scashA...` tokens (with `cm` deduplication) for Scruple tip notifications instead of trusting the optional `amount` tag.
+- Share `SoundPool` across burst effects and harden tip/signer crash paths.
+
 ## [0.1.0] — 2026-12-13
 
 - Support simultaneous Bitcoin and Scruple wallets with a UX toggle.

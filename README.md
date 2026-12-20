@@ -283,7 +283,7 @@ APK downloads are available on the [Releases](https://github.com/scruple-money/s
 - [Android Studio](https://developer.android.com/studio) Ladybug or later
 - JDK 17
 - Android SDK 35
-- Scruple Android SDK (`money.scruple:scruple-cash-android:0.1.0`) published to `mavenLocal()` from [scruple-money/scruple-mint](https://github.com/scruple-money/scruple-mint)
+- Scruple Android SDK (`money.scruple:scruple-cash-android:0.2.0`) published to `mavenLocal()` from [scruple-money/scruple-mint](https://github.com/scruple-money/scruple-mint)
 
 ### Build
 

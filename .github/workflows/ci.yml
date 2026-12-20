@@ -6,17 +6,82 @@ on:
   pull_request:
     branches: [main]
 
+env:
+  # Pinned scruple-mint commit for money.scruple:scruple-cash-{core,android}:0.2.0
+  # (must match scruple-sdk in gradle/libs.versions.toml).
+  SCRUPLE_SDK_VERSION: 0.2.0
+  SCRUPLE_MINT_REF: 60de6ea87e4c3ae42e68d9e229a97ffa522f3bd1
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
+          cache: gradle
+
+      - name: Cache Scruple eCash SDK (mavenLocal)
+        id: scruple-sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/money/scruple
+          key: scruple-sdk-${{ runner.os }}-${{ env.SCRUPLE_SDK_VERSION }}-${{ env.SCRUPLE_MINT_REF }}
+
+      - name: Checkout scruple-mint SDK
+        if: steps.scruple-sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git init _scruple-mint
+          git -C _scruple-mint remote add origin https://github.com/scruple-money/scruple-mint.git
+          git -C _scruple-mint fetch --depth 1 origin "${SCRUPLE_MINT_REF}"
+          git -C _scruple-mint checkout FETCH_HEAD
+
+      - name: Install Rust toolchain for Android arm64-v8a
+        if: steps.scruple-sdk-cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo artifacts for scruple-mint
+        if: steps.scruple-sdk-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: _scruple-mint
+
+      - name: Build and publish Scruple eCash SDK to mavenLocal
+        if: steps.scruple-sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if [[ -z "${ANDROID_NDK_HOME:-}" && -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then
+            export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME}"
+          fi
+          if [[ -z "${ANDROID_NDK_HOME:-}" && ! -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk" ]]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          fi
+          bash ./_scruple-mint/sdk/kotlin/scripts/build-native.sh android --release --abis arm64-v8a
+          (cd _scruple-mint/sdk/kotlin && ./gradlew publishToMavenLocal --no-daemon)
+
+      - name: Verify Scruple eCash SDK in mavenLocal
+        run: |
+          set -euo pipefail
+          test -f "$HOME/.m2/repository/money/scruple/scruple-cash-android/${SCRUPLE_SDK_VERSION}/scruple-cash-android-${SCRUPLE_SDK_VERSION}.aar"
+          test -f "$HOME/.m2/repository/money/scruple/scruple-cash-core/${SCRUPLE_SDK_VERSION}/scruple-cash-core-${SCRUPLE_SDK_VERSION}.jar"
+
       - name: Gradle debug build
         run: ./gradlew assembleDebug
+
+      - name: Gradle unit tests
+        run: ./gradlew testDebugUnitTest
+
+      - name: Verify Scruple APK natives and wiring
+        run: |
+          node tools/check-scruple-natives.mjs
+          node tools/check-scruple-wiring.mjs
+
       - name: Gradle lint debug
         run: ./gradlew lintDebug

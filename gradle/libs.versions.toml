@@ -28,7 +28,7 @@ objectbox = "5.2.0"
 breez-sdk-spark = "0.23.1"
 # Scruple eCash SDK (SIP-0002 wallet engine). Built from the scruple-mint repository and
 # published to mavenLocal by tools/setup-scruple-sdk.sh - see docs/scruple-sdk.md.
-scruple-sdk = "0.1.0"
+scruple-sdk = "0.2.0"
 # 2.4.x is the newest kmp-tor line compiled with Kotlin 2.1 — 2.5.0+ requires
 # Kotlin 2.2 metadata, unreadable by this project's Kotlin 2.0.21.
 kmp-tor-runtime = "2.4.0"

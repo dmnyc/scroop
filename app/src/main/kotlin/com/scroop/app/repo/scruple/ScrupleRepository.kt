@@ -148,9 +148,23 @@ class ScrupleRepository(
     /** True while actively polling/recovering pending L1 deposits or interrupted operations. */
     val isCheckingPending: StateFlow<Boolean> = _isCheckingPending.asStateFlow()
 
+    private val blockedMintQuoteTracker = BlockedMintQuoteTracker(
+        onChanged = { notifyPendingWorkChanged() },
+    )
+    /**
+     * Pending deposit `quoteId`s that failed with a terminal owner-auth or legacy-unbound error
+     * (`HTTP 401 / 1007 MINT_AUTH_FAILED` or pre-upgrade `claim_pubkey == None`) and require
+     * operator-assisted recovery rather than repeated automatic retries.
+     */
+    val blockedMintQuotes: StateFlow<Map<String, MintClaimFailureKind>> = blockedMintQuoteTracker.blocked
+
     private val pendingMonitor = ScruplePendingMonitor(
         scope = mirrorScope,
-        hasActiveWork = { (wallet?.state?.value ?: _snapshot.value)?.hasActivePendingWork() == true },
+        hasActiveWork = {
+            (wallet?.state?.value ?: _snapshot.value)?.hasActivePendingWork(
+                blockedQuoteIds = blockedMintQuoteTracker.blockedIds
+            ) == true
+        },
         runCheck = { recoverPending() },
     )
 
@@ -351,6 +365,7 @@ class ScrupleRepository(
     suspend fun pollMintQuote(quoteId: String, federationId: String? = null): MintQuote = withWalletLock {
         val w = requireWallet()
         val quote = w.pollMintQuote(quoteId, federationId)
+        blockedMintQuoteTracker.onQuotePolled(quote)
         _snapshot.value = w.state.value
         pendingMonitor.notifyWorkChanged()
         quote
@@ -359,7 +374,13 @@ class ScrupleRepository(
     /** Claim eCash notes for a `PAID` deposit quote, recording history and notifying observers once. */
     suspend fun mintQuote(quoteId: String, federationId: String? = null): MintReceipt = withWalletLock {
         val w = requireWallet()
-        val receipt = w.mint(quoteId, federationId)
+        val receipt = try {
+            w.mint(quoteId, federationId)
+        } catch (e: Exception) {
+            blockedMintQuoteTracker.onMintFailure(quoteId, e)
+            throw e
+        }
+        blockedMintQuoteTracker.onMintSuccess(quoteId)
         _snapshot.value = w.state.value
         recordMintedDeposit(
             quoteId = quoteId,
@@ -461,6 +482,11 @@ class ScrupleRepository(
             if (summary.errors.isNotEmpty()) {
                 Log.w(TAG, "recoverPending errors: ${summary.errors.joinToString("; ")}")
             }
+            blockedMintQuoteTracker.reconcileRecovery(
+                recoveryErrors = summary.errors,
+                recoveredMints = summary.recoveredMints,
+                afterPendingMints = afterSnap.pendingMints,
+            )
             if (summary.totalRecoveredCount > 0) {
                 Log.i(
                     TAG,
@@ -510,29 +536,18 @@ class ScrupleRepository(
      *
      * Returns any non-fatal error messages encountered (empty on full success).
      */
-    suspend fun checkPendingDepositsNow(pollQuoteStates: Boolean = false): List<String> {
-        val errors = mutableListOf<String>()
-        val summary = recoverPending()
-        if (summary != null) {
-            errors.addAll(summary.errors)
-        }
-        if (pollQuoteStates) {
-            val openQuotes = (_snapshot.value?.pendingMints ?: emptyList()).filter { it.isPendingForUi() }
-            for (quote in openQuotes) {
-                try {
-                    val updated = pollMintQuote(quote.quoteId, quote.federationId)
-                    if (updated.state == MintQuoteState.PAID) {
-                        mintQuote(updated.quoteId, updated.federationId ?: quote.federationId)
-                    }
-                } catch (e: Exception) {
-                    val msg = e.message ?: "Could not check deposit ${quote.quoteId.take(8)}"
-                    Log.w(TAG, "pollMintQuote(${quote.quoteId}) failed: $msg")
-                    errors.add(msg)
-                }
-            }
-        }
-        return errors
-    }
+    suspend fun checkPendingDepositsNow(pollQuoteStates: Boolean = false): List<String> =
+        runCheckPendingDeposits(
+            pollQuoteStates = pollQuoteStates,
+            blockedTracker = blockedMintQuoteTracker,
+            recoverPending = { recoverPending() },
+            currentPendingMints = { _snapshot.value?.pendingMints ?: emptyList() },
+            pollMintQuote = { quoteId, fedId -> pollMintQuote(quoteId, fedId) },
+            mintQuote = { quoteId, fedId -> mintQuote(quoteId, fedId) },
+            onQuoteError = { quoteId, e, msg ->
+                Log.w(TAG, "pollMintQuote($quoteId) failed: ${e.message ?: msg}")
+            },
+        )
 
     /** Notify the passive deposit monitor that the app moved to the background. */
     fun onAppPause() {
@@ -560,6 +575,7 @@ class ScrupleRepository(
         snapshotJob = null
         wallet = null
         mintedRecorded.clear()
+        blockedMintQuoteTracker.clearAll()
         _isConnected.value = false
         _isCheckingPending.value = false
         _snapshot.value = null
@@ -610,6 +626,10 @@ class ScrupleRepository(
     private fun requireWallet(): ScrupleWallet =
         wallet ?: throw IllegalStateException("Scruple wallet is not open")
 
+    private fun notifyPendingWorkChanged() {
+        pendingMonitor.notifyWorkChanged()
+    }
+
     private fun recordMintedDeposit(quoteId: String, amountGrains: Long, federationId: String?) {
         if (mintedRecorded.add(quoteId)) {
             history.record(
@@ -643,7 +663,7 @@ class ScrupleRepository(
                     Log.i(TAG, "snapshot balance ${prev} -> ${it.totalUnspent.value} grains")
                 }
                 _snapshot.value = it
-                if (it.hasActivePendingWork()) {
+                if (it.hasActivePendingWork(blockedQuoteIds = blockedMintQuoteTracker.blockedIds)) {
                     pendingMonitor.notifyWorkChanged()
                 }
             }

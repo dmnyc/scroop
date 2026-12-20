@@ -74,10 +74,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.scroop.app.repo.EventRepository
+import com.scroop.app.repo.scruple.MintClaimFailureKind
 import com.scroop.app.repo.scruple.ScrupleRepository
 import com.scroop.app.repo.scruple.ScrupleTx
 import com.scroop.app.repo.scruple.ScrupleTxKind
 import com.scroop.app.repo.scruple.formatGrains
+import com.scroop.app.repo.scruple.formatMintErrorForUser
 import com.scroop.app.repo.scruple.isPendingForUi
 import com.scroop.app.ui.component.ScrupleGreen
 import com.scroop.app.ui.component.ScrupleGreenBright
@@ -110,6 +112,7 @@ fun ScrupleWalletScreen(
     val scrupleState by viewModel.scrupleWalletState.collectAsState()
     val snapshot by repo.snapshot.collectAsState()
     val isCheckingPending by repo.isCheckingPending.collectAsState()
+    val blockedMintQuotes by repo.blockedMintQuotes.collectAsState()
     val history by repo.transactions.collectAsState()
     val backupMnemonic by viewModel.scrupleBackupMnemonic.collectAsState()
     var page by rememberSaveable { mutableStateOf("home") }
@@ -213,7 +216,11 @@ fun ScrupleWalletScreen(
                     balanceGrains = snapshot?.totalUnspent?.value ?: 0L,
                     pendingSendGrains = snapshot?.totalPendingSend?.value ?: 0L,
                     pendingMeltGrains = snapshot?.totalPendingMelt?.value ?: 0L,
-                    pendingMints = snapshot?.pendingMints?.filter { it.isPendingForUi() } ?: emptyList(),
+                    pendingMints = snapshot?.pendingMints
+                        ?.filter { it.isPendingForUi() }
+                        ?.sortedByDescending { it.expiryUnix }
+                        ?: emptyList(),
+                    blockedMintQuotes = blockedMintQuotes,
                     isCheckingPending = isCheckingPending,
                     federationCount = snapshot?.federations?.size ?: 0,
                     history = history,
@@ -469,6 +476,7 @@ private fun ScrupleHomeContent(
     pendingSendGrains: Long,
     pendingMeltGrains: Long,
     pendingMints: List<MintQuote>,
+    blockedMintQuotes: Map<String, MintClaimFailureKind>,
     isCheckingPending: Boolean,
     federationCount: Int,
     history: List<ScrupleTx>,
@@ -597,6 +605,7 @@ private fun ScrupleHomeContent(
             }
         }
         pendingMints.forEach { quote ->
+            val failure = blockedMintQuotes[quote.quoteId]
             Surface(
                 onClick = onDeposit,
                 shape = RoundedCornerShape(12.dp),
@@ -605,29 +614,40 @@ private fun ScrupleHomeContent(
                     .fillMaxWidth()
                     .padding(vertical = 4.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                formatGrains(quote.amount.value),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                mintQuoteStatusLabel(quote, failure),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (failure != null) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         Text(
-                            formatGrains(quote.amount.value),
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            mintQuoteStatusLabel(quote),
+                            "View",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            fontWeight = FontWeight.Medium,
+                            color = WheatGoldDark
                         )
                     }
-                    Text(
-                        "View",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium,
-                        color = WheatGoldDark
-                    )
+                    if (failure != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            failure.userMessage(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }
@@ -1141,17 +1161,24 @@ private fun ScrupleReceiveContent(repo: ScrupleRepository, onDone: () -> Unit) {
 // Deposit — mint quote from L1
 // ---------------------------------------------------------------------------
 
-private fun mintQuoteStatusLabel(quote: MintQuote): String = when (quote.state) {
-    MintQuoteState.UNPAID -> "Waiting for L1 payment"
-    MintQuoteState.SEEN_MEMPOOL -> if (quote.confirmations > 0) {
-        "Confirming — ${quote.confirmations}/${quote.requiredConfirmations}"
-    } else {
-        "Seen in mempool on L1"
+private fun mintQuoteStatusLabel(
+    quote: MintQuote,
+    failure: MintClaimFailureKind? = null,
+): String = when (failure) {
+    MintClaimFailureKind.LEGACY_UNBOUND_QUOTE -> "Manual recovery required (pre-upgrade)"
+    MintClaimFailureKind.MINT_AUTH_FAILED -> "Claim rejected — auth failed"
+    null -> when (quote.state) {
+        MintQuoteState.UNPAID -> "Waiting for L1 payment"
+        MintQuoteState.SEEN_MEMPOOL -> if (quote.confirmations > 0) {
+            "Confirming — ${quote.confirmations}/${quote.requiredConfirmations}"
+        } else {
+            "Seen in mempool on L1"
+        }
+        MintQuoteState.PAID -> "Confirmed — claiming…"
+        MintQuoteState.ISSUED -> "Credited"
+        MintQuoteState.EXPIRED -> "Expired"
+        MintQuoteState.DOUBLE_SPEND_DETECTED -> "Rejected (double spend)"
     }
-    MintQuoteState.PAID -> "Confirmed — claiming…"
-    MintQuoteState.ISSUED -> "Credited"
-    MintQuoteState.EXPIRED -> "Expired"
-    MintQuoteState.DOUBLE_SPEND_DETECTED -> "Rejected (double spend)"
 }
 
 @Composable
@@ -1160,6 +1187,7 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
     val clipboard = LocalClipboardManager.current
     val snapshot by repo.snapshot.collectAsState()
     val isCheckingPending by repo.isCheckingPending.collectAsState()
+    val blockedMintQuotes by repo.blockedMintQuotes.collectAsState()
 
     var amountText by rememberSaveable { mutableStateOf("") }
     var address by rememberSaveable { mutableStateOf<String?>(null) }
@@ -1173,7 +1201,10 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
     var busy by remember { mutableStateOf(false) }
 
     val amountGrains = amountText.toLongOrNull()
-    val pendingMints = snapshot?.pendingMints?.filter { it.isPendingForUi() } ?: emptyList()
+    val pendingMints = snapshot?.pendingMints
+        ?.filter { it.isPendingForUi() }
+        ?.sortedByDescending { it.expiryUnix }
+        ?: emptyList()
 
     // Check & claim any already-confirmed deposits as soon as the screen opens.
     LaunchedEffect(Unit) {
@@ -1221,7 +1252,7 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
                 }
             }
         } catch (e: Exception) {
-            error = e.message ?: "Mint watch failed"
+            error = formatMintErrorForUser(e, "Mint watch failed")
             done = true
         }
     }
@@ -1259,7 +1290,7 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
                         activeAmountGrains = quote.amount.value
                         activeFederationId = quote.federationId
                     } catch (e: Exception) {
-                        error = e.message ?: "Could not create deposit"
+                        error = formatMintErrorForUser(e, "Could not create deposit")
                     }
                     busy = false
                 }
@@ -1315,6 +1346,7 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
                 Spacer(Modifier.height(6.dp))
             }
             pendingMints.forEach { quote ->
+                val failure = blockedMintQuotes[quote.quoteId]
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
@@ -1334,9 +1366,17 @@ private fun ScrupleDepositContent(repo: ScrupleRepository) {
                                 modifier = Modifier.weight(1f)
                             )
                             Text(
-                                mintQuoteStatusLabel(quote),
+                                mintQuoteStatusLabel(quote, failure),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = WheatGoldDark
+                                color = if (failure != null) MaterialTheme.colorScheme.error else WheatGoldDark
+                            )
+                        }
+                        if (failure != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                failure.userMessage(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
                             )
                         }
                         Spacer(Modifier.height(6.dp))
