@@ -76,11 +76,16 @@ import coil3.compose.AsyncImage
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.scruple.MintClaimFailureKind
 import com.scroop.app.repo.scruple.ScrupleRepository
+import com.scroop.app.repo.scruple.ScrupleRestoreReport
+import com.scroop.app.repo.scruple.ScrupleRestoreState
 import com.scroop.app.repo.scruple.ScrupleTx
 import com.scroop.app.repo.scruple.ScrupleTxKind
 import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.repo.scruple.formatMintErrorForUser
+import com.scroop.app.repo.scruple.formatRestoreSummaryMessage
 import com.scroop.app.repo.scruple.isPendingForUi
+import com.scroop.app.repo.scruple.normalizeMnemonicWords
+import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.ScrupleGreen
 import com.scroop.app.ui.component.ScrupleGreenBright
 import com.scroop.app.ui.component.rememberProfile
@@ -115,7 +120,17 @@ fun ScrupleWalletScreen(
     val blockedMintQuotes by repo.blockedMintQuotes.collectAsState()
     val history by repo.transactions.collectAsState()
     val backupMnemonic by viewModel.scrupleBackupMnemonic.collectAsState()
+    val restoreState by viewModel.scrupleRestoreState.collectAsState()
+    val restoreReport by viewModel.scrupleRestoreReport.collectAsState()
     var page by rememberSaveable { mutableStateOf("home") }
+
+    // Return to the connected wallet home as soon as a 24-word restore finishes.
+    LaunchedEffect(restoreState) {
+        if (restoreState is ScrupleRestoreState.Success) {
+            page = "home"
+            viewModel.clearScrupleRestoreState()
+        }
+    }
 
     // A freshly created wallet must show its phrase once before anything else.
     val mnemonic = backupMnemonic
@@ -124,6 +139,60 @@ fun ScrupleWalletScreen(
             mnemonic = mnemonic,
             onConfirm = { viewModel.acknowledgeScrupleBackup() }
         )
+        return
+    }
+
+    if (page == "restore") {
+        val isRestoring = restoreState is ScrupleRestoreState.Restoring
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Image(
+                                painter = painterResource(R.drawable.ic_scruple_logo),
+                                contentDescription = "Scruple",
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Restore eCash wallet", fontWeight = FontWeight.SemiBold)
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(
+                            onClick = {
+                                if (!isRestoring) {
+                                    viewModel.clearScrupleRestoreState()
+                                    page = "home"
+                                }
+                            },
+                            enabled = !isRestoring
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+                    }
+                )
+            }
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(horizontal = 16.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                ScrupleRestoreContent(
+                    hasExistingWallet = repo.hasWallet(),
+                    currentBalanceGrains = snapshot?.totalUnspent?.value ?: 0L,
+                    restoreState = restoreState,
+                    onClearError = { viewModel.clearScrupleRestoreState() },
+                    onRestore = { phrase, customUrls ->
+                        viewModel.restoreScrupleWallet(phrase, customUrls)
+                    }
+                )
+                Spacer(Modifier.height(32.dp))
+            }
+        }
         return
     }
 
@@ -143,7 +212,11 @@ fun ScrupleWalletScreen(
             switcherBar()
             ScrupleSetupContent(
                 hasExistingWallet = repo.hasWallet(),
-                onCreateOrOpen = { viewModel.createScrupleWallet() }
+                onCreateOrOpen = { viewModel.createScrupleWallet() },
+                onRestore = {
+                    viewModel.clearScrupleRestoreState()
+                    page = "restore"
+                }
             )
         }
         return
@@ -225,12 +298,18 @@ fun ScrupleWalletScreen(
                     federationCount = snapshot?.federations?.size ?: 0,
                     history = history,
                     eventRepo = viewModel.eventRepo,
+                    restoreReport = restoreReport,
+                    onDismissRestoreReport = { viewModel.dismissScrupleRestoreReport() },
                     onSend = { page = "send" },
                     onReceive = { page = "receive" },
                     onDeposit = { page = "deposit" },
                     onWithdraw = { page = "withdraw" },
                     onFederations = { page = "federations" },
                     onShowBackup = { page = "showbackup" },
+                    onRestore = {
+                        viewModel.clearScrupleRestoreState()
+                        page = "restore"
+                    },
                     onHistory = { page = "history" }
                 )
                 Spacer(Modifier.height(32.dp))
@@ -295,7 +374,8 @@ fun ScrupleWalletScreen(
 @Composable
 private fun ScrupleSetupContent(
     hasExistingWallet: Boolean,
-    onCreateOrOpen: () -> Unit
+    onCreateOrOpen: () -> Unit,
+    onRestore: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
         Spacer(Modifier.weight(1f))
@@ -344,6 +424,20 @@ private fun ScrupleSetupContent(
             Text(
                 if (hasExistingWallet) "Open Scruple wallet" else "Create Scruple wallet",
                 fontWeight = FontWeight.SemiBold,
+                style = MaterialTheme.typography.bodyLarge
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        OutlinedButton(
+            onClick = onRestore,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Text(
+                "Restore from 24 words",
+                fontWeight = FontWeight.Medium,
                 style = MaterialTheme.typography.bodyLarge
             )
         }
@@ -481,12 +575,15 @@ private fun ScrupleHomeContent(
     federationCount: Int,
     history: List<ScrupleTx>,
     eventRepo: EventRepository?,
+    restoreReport: ScrupleRestoreReport?,
+    onDismissRestoreReport: () -> Unit,
     onSend: () -> Unit,
     onReceive: () -> Unit,
     onDeposit: () -> Unit,
     onWithdraw: () -> Unit,
     onFederations: () -> Unit,
     onShowBackup: () -> Unit,
+    onRestore: () -> Unit,
     onHistory: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -534,6 +631,46 @@ private fun ScrupleHomeContent(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+    }
+
+    if (restoreReport != null) {
+        Spacer(Modifier.height(14.dp))
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = WheatGold.copy(alpha = 0.14f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Wallet restored",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onDismissRestoreReport) {
+                        Text("Dismiss", color = WheatGoldDark)
+                    }
+                }
+                Text(
+                    formatRestoreSummaryMessage(restoreReport),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (restoreReport.failedFederations.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Could not scan ${restoreReport.failedFederations.keys.joinToString(", ")}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        }
     }
 
     Spacer(Modifier.height(20.dp))
@@ -705,6 +842,11 @@ private fun ScrupleHomeContent(
     ScrupleSettingsRow("Federations", "Join or inspect mints", onClick = onFederations)
     ScrupleSettingsRow("Recovery phrase", "Show your 24-word backup", onClick = onShowBackup)
     ScrupleSettingsRow(
+        "Restore from 24 words",
+        "Recover balance and history from a backup phrase",
+        onClick = onRestore
+    )
+    ScrupleSettingsRow(
         "Disconnect Scruple",
         "Close wallet (keeps data on device)",
         onClick = { viewModel.disconnectScrupleWallet() }
@@ -728,9 +870,11 @@ private fun ScrupleTxKind.label(): String = when (this) {
     ScrupleTxKind.WITHDRAW -> "Withdrawal"
     ScrupleTxKind.TIP_SENT -> "Tip sent"
     ScrupleTxKind.TIP_RECEIVED -> "Tip received"
+    ScrupleTxKind.RESTORED -> "Restored from mint"
 }
 
 private fun relativeTime(timestampSec: Long): String {
+    if (timestampSec <= 0L) return "Recovered from mint"
     val delta = System.currentTimeMillis() / 1000 - timestampSec
     return when {
         delta < 60 -> "Just now"
@@ -824,7 +968,7 @@ private fun ScrupleHistoryContent(history: List<ScrupleTx>, eventRepo: EventRepo
         )
     } else {
         Text(
-            "Recorded on this device, newest first.",
+            "Wallet activity, newest first.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -1584,6 +1728,8 @@ private fun ScrupleFederationsContent(
     var url by rememberSaveable { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var scanningFedId by remember { mutableStateOf<String?>(null) }
+    var scanStatus by remember { mutableStateOf<String?>(null) }
 
     Spacer(Modifier.height(16.dp))
     val balances = snapshot?.balances ?: emptyList()
@@ -1594,7 +1740,24 @@ private fun ScrupleFederationsContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
+    if (scanStatus != null) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = WheatGold.copy(alpha = 0.14f),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp)
+        ) {
+            Text(
+                scanStatus.orEmpty(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+            )
+        }
+    }
     balances.forEach { fed ->
+        val isScanning = scanningFedId == fed.federationId
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -1619,11 +1782,51 @@ private fun ScrupleFederationsContent(
                         color = WheatGoldDark
                     )
                 }
-                Text(
-                    fed.guardianUrls.firstOrNull().orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        fed.guardianUrls.firstOrNull().orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (isScanning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = WheatGold
+                        )
+                    } else {
+                        TextButton(
+                            onClick = {
+                                scanningFedId = fed.federationId
+                                error = null
+                                scanStatus = null
+                                scope.launch {
+                                    try {
+                                        val summary = repo.restoreFederation(fed.federationId)
+                                        scanStatus = if (summary.unspentNotesRestored > 0L) {
+                                            "Restored ${formatGrains(summary.restoredBalance.value)} " +
+                                                "(${summary.unspentNotesRestored} unspent notes, ${summary.totalHintsFound} found on mint)"
+                                        } else if (summary.totalHintsFound > 0L) {
+                                            "Scan complete · ${summary.totalHintsFound} spent notes found, no additional unspent balance"
+                                        } else {
+                                            "Scan complete · no additional notes found on mint"
+                                        }
+                                    } catch (e: Exception) {
+                                        error = e.message ?: "Scan failed"
+                                    }
+                                    scanningFedId = null
+                                }
+                            },
+                            enabled = scanningFedId == null && !busy
+                        ) {
+                            Text("Rescan", color = WheatGoldDark)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1787,4 +1990,227 @@ private fun ScrupleShowBackupContent(repo: ScrupleRepository) {
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.error
     )
+}
+
+// ---------------------------------------------------------------------------
+// Restore from 24 words
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun ScrupleRestoreContent(
+    hasExistingWallet: Boolean,
+    currentBalanceGrains: Long,
+    restoreState: ScrupleRestoreState,
+    onClearError: () -> Unit,
+    onRestore: (mnemonic: String, customFederationUrls: String) -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    var phraseText by rememberSaveable { mutableStateOf("") }
+    var customUrlsText by rememberSaveable { mutableStateOf("") }
+    var showAdvanced by rememberSaveable { mutableStateOf(false) }
+    var showReplaceConfirm by remember { mutableStateOf(false) }
+
+    val words = remember(phraseText) { normalizeMnemonicWords(phraseText) }
+    val wordCount = words.size
+    val isRestoring = restoreState is ScrupleRestoreState.Restoring
+    val errorMessage = (restoreState as? ScrupleRestoreState.Error)?.message
+
+    if (showReplaceConfirm) {
+        AlertDialog(
+            onDismissRequest = { showReplaceConfirm = false },
+            title = { Text("Replace existing Scruple wallet?") },
+            text = {
+                val balanceNote = if (currentBalanceGrains > 0L) {
+                    " Your current wallet holds ${formatGrains(currentBalanceGrains)}."
+                } else {
+                    ""
+                }
+                Text(
+                    "Restoring a different 24-word phrase will replace the Scruple wallet stored on this device.$balanceNote Make sure you have backed up your current recovery phrase first. If restore fails, your existing wallet will be kept intact."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showReplaceConfirm = false
+                        onRestore(phraseText, customUrlsText)
+                    }
+                ) { Text("Restore", color = WheatGoldDark, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReplaceConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    Spacer(Modifier.height(16.dp))
+    Text(
+        "Enter your 24-word BIP-39 recovery phrase to recover your Scruple eCash balance and transaction history from the mint.",
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+
+    if (hasExistingWallet) {
+        Spacer(Modifier.height(12.dp))
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                if (currentBalanceGrains > 0L) {
+                    "A Scruple wallet (${formatGrains(currentBalanceGrains)}) already exists on this device. Entering a different phrase will replace it; entering the same phrase will rescan the mint."
+                } else {
+                    "A Scruple wallet already exists on this device. Entering a different phrase will replace it; entering the same phrase will rescan the mint."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+    }
+
+    Spacer(Modifier.height(16.dp))
+    OutlinedTextField(
+        value = phraseText,
+        onValueChange = { new ->
+            if (!NsecPasteGuard.blockIfNsec(phraseText, new)) {
+                phraseText = new
+                if (errorMessage != null) onClearError()
+            }
+        },
+        label = { Text("24-word recovery phrase") },
+        placeholder = { Text("Enter all 24 words separated by spaces…") },
+        enabled = !isRestoring,
+        singleLine = false,
+        minLines = 4,
+        maxLines = 6,
+        modifier = Modifier.fillMaxWidth()
+    )
+
+    Spacer(Modifier.height(6.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            "$wordCount / 24 words",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (wordCount == 24) WheatGoldDark else MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = if (wordCount == 24) FontWeight.SemiBold else FontWeight.Normal,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(
+            onClick = {
+                val clip = clipboard.getText()?.text ?: return@TextButton
+                if (!NsecPasteGuard.blockIfNsec(phraseText, clip)) {
+                    phraseText = clip
+                    if (errorMessage != null) onClearError()
+                }
+            },
+            enabled = !isRestoring
+        ) {
+            Text("Paste", color = WheatGoldDark)
+        }
+        if (phraseText.isNotEmpty()) {
+            TextButton(
+                onClick = {
+                    phraseText = ""
+                    if (errorMessage != null) onClearError()
+                },
+                enabled = !isRestoring
+            ) {
+                Text("Clear")
+            }
+        }
+    }
+
+    TextButton(
+        onClick = { showAdvanced = !showAdvanced },
+        enabled = !isRestoring
+    ) {
+        Text(
+            if (showAdvanced) "Hide custom mint URLs" else "Add custom mint URLs (optional)",
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+
+    if (showAdvanced) {
+        Spacer(Modifier.height(4.dp))
+        OutlinedTextField(
+            value = customUrlsText,
+            onValueChange = { customUrlsText = it },
+            label = { Text("Additional mint URLs") },
+            placeholder = { Text(ScrupleRepository.DEFAULT_FEDERATION_URL) },
+            supportingText = {
+                Text("The default mainnet mint (${ScrupleRepository.DEFAULT_FEDERATION_URL}) and any mints in your Nostr config are always scanned automatically.")
+            },
+            enabled = !isRestoring,
+            singleLine = false,
+            maxLines = 3,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+
+    if (errorMessage != null) {
+        Spacer(Modifier.height(10.dp))
+        Text(
+            errorMessage,
+            color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodySmall
+        )
+    }
+
+    Spacer(Modifier.height(16.dp))
+    Button(
+        onClick = {
+            if (hasExistingWallet) {
+                showReplaceConfirm = true
+            } else {
+                onRestore(phraseText, customUrlsText)
+            }
+        },
+        enabled = !isRestoring && wordCount == 24,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(52.dp),
+        shape = RoundedCornerShape(14.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = WheatGold,
+            contentColor = Color.Black
+        )
+    ) {
+        if (isRestoring) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.dp,
+                color = Color.Black
+            )
+            Spacer(Modifier.width(10.dp))
+            Text("Restoring…", fontWeight = FontWeight.SemiBold)
+        } else {
+            Text("Restore wallet", fontWeight = FontWeight.SemiBold)
+        }
+    }
+
+    if (restoreState is ScrupleRestoreState.Restoring) {
+        Spacer(Modifier.height(14.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = WheatGold
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                restoreState.statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
 }

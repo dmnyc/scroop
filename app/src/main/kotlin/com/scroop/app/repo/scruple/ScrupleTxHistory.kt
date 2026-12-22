@@ -26,10 +26,13 @@ enum class ScrupleTxKind {
     TIP_SENT,
 
     /** Scruple Tip auto-claimed from the relay feed. */
-    TIP_RECEIVED;
+    TIP_RECEIVED,
+
+    /** Unspent eCash note recovered from a mint during 24-word restore or federation rescan. */
+    RESTORED;
 
     val incoming: Boolean
-        get() = this == RECEIVED || this == DEPOSIT || this == TIP_RECEIVED
+        get() = this == RECEIVED || this == DEPOSIT || this == TIP_RECEIVED || this == RESTORED
 }
 
 /** One recorded wallet operation. Newest-first in storage, capped at [MAX_ENTRIES]. */
@@ -86,19 +89,37 @@ class ScrupleTxHistory(private val context: Context) {
         memo: String = "",
         federationId: String? = null,
         counterpartyPubkey: String? = null,
+        id: String? = null,
+        timestampSec: Long = System.currentTimeMillis() / 1000,
     ) {
+        val entryId = id ?: "${System.nanoTime()}-${kind.name.lowercase()}"
+        if (_entries.value.any { it.id == entryId }) return
         val tx = ScrupleTx(
-            id = "${System.nanoTime()}-${kind.name.lowercase()}",
+            id = entryId,
             kind = kind,
             amountGrains = amountGrains,
             memo = memo,
-            timestampSec = System.currentTimeMillis() / 1000,
+            timestampSec = timestampSec,
             federationId = federationId,
             counterpartyPubkey = counterpartyPubkey,
         )
         val updated = (listOf(tx) + _entries.value).take(MAX_ENTRIES)
         _entries.value = updated
         persist(updated)
+    }
+
+    /**
+     * Merge recovered transactions (from mint restore or Nostr tip history) into the log
+     * without duplicating existing entries. Returns the number of newly added entries.
+     */
+    @Synchronized
+    fun mergeRestored(restored: List<ScrupleTx>): Int {
+        val (merged, addedCount) = mergeRestoredTransactions(_entries.value, restored, MAX_ENTRIES)
+        if (addedCount > 0) {
+            _entries.value = merged
+            persist(merged)
+        }
+        return addedCount
     }
 
     @Synchronized

@@ -34,6 +34,7 @@ import money.scruple.ecash.MintReceipt
 import money.scruple.ecash.OpenOrCreateResult
 import money.scruple.ecash.ReceiveReceipt
 import money.scruple.ecash.RecoverySummary
+import money.scruple.ecash.RestoreSummary
 import money.scruple.ecash.RestoredWallet
 import money.scruple.ecash.ScrupleAddress
 import money.scruple.ecash.ScrupleMnemonic
@@ -43,6 +44,7 @@ import money.scruple.ecash.ScrupleWallet
 import money.scruple.ecash.SendReceipt
 import money.scruple.ecash.WalletSnapshot
 import money.scruple.ecash.android.ScrupleAndroidWallet
+import java.io.File
 
 /** 1 XSL = 100,000,000 grains (the federation's default unit scale). */
 const val GRAINS_PER_XSL = 100_000_000L
@@ -251,12 +253,247 @@ class ScrupleRepository(
         }
     }
 
+    /**
+     * Restore the account's wallet from a 24-word BIP-39 mnemonic, scanning [federationUrls]
+     * (defaulting to [DEFAULT_FEDERATION_URL]) via `/v1/restore` + `/v1/checkstate`, restoring
+     * balance and populating recovered mint notes in [history].
+     *
+     * Safely backs up any existing wallet directory before replacing a different wallet and
+     * rolls back automatically if no federation can be reached. When the phrase matches the
+     * wallet already on this device, preserves local state and rescans the target federations.
+     */
+    suspend fun restoreFromMnemonic(
+        mnemonic: String,
+        federationUrls: List<String> = listOf(DEFAULT_FEDERATION_URL),
+        onProgress: (String) -> Unit = {},
+    ): ScrupleRestoreReport = withWalletLock {
+        val words = normalizeMnemonicWords(mnemonic)
+        if (words.size != 24) {
+            throw IllegalArgumentException("Recovery phrase must be 24 words (entered ${words.size}).")
+        }
+        val normalized = words.joinToString(" ")
+        if (!ScrupleMnemonic.validate(normalized)) {
+            throw IllegalArgumentException("Invalid 24-word BIP-39 recovery phrase. Check spelling and word order.")
+        }
+
+        val fedUrls = federationUrls
+            .mapNotNull(::normalizeFederationUrl)
+            .distinctBy { it.lowercase() }
+            .ifEmpty { listOf(DEFAULT_FEDERATION_URL) }
+
+        val wName = walletName()
+        val wDir = ScrupleAndroidWallet.walletDir(context, wName)
+        val wasConnected = wallet != null
+
+        // Check whether an existing on-device wallet already uses the exact same mnemonic.
+        val existingMnemonic = wallet?.let { openWallet ->
+            runCatching { openWallet.mnemonic() }.getOrNull()
+        } ?: if (ScrupleAndroidWallet.exists(context, wName)) {
+            val probed = runCatching {
+                ScrupleAndroidWallet.open(context, NETWORK, wName, autoRecover = false)
+            }.getOrNull()
+            try {
+                probed?.let { runCatching { it.mnemonic() }.getOrNull() }
+            } finally {
+                runCatching { probed?.close() }
+            }
+        } else {
+            null
+        }
+
+        val isSameWallet = existingMnemonic != null && normalizeMnemonicPhrase(existingMnemonic) == normalized
+
+        if (isSameWallet) {
+            onProgress("Opening existing wallet & scanning mint…")
+            val w = wallet ?: ScrupleAndroidWallet.open(context, NETWORK, wName, autoRecover = false)
+            val summaries = mutableListOf<RestoreSummary>()
+            val failed = LinkedHashMap<String, String>()
+            val scannedFedIds = HashSet<String>()
+            var firstError: Exception? = null
+
+            // Scan all target URLs plus any already-joined federations.
+            for (url in fedUrls) {
+                val host = formatFederationHost(url) ?: url
+                onProgress("Scanning $host…")
+                try {
+                    val info = w.joinFederation(url)
+                    if (scannedFedIds.add(info.federationId.lowercase())) {
+                        summaries.add(w.restoreFederation(info.federationId))
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Restore scan failed for $url: ${e.message}")
+                    if (firstError == null) firstError = e
+                    failed[url] = e.message ?: "Could not reach federation"
+                }
+            }
+            for (fed in w.state.value.federations) {
+                val fedLower = fed.federationId.lowercase()
+                if (scannedFedIds.add(fedLower)) {
+                    val host = formatFederationHost(fed.guardianUrls.firstOrNull()) ?: fed.federationId.take(12)
+                    onProgress("Scanning $host…")
+                    try {
+                        summaries.add(w.restoreFederation(fed.federationId))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Restore scan failed for ${fed.federationId.take(12)}: ${e.message}")
+                        if (firstError == null) firstError = e
+                        failed[fed.guardianUrls.firstOrNull() ?: fed.federationId] = e.message ?: "Scan failed"
+                    }
+                }
+            }
+            if (summaries.isEmpty()) {
+                throw firstError ?: IllegalStateException("Could not reach any Scruple federation to restore.")
+            }
+
+            val snap = w.refresh()
+            attach(w)
+            _snapshot.value = snap
+            setSeedBackupAcknowledged(true)
+
+            val addedMintTxs = recordRestoredMintNotes(snap)
+            return@withWalletLock buildRestoreReport(
+                summaries = summaries,
+                snapshot = snap,
+                addedMintTxs = addedMintTxs,
+                failedFederations = failed,
+                replacedExistingWallet = false,
+            )
+        }
+
+        // Replacing an existing wallet (or restoring onto a clean device):
+        // stage the previous directory aside so any network/mint error rolls back cleanly.
+        val hadExistingDir = wDir.exists()
+        val backupDir: File? = if (hadExistingDir) {
+            File(wDir.parentFile, "${wName}_restore_backup")
+        } else {
+            null
+        }
+
+        pendingMonitor.stop()
+        snapshotJob?.cancel()
+        snapshotJob = null
+        runCatching { wallet?.close() }
+        wallet = null
+
+        if (backupDir != null) {
+            runCatching { backupDir.deleteRecursively() }
+            if (!moveDirectory(wDir, backupDir)) {
+                if (wasConnected) {
+                    runCatching {
+                        val reopened = ScrupleAndroidWallet.open(context, NETWORK, wName, autoRecover = false)
+                        attach(reopened)
+                    }
+                }
+                throw IllegalStateException("Could not back up existing Scruple wallet before restore.")
+            }
+        }
+
+        var restoredWallet: ScrupleWallet? = null
+        val summaries = mutableListOf<RestoreSummary>()
+        val failed = LinkedHashMap<String, String>()
+        val scannedFedIds = HashSet<String>()
+        var firstError: Exception? = null
+
+        try {
+            for (url in fedUrls) {
+                val host = formatFederationHost(url) ?: url
+                onProgress("Scanning $host…")
+                val current = restoredWallet
+                if (current == null) {
+                    try {
+                        val res = ScrupleAndroidWallet.restore(context, NETWORK, normalized, listOf(url), wName)
+                        restoredWallet = res.wallet
+                        for (summary in res.summaries) {
+                            scannedFedIds.add(summary.federationId.lowercase())
+                            summaries.add(summary)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Restore bootstrap failed for $url: ${e.message}")
+                        if (firstError == null) firstError = e
+                        failed[url] = e.message ?: "Could not reach federation"
+                        // Clean up any partial wallet dir created before trying the next URL.
+                        runCatching { wDir.deleteRecursively() }
+                    }
+                } else {
+                    try {
+                        val info = current.joinFederation(url)
+                        if (scannedFedIds.add(info.federationId.lowercase())) {
+                            summaries.add(current.restoreFederation(info.federationId))
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Additional federation restore failed for $url: ${e.message}")
+                        failed[url] = e.message ?: "Could not reach federation"
+                    }
+                }
+            }
+
+            val finalWallet = restoredWallet
+                ?: throw (firstError ?: IllegalStateException("Could not reach any Scruple federation to restore."))
+
+            // Commit: remove backup, reset stale previous-wallet prefs/history, attach new wallet.
+            backupDir?.let { runCatching { it.deleteRecursively() } }
+            mintedRecorded.clear()
+            blockedMintQuoteTracker.clearAll()
+            prefs.edit()
+                .remove("published_profile_sig")
+                .putBoolean("seed_backup_acked", true)
+                .apply()
+            history.clear()
+
+            val snap = finalWallet.refresh()
+            attach(finalWallet)
+            _snapshot.value = snap
+
+            val addedMintTxs = recordRestoredMintNotes(snap)
+            Log.i(
+                TAG,
+                "Restored Scruple wallet: balance=${snap.totalUnspent.value} grains, " +
+                    "unspentNotes=${summaries.sumOf { it.unspentNotesRestored }}, " +
+                    "hintsFound=${summaries.sumOf { it.totalHintsFound }}, " +
+                    "feds=${summaries.size}"
+            )
+            buildRestoreReport(
+                summaries = summaries,
+                snapshot = snap,
+                addedMintTxs = addedMintTxs,
+                failedFederations = failed,
+                replacedExistingWallet = hadExistingDir,
+            )
+        } catch (e: Exception) {
+            runCatching { restoredWallet?.close() }
+            runCatching { wDir.deleteRecursively() }
+            if (backupDir != null && backupDir.exists()) {
+                moveDirectory(backupDir, wDir)
+                if (wasConnected) {
+                    runCatching {
+                        val previous = ScrupleAndroidWallet.open(context, NETWORK, wName, autoRecover = false)
+                        attach(previous)
+                    }
+                }
+            }
+            Log.e(TAG, "restoreFromMnemonic failed", e)
+            throw e
+        }
+    }
+
     /** Restore the account's wallet from a 24-word mnemonic, scanning the given federation URLs. */
     suspend fun restore(mnemonic: String, federationUrls: List<String>): RestoredWallet = withWalletLock {
         val fedUrls = federationUrls.filter { it.isNotBlank() }.ifEmpty { listOf(DEFAULT_FEDERATION_URL) }
         val result = ScrupleAndroidWallet.restore(context, NETWORK, mnemonic.trim(), fedUrls, walletName())
         attach(result.wallet)
         result
+    }
+
+    /**
+     * Rescan a joined federation via `/v1/restore` + `/v1/checkstate`, recovering any unspent
+     * notes derived from this wallet's 24-word seed and merging them into [history].
+     */
+    suspend fun restoreFederation(federationId: String): RestoreSummary = withWalletLock {
+        val w = requireWallet()
+        val summary = w.restoreFederation(federationId)
+        val snap = w.refresh()
+        _snapshot.value = snap
+        recordRestoredMintNotes(snap, federationIdFilter = federationId)
+        summary
     }
 
     suspend fun validateMnemonic(phrase: String): Boolean = withContext(Dispatchers.Default) {
@@ -334,17 +571,27 @@ class ScrupleRepository(
     }
 
     /** Claim an incoming token (bearer or P2PK-locked to this wallet) with mandatory swap-on-receipt. */
-    suspend fun receive(token: String, isTip: Boolean = false, tipperPubkey: String? = null): ReceiveReceipt =
+    suspend fun receive(
+        token: String,
+        isTip: Boolean = false,
+        tipperPubkey: String? = null,
+        historyId: String? = null,
+        historyMemo: String = "",
+        timestampSec: Long = System.currentTimeMillis() / 1000,
+    ): ReceiveReceipt =
         withWalletLock {
             Log.i(TAG, "receive: token prefix=${token.take(12)}… len=${token.length} tip=$isTip")
             try {
                 val receipt = requireWallet().receive(token)
                 Log.i(TAG, "receive ok: ${receipt.note.amount.value} grains (fed=${receipt.note.federationId.take(12)})")
                 history.record(
-                    if (isTip) ScrupleTxKind.TIP_RECEIVED else ScrupleTxKind.RECEIVED,
-                    receipt.note.amount.value,
+                    kind = if (isTip) ScrupleTxKind.TIP_RECEIVED else ScrupleTxKind.RECEIVED,
+                    amountGrains = receipt.note.amount.value,
+                    memo = historyMemo,
                     federationId = receipt.note.federationId,
-                    counterpartyPubkey = if (isTip) tipperPubkey else null
+                    counterpartyPubkey = if (isTip) tipperPubkey else null,
+                    id = historyId,
+                    timestampSec = timestampSec,
                 )
                 receipt
             } catch (e: Exception) {
@@ -646,6 +893,47 @@ class ScrupleRepository(
                 )
             )
         }
+    }
+
+    private fun recordRestoredMintNotes(
+        snapshot: WalletSnapshot,
+        federationIdFilter: String? = null,
+    ): Int {
+        val hostsByFedId = snapshot.federations.mapNotNull { fed ->
+            val host = formatFederationHost(fed.guardianUrls.firstOrNull()) ?: return@mapNotNull null
+            fed.federationId.lowercase() to host
+        }.toMap()
+        val notes = if (federationIdFilter != null) {
+            snapshot.notes.filter { it.federationId.equals(federationIdFilter, ignoreCase = true) }
+        } else {
+            snapshot.notes
+        }
+        val mintTxs = buildRestoredMintTransactions(notes, hostsByFedId)
+        return history.mergeRestored(mintTxs)
+    }
+
+    private fun buildRestoreReport(
+        summaries: List<RestoreSummary>,
+        snapshot: WalletSnapshot,
+        addedMintTxs: Int,
+        failedFederations: Map<String, String>,
+        replacedExistingWallet: Boolean,
+    ): ScrupleRestoreReport = ScrupleRestoreReport(
+        summaries = summaries,
+        restoredBalanceGrains = snapshot.totalUnspent.value,
+        unspentNotesRestored = summaries.sumOf { it.unspentNotesRestored },
+        totalHintsFound = summaries.sumOf { it.totalHintsFound },
+        federationsScanned = summaries.size,
+        restoredMintTxCount = addedMintTxs,
+        failedFederations = failedFederations,
+        replacedExistingWallet = replacedExistingWallet,
+    )
+
+    private fun moveDirectory(src: File, dst: File): Boolean {
+        if (src.renameTo(dst)) return true
+        return runCatching {
+            src.copyRecursively(dst, overwrite = true) && src.deleteRecursively()
+        }.getOrDefault(false)
     }
 
     private fun attach(w: ScrupleWallet) {
