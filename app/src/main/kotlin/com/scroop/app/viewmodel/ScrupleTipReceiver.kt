@@ -104,6 +104,24 @@ class ScrupleTipReceiver(
 
     fun isClaimed(eventId: String): Boolean = eventId in _claimedEventIds.value
 
+    /**
+     * Records a `kind:9322` tip (and its note claim keys) as claimed — used by wallet restore
+     * after claiming pending tips or identifying already-spent historical tips so notifications
+     * and note cards stay in sync.
+     */
+    suspend fun markTipClaimed(eventId: String, claimKeys: List<String>) {
+        val myPubkey = getUserPubkey() ?: return
+        mutex.withLock {
+            if (claimKeys.isNotEmpty()) {
+                val claimedSet = readClaimed(myPubkey).toMutableSet()
+                if (claimedSet.addAll(claimKeys)) {
+                    writeClaimed(myPubkey, claimedSet)
+                }
+            }
+            markEventClaimedLocked(myPubkey, eventId)
+        }
+    }
+
     /** Handles one event from the `tips`/`notif` subscription; ignores anything not addressed to us. */
     suspend fun handleTipEvent(event: NostrEvent) {
         if (event.kind != NipScrupleTips.KIND) return
@@ -203,7 +221,12 @@ class ScrupleTipReceiver(
                 }
             }
 
-            scrupleRepo.receive(token, isTip = true, tipperPubkey = senderPubkey)
+            scrupleRepo.receive(
+                token = token,
+                isTip = true,
+                tipperPubkey = senderPubkey,
+                historyId = "tip-rx:${eventId.lowercase()}",
+            )
 
             mutex.withLock {
                 val claimedSet = readClaimed(myPubkey).toMutableSet()
@@ -353,7 +376,14 @@ class ScrupleTipReceiver(
         }
 
         // SDK swaps every note in the token into our HD keychain in one STARK swap.
-        scrupleRepo.receive(tip.token, isTip = true, tipperPubkey = tip.senderPubkey)
+        scrupleRepo.receive(
+            token = tip.token,
+            isTip = true,
+            tipperPubkey = tip.senderPubkey,
+            historyId = "tip-rx:${tip.eventId.lowercase()}",
+            historyMemo = tip.message.trim(),
+            timestampSec = tip.createdAt,
+        )
 
         mutex.withLock {
             val claimedSet = readClaimed(myPubkey).toMutableSet()
