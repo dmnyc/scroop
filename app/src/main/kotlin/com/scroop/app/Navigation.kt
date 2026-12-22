@@ -236,7 +236,8 @@ fun WispNavHost(
                     appContext.contentResolver,
                     paymentTargetRepo = feedViewModel.paymentTargetRepo,
                     getSigner = { feedViewModel.signer },
-                    scrupleRepo = feedViewModel.scrupleRepo
+                    scrupleRepo = feedViewModel.scrupleRepo,
+                    scrupleTipReceiver = feedViewModel.scrupleTipReceiver
                 ) as T
             }
         }

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -31,6 +32,8 @@ import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -70,6 +73,9 @@ import com.scroop.app.R
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
@@ -2005,10 +2011,19 @@ private fun ScrupleRestoreContent(
     onRestore: (mnemonic: String, customFederationUrls: String) -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
-    var phraseText by rememberSaveable { mutableStateOf("") }
+    // Keep the 24-word secret strictly in process memory (never rememberSaveable).
+    var phraseText by remember { mutableStateOf("") }
+    var phraseVisible by remember { mutableStateOf(false) }
     var customUrlsText by rememberSaveable { mutableStateOf("") }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     var showReplaceConfirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(restoreState) {
+        if (restoreState is ScrupleRestoreState.Success) {
+            phraseText = ""
+            phraseVisible = false
+        }
+    }
 
     val words = remember(phraseText) { normalizeMnemonicWords(phraseText) }
     val wordCount = words.size
@@ -2081,6 +2096,22 @@ private fun ScrupleRestoreContent(
         },
         label = { Text("24-word recovery phrase") },
         placeholder = { Text("Enter all 24 words separated by spaces…") },
+        visualTransformation = if (phraseVisible) VisualTransformation.None else PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Password,
+            autoCorrectEnabled = false
+        ),
+        trailingIcon = {
+            IconButton(
+                onClick = { phraseVisible = !phraseVisible },
+                enabled = !isRestoring
+            ) {
+                Icon(
+                    imageVector = if (phraseVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                    contentDescription = if (phraseVisible) "Hide recovery phrase" else "Show recovery phrase"
+                )
+            }
+        },
         enabled = !isRestoring,
         singleLine = false,
         minLines = 4,

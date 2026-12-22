@@ -3,8 +3,8 @@ package com.scroop.app.repo.scruple
 import com.scroop.app.nostr.NipScrupleTips
 import money.scruple.ecash.NoteState
 import money.scruple.ecash.RestoreSummary
+import money.scruple.ecash.ScrupleToken
 import money.scruple.ecash.TokenInfo
-import money.scruple.ecash.TokenLockInfo
 import money.scruple.ecash.WalletNote
 import java.net.URI
 import kotlin.math.abs
@@ -168,11 +168,12 @@ internal fun buildRestoredMintTransactions(
  * Validates and converts historical Nostr `kind:9322` Scruple Tip events into [ScrupleTx]
  * entries belonging to the restored wallet.
  *
- * - Incoming tips (`recipientPubkey == myNostrPubkey`) are cryptographically filtered to tokens
- *   whose notes are all P2PK-locked to [restoredSqisignPkHex].
+ * - Incoming tips (`recipientPubkey == myNostrPubkey`) are validated via
+ *   [NipScrupleTips.validateForRecipient], enforcing joined-federation membership,
+ *   P2PK lock to [restoredSqisignPkHex], and `salt` context binding when present.
  * - Outgoing tips (`senderPubkey == myNostrPubkey`) are included only when [includeSentTips]
- *   is true (the restored wallet matches this Nostr account's tip identity) and the tip's
- *   federation is in [joinedFedIds].
+ *   is true (the restored wallet matches this Nostr account's tip identity), the tip's
+ *   federation is in [joinedFedIds], and any attached `salt` attribution verifies.
  */
 internal fun buildRestoredTipTransactions(
     tips: List<NipScrupleTips.ScrupleTip>,
@@ -181,9 +182,10 @@ internal fun buildRestoredTipTransactions(
     joinedFedIds: Set<String>,
     includeSentTips: Boolean,
     inspectToken: (String) -> TokenInfo?,
+    contextVerifier: ((token: String, contextHashHex: String, saltHex: String) -> Boolean)? = ScrupleToken::verifyContext,
+    blake3Fn: (ByteArray) -> String = ScrupleToken::blake3Hex,
 ): List<ScrupleTx> {
     val myPubLower = myNostrPubkey.lowercase()
-    val mySqisignLower = restoredSqisignPkHex.lowercase()
     val fedSet = joinedFedIds.map { it.lowercase() }.toSet()
     val seenIds = HashSet<String>()
     val out = ArrayList<ScrupleTx>()
@@ -191,25 +193,27 @@ internal fun buildRestoredTipTransactions(
     for (tip in tips.sortedByDescending { it.createdAt }) {
         val eventIdLower = tip.eventId.lowercase()
         val info = inspectToken(tip.token) ?: continue
-        if (info.notes.isEmpty()) continue
         val fedLower = info.federationId.lowercase()
         if (fedLower != tip.fedId.lowercase()) continue
         val amountGrains = info.totalAmount.value
         if (amountGrains <= 0L) continue
 
         if (tip.recipientPubkey.equals(myPubLower, ignoreCase = true)) {
-            val lockedToWallet = info.notes.all { note ->
-                val lock = note.lock as? TokenLockInfo.P2pk
-                lock != null && lock.receiverPubkeyHex.equals(mySqisignLower, ignoreCase = true)
-            }
-            if (!lockedToWallet) continue
+            val valid = NipScrupleTips.validateForRecipient(
+                tip = tip,
+                info = info,
+                recipientScruplePk = restoredSqisignPkHex,
+                acceptedFedIds = fedSet,
+                contextVerifier = contextVerifier,
+                blake3Fn = blake3Fn,
+            ) ?: continue
             val txId = "tip-rx:$eventIdLower"
             if (!seenIds.add(txId)) continue
             out.add(
                 ScrupleTx(
                     id = txId,
                     kind = ScrupleTxKind.TIP_RECEIVED,
-                    amountGrains = amountGrains,
+                    amountGrains = valid.totalAmount.value,
                     memo = tip.message.trim(),
                     timestampSec = tip.createdAt,
                     federationId = fedLower,
@@ -218,8 +222,12 @@ internal fun buildRestoredTipTransactions(
             )
         } else if (includeSentTips &&
             tip.senderPubkey.equals(myPubLower, ignoreCase = true) &&
-            fedLower in fedSet
+            fedLower in fedSet &&
+            info.notes.isNotEmpty()
         ) {
+            if (tip.salt != null && !NipScrupleTips.verifyTipAttribution(tip, contextVerifier, blake3Fn)) {
+                continue
+            }
             val txId = "tip-tx:$eventIdLower"
             if (!seenIds.add(txId)) continue
             out.add(

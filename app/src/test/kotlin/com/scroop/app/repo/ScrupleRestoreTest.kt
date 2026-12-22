@@ -157,6 +157,8 @@ class ScrupleRestoreTest {
             joinedFedIds = setOf(fedA),
             includeSentTips = true,
             inspectToken = { tokenMap[it] },
+            contextVerifier = { _, _, _ -> true },
+            blake3Fn = { "0".repeat(64) },
         )
         assertEquals(2, withSent.size)
         assertEquals(ScrupleTxKind.TIP_RECEIVED, withSent[0].kind)
@@ -176,9 +178,77 @@ class ScrupleRestoreTest {
             joinedFedIds = setOf(fedA),
             includeSentTips = false,
             inspectToken = { tokenMap[it] },
+            contextVerifier = { _, _, _ -> true },
+            blake3Fn = { "0".repeat(64) },
         )
         assertEquals(1, withoutSent.size)
         assertEquals(ScrupleTxKind.TIP_RECEIVED, withoutSent[0].kind)
+    }
+
+    @Test
+    fun `buildRestoredTipTransactions rejects unjoined federations and mismatched salt attribution`() {
+        val validSalt = "9".repeat(64)
+        val badSalt = "8".repeat(64)
+        val rxUnjoined = NipScrupleTips.ScrupleTip(
+            eventId = "f1".repeat(32),
+            senderPubkey = aliceNostrPk,
+            createdAt = 1_700_000_300L,
+            token = "scashA_rx_unjoined",
+            recipientPubkey = myNostrPk,
+            fedId = fedB,
+            fedUrl = "https://attacker.example",
+            amountGrains = 9_999L,
+            targetEventId = null,
+            targetATag = null,
+            targetKind = null,
+            message = "spoofed",
+        )
+        val rxBadSalt = rxUnjoined.copy(
+            eventId = "f2".repeat(32),
+            token = "scashA_rx_bad_salt",
+            fedId = fedA,
+            salt = badSalt,
+        )
+        val rxGoodSalt = rxUnjoined.copy(
+            eventId = "f3".repeat(32),
+            token = "scashA_rx_good_salt",
+            fedId = fedA,
+            salt = validSalt,
+        )
+        val txBadSalt = NipScrupleTips.ScrupleTip(
+            eventId = "f4".repeat(32),
+            senderPubkey = myNostrPk,
+            createdAt = 1_700_000_250L,
+            token = "scashA_tx_bad_salt",
+            recipientPubkey = bobNostrPk,
+            fedId = fedA,
+            fedUrl = ScrupleRepository.DEFAULT_FEDERATION_URL,
+            amountGrains = 100L,
+            targetEventId = null,
+            targetATag = null,
+            targetKind = null,
+            message = "bad salt",
+            salt = badSalt,
+        )
+
+        val tokenMap = mapOf(
+            "scashA_rx_unjoined" to tokenInfo(fedB, 9_999L, TokenLockInfo.P2pk(mySqisignPk, 0L, "")),
+            "scashA_rx_bad_salt" to tokenInfo(fedA, 500L, TokenLockInfo.P2pk(mySqisignPk, 0L, "")),
+            "scashA_rx_good_salt" to tokenInfo(fedA, 500L, TokenLockInfo.P2pk(mySqisignPk, 0L, "")),
+            "scashA_tx_bad_salt" to tokenInfo(fedA, 100L, TokenLockInfo.P2pk(otherSqisignPk, 0L, "")),
+        )
+
+        val result = buildRestoredTipTransactions(
+            tips = listOf(rxUnjoined, rxBadSalt, rxGoodSalt, txBadSalt),
+            myNostrPubkey = myNostrPk,
+            restoredSqisignPkHex = mySqisignPk,
+            joinedFedIds = setOf(fedA),
+            includeSentTips = true,
+            inspectToken = { tokenMap[it] },
+            contextVerifier = { _, _, salt -> salt == validSalt },
+            blake3Fn = { "0".repeat(64) },
+        )
+        assertEquals(listOf("tip-rx:${rxGoodSalt.eventId}"), result.map { it.id })
     }
 
     @Test

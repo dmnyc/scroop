@@ -219,8 +219,11 @@ class ScrupleRepository(
         history.reload(pubkeyHex)
     }
 
-    /** True when a wallet directory already exists on this device for the current account. */
-    fun hasWallet(): Boolean = ScrupleAndroidWallet.exists(context, walletName())
+    /** True when a wallet directory (or an interrupted restore backup) exists for the current account. */
+    fun hasWallet(): Boolean {
+        val wName = walletName()
+        return ScrupleAndroidWallet.exists(context, wName) || restoreBackupDir(wName).exists()
+    }
 
     /**
      * Open the account's wallet, creating a fresh 24-word wallet on first launch and joining
@@ -232,8 +235,10 @@ class ScrupleRepository(
             attach(existing)
             return@withWalletLock null
         }
+        val wName = walletName()
+        reconcileOrphanedRestoreBackup(wName)
         try {
-            when (val result = ScrupleAndroidWallet.openOrCreate(context, NETWORK, walletName())) {
+            when (val result = ScrupleAndroidWallet.openOrCreate(context, NETWORK, wName)) {
                 is OpenOrCreateResult.Created -> {
                     Log.i(TAG, "Created new Scruple wallet")
                     attach(result.wallet)
@@ -282,6 +287,7 @@ class ScrupleRepository(
             .ifEmpty { listOf(DEFAULT_FEDERATION_URL) }
 
         val wName = walletName()
+        reconcileOrphanedRestoreBackup(wName)
         val wDir = ScrupleAndroidWallet.walletDir(context, wName)
         val wasConnected = wallet != null
 
@@ -305,74 +311,80 @@ class ScrupleRepository(
 
         if (isSameWallet) {
             onProgress("Opening existing wallet & scanning mint…")
+            val openedHere = wallet == null
             val w = wallet ?: ScrupleAndroidWallet.open(context, NETWORK, wName, autoRecover = false)
-            val summaries = mutableListOf<RestoreSummary>()
-            val failed = LinkedHashMap<String, String>()
-            val scannedFedIds = HashSet<String>()
-            var firstError: Exception? = null
+            try {
+                val summaries = mutableListOf<RestoreSummary>()
+                val failed = LinkedHashMap<String, String>()
+                val scannedFedIds = HashSet<String>()
+                var firstError: Exception? = null
 
-            // Scan all target URLs plus any already-joined federations.
-            for (url in fedUrls) {
-                val host = formatFederationHost(url) ?: url
-                onProgress("Scanning $host…")
-                try {
-                    val info = w.joinFederation(url)
-                    if (scannedFedIds.add(info.federationId.lowercase())) {
-                        summaries.add(w.restoreFederation(info.federationId))
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Restore scan failed for $url: ${e.message}")
-                    if (firstError == null) firstError = e
-                    failed[url] = e.message ?: "Could not reach federation"
-                }
-            }
-            for (fed in w.state.value.federations) {
-                val fedLower = fed.federationId.lowercase()
-                if (scannedFedIds.add(fedLower)) {
-                    val host = formatFederationHost(fed.guardianUrls.firstOrNull()) ?: fed.federationId.take(12)
+                // Scan all target URLs plus any already-joined federations.
+                for (url in fedUrls) {
+                    val host = formatFederationHost(url) ?: url
                     onProgress("Scanning $host…")
                     try {
-                        summaries.add(w.restoreFederation(fed.federationId))
+                        val info = w.joinFederation(url)
+                        if (scannedFedIds.add(info.federationId.lowercase())) {
+                            summaries.add(w.restoreFederation(info.federationId))
+                        }
                     } catch (e: Exception) {
-                        Log.w(TAG, "Restore scan failed for ${fed.federationId.take(12)}: ${e.message}")
+                        Log.w(TAG, "Restore scan failed for $url: ${e.message}")
                         if (firstError == null) firstError = e
-                        failed[fed.guardianUrls.firstOrNull() ?: fed.federationId] = e.message ?: "Scan failed"
+                        failed[url] = e.message ?: "Could not reach federation"
                     }
                 }
-            }
-            if (summaries.isEmpty()) {
-                throw firstError ?: IllegalStateException("Could not reach any Scruple federation to restore.")
-            }
+                for (fed in w.state.value.federations) {
+                    val fedLower = fed.federationId.lowercase()
+                    if (scannedFedIds.add(fedLower)) {
+                        val host = formatFederationHost(fed.guardianUrls.firstOrNull()) ?: fed.federationId.take(12)
+                        onProgress("Scanning $host…")
+                        try {
+                            summaries.add(w.restoreFederation(fed.federationId))
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Restore scan failed for ${fed.federationId.take(12)}: ${e.message}")
+                            if (firstError == null) firstError = e
+                            failed[fed.guardianUrls.firstOrNull() ?: fed.federationId] = e.message ?: "Scan failed"
+                        }
+                    }
+                }
+                if (summaries.isEmpty()) {
+                    throw firstError ?: IllegalStateException("Could not reach any Scruple federation to restore.")
+                }
 
-            val snap = w.refresh()
-            attach(w)
-            _snapshot.value = snap
-            setSeedBackupAcknowledged(true)
+                val snap = w.refresh()
+                attach(w)
+                _snapshot.value = snap
+                setSeedBackupAcknowledged(true)
 
-            val addedMintTxs = recordRestoredMintNotes(snap)
-            return@withWalletLock buildRestoreReport(
-                summaries = summaries,
-                snapshot = snap,
-                addedMintTxs = addedMintTxs,
-                failedFederations = failed,
-                replacedExistingWallet = false,
-            )
+                val addedMintTxs = recordRestoredMintNotes(snap)
+                return@withWalletLock buildRestoreReport(
+                    summaries = summaries,
+                    snapshot = snap,
+                    addedMintTxs = addedMintTxs,
+                    failedFederations = failed,
+                    replacedExistingWallet = false,
+                )
+            } catch (e: Exception) {
+                if (openedHere && wallet !== w) {
+                    runCatching { w.close() }
+                }
+                throw e
+            }
         }
 
         // Replacing an existing wallet (or restoring onto a clean device):
         // stage the previous directory aside so any network/mint error rolls back cleanly.
         val hadExistingDir = wDir.exists()
-        val backupDir: File? = if (hadExistingDir) {
-            File(wDir.parentFile, "${wName}_restore_backup")
-        } else {
-            null
-        }
+        val backupDir: File? = if (hadExistingDir) restoreBackupDir(wName) else null
 
         pendingMonitor.stop()
         snapshotJob?.cancel()
         snapshotJob = null
         runCatching { wallet?.close() }
         wallet = null
+        _isConnected.value = false
+        _snapshot.value = null
 
         if (backupDir != null) {
             runCatching { backupDir.deleteRecursively() }
@@ -393,6 +405,8 @@ class ScrupleRepository(
         val scannedFedIds = HashSet<String>()
         var firstError: Exception? = null
 
+        val committedWallet: ScrupleWallet
+        val committedSnap: WalletSnapshot
         try {
             for (url in fedUrls) {
                 val host = formatFederationHost(url) ?: url
@@ -426,53 +440,67 @@ class ScrupleRepository(
                 }
             }
 
-            val finalWallet = restoredWallet
+            committedWallet = restoredWallet
                 ?: throw (firstError ?: IllegalStateException("Could not reach any Scruple federation to restore."))
-
-            // Commit: remove backup, reset stale previous-wallet prefs/history, attach new wallet.
-            backupDir?.let { runCatching { it.deleteRecursively() } }
-            mintedRecorded.clear()
-            blockedMintQuoteTracker.clearAll()
-            prefs.edit()
-                .remove("published_profile_sig")
-                .putBoolean("seed_backup_acked", true)
-                .apply()
-            history.clear()
-
-            val snap = finalWallet.refresh()
-            attach(finalWallet)
-            _snapshot.value = snap
-
-            val addedMintTxs = recordRestoredMintNotes(snap)
-            Log.i(
-                TAG,
-                "Restored Scruple wallet: balance=${snap.totalUnspent.value} grains, " +
-                    "unspentNotes=${summaries.sumOf { it.unspentNotesRestored }}, " +
-                    "hintsFound=${summaries.sumOf { it.totalHintsFound }}, " +
-                    "feds=${summaries.size}"
-            )
-            buildRestoreReport(
-                summaries = summaries,
-                snapshot = snap,
-                addedMintTxs = addedMintTxs,
-                failedFederations = failed,
-                replacedExistingWallet = hadExistingDir,
-            )
+            // Obtain the snapshot BEFORE mutating local prefs/history or deleting the backup dir.
+            committedSnap = committedWallet.refresh()
         } catch (e: Exception) {
             runCatching { restoredWallet?.close() }
             runCatching { wDir.deleteRecursively() }
             if (backupDir != null && backupDir.exists()) {
-                moveDirectory(backupDir, wDir)
-                if (wasConnected) {
+                val rolledBack = moveDirectory(backupDir, wDir)
+                if (!rolledBack) {
+                    Log.e(TAG, "CRITICAL: failed to roll back wallet backup ${backupDir.name} -> ${wDir.name}")
+                } else if (wasConnected) {
                     runCatching {
                         val previous = ScrupleAndroidWallet.open(context, NETWORK, wName, autoRecover = false)
                         attach(previous)
+                    }.onFailure { reopenErr ->
+                        Log.e(TAG, "Failed to re-open previous wallet after restore rollback", reopenErr)
                     }
                 }
+            }
+            if (wallet == null) {
+                _isConnected.value = false
+                _snapshot.value = null
             }
             Log.e(TAG, "restoreFromMnemonic failed", e)
             throw e
         }
+
+        // Point of no return: the new wallet is persisted and snapshotted.
+        // Attach and update app-side metadata BEFORE deleting the staged backup directory.
+        mintedRecorded.clear()
+        blockedMintQuoteTracker.clearAll()
+        prefs.edit()
+            .remove("published_profile_sig")
+            .putBoolean("seed_backup_acked", true)
+            .apply()
+        history.clear()
+
+        attach(committedWallet)
+        _snapshot.value = committedSnap
+        val addedMintTxs = runCatching { recordRestoredMintNotes(committedSnap) }
+            .onFailure { Log.w(TAG, "Failed to record restored mint notes in history: ${it.message}") }
+            .getOrDefault(0)
+
+        // Delete the previous wallet backup only after the restored wallet is attached.
+        backupDir?.let { runCatching { it.deleteRecursively() } }
+
+        Log.i(
+            TAG,
+            "Restored Scruple wallet: balance=${committedSnap.totalUnspent.value} grains, " +
+                "unspentNotes=${summaries.sumOf { it.unspentNotesRestored }}, " +
+                "hintsFound=${summaries.sumOf { it.totalHintsFound }}, " +
+                "feds=${summaries.size}"
+        )
+        buildRestoreReport(
+            summaries = summaries,
+            snapshot = committedSnap,
+            addedMintTxs = addedMintTxs,
+            failedFederations = failed,
+            replacedExistingWallet = hadExistingDir,
+        )
     }
 
     /** Restore the account's wallet from a 24-word mnemonic, scanning the given federation URLs. */
@@ -828,13 +856,30 @@ class ScrupleRepository(
         _snapshot.value = null
     }
 
-    /** Delete the wallet directory and prefs. The mnemonic must have been removed by the user first. */
+    /** Delete the wallet directory, any staged restore backup, and prefs. */
     fun deleteWallet() {
         disconnect()
-        val dir = ScrupleAndroidWallet.walletDir(context, walletName())
+        val wName = walletName()
+        val dir = ScrupleAndroidWallet.walletDir(context, wName)
+        val backupDir = restoreBackupDir(wName)
         runCatching { dir.deleteRecursively() }.onFailure { Log.e(TAG, "Failed to delete wallet dir", it) }
+        runCatching { backupDir.deleteRecursively() }.onFailure { Log.e(TAG, "Failed to delete restore backup dir", it) }
         prefs.edit().clear().apply()
         history.clear()
+    }
+
+    /** Disconnect serialized with [operationGate] so an in-flight restore cannot race and re-attach. */
+    suspend fun disconnectLocked() = withWalletLock {
+        val current = wallet
+        disconnect()
+        runCatching { current?.close() }
+    }
+
+    /** Delete wallet serialized with [operationGate] so an in-flight restore cannot recreate files. */
+    suspend fun deleteWalletLocked() = withWalletLock {
+        val current = wallet
+        deleteWallet()
+        runCatching { current?.close() }
     }
 
     fun isSeedBackupAcknowledged(): Boolean = prefs.getBoolean("seed_backup_acked", false)
@@ -928,6 +973,32 @@ class ScrupleRepository(
         failedFederations = failedFederations,
         replacedExistingWallet = replacedExistingWallet,
     )
+
+    private fun restoreBackupDir(wName: String): File {
+        val wDir = ScrupleAndroidWallet.walletDir(context, wName)
+        return File(wDir.parentFile, "${wName}_restore_backup")
+    }
+
+    /**
+     * Recovers from a process kill during a previous wallet replacement:
+     * - If the live wallet dir is missing but a restore backup exists, restores the backup.
+     * - If the live wallet dir already exists alongside a stale backup, removes the stale backup.
+     */
+    private fun reconcileOrphanedRestoreBackup(wName: String) {
+        val wDir = ScrupleAndroidWallet.walletDir(context, wName)
+        val backupDir = restoreBackupDir(wName)
+        if (!backupDir.exists()) return
+        if (!wDir.exists()) {
+            val recovered = moveDirectory(backupDir, wDir)
+            if (recovered) {
+                Log.w(TAG, "Recovered orphaned Scruple wallet backup ${backupDir.name}")
+            } else {
+                Log.e(TAG, "Failed to recover orphaned Scruple wallet backup ${backupDir.name}")
+            }
+        } else {
+            runCatching { backupDir.deleteRecursively() }
+        }
+    }
 
     private fun moveDirectory(src: File, dst: File): Boolean {
         if (src.renameTo(dst)) return true
