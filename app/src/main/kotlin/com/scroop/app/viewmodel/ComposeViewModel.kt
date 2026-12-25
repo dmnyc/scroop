@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Base64
 import android.webkit.MimeTypeMap
 import androidx.compose.ui.text.TextRange
@@ -99,6 +100,13 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     private val _countdownSeconds = MutableStateFlow<Int?>(null)
     val countdownSeconds: StateFlow<Int?> = _countdownSeconds
+
+    private val _countdownTotalSeconds = MutableStateFlow(0)
+    val countdownTotalSeconds: StateFlow<Int> = _countdownTotalSeconds
+
+    /** When the undo countdown began, in [SystemClock.elapsedRealtime] time. */
+    private val _countdownStartedAt = MutableStateFlow(0L)
+    val countdownStartedAt: StateFlow<Long> = _countdownStartedAt
 
     private val _mentionQuery = MutableStateFlow<String?>(null)
     val mentionQuery: StateFlow<String?> = _mentionQuery
@@ -606,6 +614,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 }
             }
         }
+        _countdownTotalSeconds.value = seconds
+        _countdownStartedAt.value = SystemClock.elapsedRealtime()
         _countdownSeconds.value = seconds
         countdownJob = viewModelScope.launch {
             for (i in (seconds - 1) downTo 1) {

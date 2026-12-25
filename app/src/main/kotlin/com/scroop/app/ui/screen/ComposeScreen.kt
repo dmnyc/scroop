@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -71,7 +72,6 @@ import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
@@ -131,6 +131,8 @@ import com.scroop.app.ui.component.EmojiShortcodePopup
 import com.scroop.app.ui.component.AltTextEditorDialog
 import com.scroop.app.ui.component.EmojiVisualTransformation
 import com.scroop.app.ui.component.MentionOutputTransformation
+import com.scroop.app.ui.component.PostBarHeight
+import com.scroop.app.ui.component.PostCountdownBar
 import com.scroop.app.ui.component.ProfilePicture
 import com.scroop.app.ui.component.RichContent
 import com.scroop.app.ui.component.detectEmojiAutocomplete
@@ -170,6 +172,8 @@ fun ComposeScreen(
     val uploadedUrls by viewModel.uploadedUrls.collectAsState()
     val uploadProgress by viewModel.uploadProgress.collectAsState()
     val countdownSeconds by viewModel.countdownSeconds.collectAsState()
+    val countdownTotalSeconds by viewModel.countdownTotalSeconds.collectAsState()
+    val countdownStartedAt by viewModel.countdownStartedAt.collectAsState()
     val mentionCandidates by viewModel.mentionCandidates.collectAsState()
     val mentionQuery by viewModel.mentionQuery.collectAsState()
     val explicit by viewModel.explicit.collectAsState()
@@ -1152,28 +1156,16 @@ fun ComposeScreen(
             }
 
             // Bottom bar — always visible above keyboard (shared by both modes)
-            Column(modifier = Modifier.padding(horizontal = 16.dp).padding(top = 4.dp)) {
-                    if (countdownSeconds != null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(
-                            onClick = { viewModel.cancelPublish() },
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error
-                            )
-                        ) {
-                            Text(stringResource(R.string.btn_undo))
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Button(
-                            onClick = { viewModel.publishNow() },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(stringResource(R.string.compose_post_now, countdownSeconds!!))
-                        }
-                    }
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                val secondsLeft = countdownSeconds
+                if (secondsLeft != null) {
+                    PostCountdownBar(
+                        secondsLeft = secondsLeft,
+                        totalSeconds = countdownTotalSeconds,
+                        startedAt = countdownStartedAt,
+                        onCancel = { viewModel.cancelPublish() },
+                        onPostNow = { viewModel.publishNow() }
+                    )
                 } else {
                     Button(
                         onClick = {
@@ -1191,7 +1183,8 @@ fun ComposeScreen(
                             )
                         },
                         enabled = !publishing && !isMiningBusy && (content.text.isNotBlank() || uploadedUrls.isNotEmpty()),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().height(PostBarHeight),
+                        contentPadding = PaddingValues(0.dp)
                     ) {
                         Text(
                             when {
