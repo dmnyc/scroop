@@ -1092,7 +1092,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     fun saveDraft(
         relayPool: RelayPool,
         replyTo: NostrEvent?,
-        signer: NostrSigner?
+        signer: NostrSigner?,
+        resolvedEmojis: Map<String, String> = emptyMap()
     ) {
         // Materialize @mentions into nostr:nprofile URIs so the draft is restorable as a standalone text.
         val (materialized, _) = materializeMentions(_content.value.text, _mentions.value)
@@ -1108,6 +1109,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 if (replyTo != null) {
                     innerTags.addAll(Nip10.buildReplyTags(replyTo))
                 }
+                innerTags.addAll(Nip30.buildEmojiTagsForContent(text, resolvedEmojis))
                 // Alt text rides in the draft as imeta inner tags keyed by URL
                 // so a restored draft can re-apply the descriptions. Only
                 // described images get a tag.
