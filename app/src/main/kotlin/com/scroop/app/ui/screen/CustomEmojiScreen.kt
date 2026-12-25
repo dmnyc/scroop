@@ -362,6 +362,7 @@ fun CustomEmojiScreen(
     if (showEmojiLibrary) {
         EmojiLibrarySheet(
             currentEmojis = unicodeEmojis,
+            multiSelect = true,
             onAddEmojis = { emojis ->
                 emojis.forEach { customEmojiRepo.addUnicodeEmoji(it) }
                 // No reaction trigger here — this is the emoji management screen

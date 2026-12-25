@@ -57,6 +57,11 @@ fun EmojiLibrarySheet(
     currentEmojis: List<String>,
     onAddEmojis: (List<String>) -> Unit,
     onDismiss: () -> Unit,
+    /**
+     * Pick several emojis and confirm, for building the quick reaction list. Otherwise the first
+     * tap picks: [onAddEmojis] gets that one emoji and the sheet closes.
+     */
+    multiSelect: Boolean = false,
     /** Map of shortcode (no colons) → image URL for the user's custom emojis. */
     customEmojiMap: Map<String, String> = emptyMap(),
     /** Called with the shortcode (no colons) when the user taps a custom emoji; sheet auto-dismisses. */
@@ -65,6 +70,15 @@ fun EmojiLibrarySheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var selectedEmojis by remember { mutableStateOf(emptySet<String>()) }
+    // Ignores further taps while the sheet slides away.
+    var picked by remember { mutableStateOf(false) }
+    val pickOnce: (() -> Unit) -> Unit = { pick ->
+        if (!picked) {
+            picked = true
+            pick()
+            scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
+        }
+    }
     val utfCategories = remember { EmojiData.categories }
     val currentEmojiSet = remember(currentEmojis) { currentEmojis.toSet() }
     var selectedTabIndex by remember { mutableStateOf(0) }
@@ -188,8 +202,7 @@ fun EmojiLibrarySheet(
                                     .size(44.dp)
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable {
-                                        onCustomEmojiPick?.invoke(item.shortcode)
-                                        scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
+                                        pickOnce { onCustomEmojiPick?.invoke(item.shortcode) }
                                     }
                             ) {
                                 AsyncImage(
@@ -201,7 +214,7 @@ fun EmojiLibrarySheet(
                             }
                         }
                         is GridEntry.Emoji -> {
-                            val isAlreadyAdded = item.emoji in currentEmojiSet
+                            val isAlreadyAdded = multiSelect && item.emoji in currentEmojiSet
                             val isSelected = item.emoji in selectedEmojis
                             Box(
                                 contentAlignment = Alignment.Center,
@@ -222,10 +235,12 @@ fun EmojiLibrarySheet(
                                         }
                                     )
                                     .clickable(enabled = !isAlreadyAdded) {
-                                        selectedEmojis = if (isSelected) {
-                                            selectedEmojis - item.emoji
+                                        if (!multiSelect) {
+                                            pickOnce { onAddEmojis(listOf(item.emoji)) }
+                                        } else if (isSelected) {
+                                            selectedEmojis = selectedEmojis - item.emoji
                                         } else {
-                                            selectedEmojis + item.emoji
+                                            selectedEmojis = selectedEmojis + item.emoji
                                         }
                                     }
                             ) {
@@ -291,17 +306,13 @@ fun EmojiLibrarySheet(
                 TextButton(onClick = { showKeyboardDialog = true }) {
                     Text(stringResource(R.string.emoji_add_from_keyboard))
                 }
-                Button(
-                    onClick = {
-                        onAddEmojis(selectedEmojis.toList())
-                        scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
-                    },
-                    enabled = selectedEmojis.isNotEmpty()
-                ) {
-                    Text(
-                        if (selectedEmojis.isEmpty()) stringResource(R.string.emoji_done_format, 0)
-                        else stringResource(R.string.emoji_done_format, selectedEmojis.size)
-                    )
+                if (multiSelect) {
+                    Button(
+                        onClick = { pickOnce { onAddEmojis(selectedEmojis.toList()) } },
+                        enabled = selectedEmojis.isNotEmpty()
+                    ) {
+                        Text(stringResource(R.string.emoji_done_format, selectedEmojis.size))
+                    }
                 }
             }
 
@@ -326,10 +337,11 @@ fun EmojiLibrarySheet(
                 TextButton(
                     onClick = {
                         val emoji = text.trim()
-                        if (emoji.isNotEmpty()) {
-                            selectedEmojis = selectedEmojis + emoji
-                        }
                         showKeyboardDialog = false
+                        if (emoji.isNotEmpty()) {
+                            if (multiSelect) selectedEmojis = selectedEmojis + emoji
+                            else pickOnce { onAddEmojis(listOf(emoji)) }
+                        }
                     },
                     enabled = text.isNotBlank()
                 ) { Text(stringResource(R.string.emoji_dialog_add)) }
