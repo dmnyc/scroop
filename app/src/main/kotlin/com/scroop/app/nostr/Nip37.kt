@@ -20,7 +20,15 @@ object Nip37 {
         val tags: List<List<String>>,
         val createdAt: Long,
         val wrapperEventId: String = ""
-    )
+    ) {
+        /** The composer saves drafts as kind 1, so opening any other kind would overwrite it as a note. */
+        val isEditable: Boolean get() = kind == 1
+
+        val isArticle: Boolean get() = kind == 30023 || kind == 30024
+
+        fun tagValue(name: String): String? =
+            tags.firstOrNull { it.size >= 2 && it[0] == name }?.get(1)?.takeIf { it.isNotBlank() }
+    }
 
     fun newDraftId(): String = UUID.randomUUID().toString()
 
@@ -53,7 +61,9 @@ object Nip37 {
     fun parseDraft(wrapperEvent: NostrEvent, decryptedJson: String): Draft? {
         return try {
             val obj = json.parseToJsonElement(decryptedJson).jsonObject
-            val kind = obj["kind"]?.jsonPrimitive?.content?.toIntOrNull() ?: 1
+            val kind = obj["kind"]?.jsonPrimitive?.content?.toIntOrNull()
+                ?: wrapperEvent.tags.firstOrNull { it.size >= 2 && it[0] == "k" }?.get(1)?.toIntOrNull()
+                ?: 1
             val content = obj["content"]?.jsonPrimitive?.content ?: ""
             val tags = obj["tags"]?.jsonArray?.map { tagArr ->
                 tagArr.jsonArray.map { it.jsonPrimitive.content }

@@ -710,6 +710,9 @@
     <string name="no_scheduled_posts">No scheduled posts</string>
     <string name="draft_label">Draft</string>
     <string name="reply_label">Reply</string>
+    <string name="draft_article_label">ARTICLE</string>
+    <string name="draft_article_untitled">Untitled Article</string>
+    <string name="draft_not_editable">Scroop can\'t edit this kind of draft yet. Open it in the app you wrote it in.</string>
     <string name="delete_draft">Delete draft</string>
     <string name="empty_content">(empty)</string>
     <string name="remove_from_schedule">Remove from schedule</string>

@@ -1166,7 +1166,11 @@ fun WispNavHost(
             DraftsScreen(
                 viewModel = draftsViewModel,
                 onBack = { navController.popBackStack() },
-                onDraftClick = { draft ->
+                onDraftClick = onDraftClick@{ draft ->
+                    if (!draft.isEditable) {
+                        android.widget.Toast.makeText(context, R.string.draft_not_editable, android.widget.Toast.LENGTH_LONG).show()
+                        return@onDraftClick
+                    }
                     // Extract reply target from draft tags if present
                     // Prefer "reply" marker, fall back to "root"
                     val replyTag = draft.tags
