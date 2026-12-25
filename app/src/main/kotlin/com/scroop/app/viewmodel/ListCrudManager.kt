@@ -1,14 +1,16 @@
 package com.scroop.app.viewmodel
 
+import android.util.Log
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.CustomEmoji
 import com.scroop.app.nostr.Filter
 import com.scroop.app.relay.OutboxRouter
-import kotlinx.coroutines.delay
 import com.scroop.app.nostr.Nip09
 import com.scroop.app.nostr.Nip30
 import com.scroop.app.nostr.Nip51
 import com.scroop.app.nostr.NostrSigner
+import com.scroop.app.nostr.UserEmojiList
+import com.scroop.app.relay.RelayConfig
 import com.scroop.app.relay.RelayPool
 import com.scroop.app.relay.SubscriptionManager
 import com.scroop.app.repo.BookmarkSetRepository
@@ -17,8 +19,13 @@ import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.InterestRepository
 import com.scroop.app.repo.ListRepository
 import com.scroop.app.repo.MetadataFetcher
+import com.scroop.app.repo.RelayListRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 
@@ -36,6 +43,7 @@ class ListCrudManager(
     private val customEmojiRepo: CustomEmojiRepository,
     private val metadataFetcher: MetadataFetcher,
     private val outboxRouter: OutboxRouter?,
+    private val relayListRepo: RelayListRepository,
     private val scope: CoroutineScope,
     private val processingContext: CoroutineContext,
     private val getSigner: () -> NostrSigner?,
@@ -369,59 +377,105 @@ class ListCrudManager(
         }
     }
 
+    private val emojiListMutex = Mutex()
+
+    /** [emojis] and [setRefs] are the full desired list, as edited from the one currently shown. */
     fun publishUserEmojiList(emojis: List<CustomEmoji>, setRefs: List<String>) {
-        val s = getSigner() ?: return
-        val tags = Nip30.buildUserEmojiListTags(emojis, setRefs)
-        scope.launch {
-            val event = s.signEvent(kind = Nip30.KIND_USER_EMOJI_LIST, content = "", tags = tags)
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
-            customEmojiRepo.updateFromEvent(event)
-        }
+        scope.launch { editEmojiList { it.copy(emojis = emojis, setReferences = setRefs) } }
     }
 
     fun addSetToEmojiList(pubkey: String, dTag: String) {
-        val current = customEmojiRepo.userEmojiList.value
-        val emojis = current?.emojis ?: emptyList()
-        val refs = current?.setReferences?.toMutableList() ?: mutableListOf()
-        val newRef = Nip30.buildSetReference(pubkey, dTag)
-        if (newRef !in refs) refs.add(newRef)
-        publishUserEmojiList(emojis, refs)
+        scope.launch { setPackLinked(Nip30.buildSetReference(pubkey, dTag), linked = true) }
     }
 
     fun removeSetFromEmojiList(pubkey: String, dTag: String) {
-        val current = customEmojiRepo.userEmojiList.value
-        val emojis = current?.emojis ?: emptyList()
-        val refs = current?.setReferences?.toMutableList() ?: mutableListOf()
-        refs.remove(Nip30.buildSetReference(pubkey, dTag))
-        publishUserEmojiList(emojis, refs)
+        scope.launch { setPackLinked(Nip30.buildSetReference(pubkey, dTag), linked = false) }
     }
 
-    fun fetchEmojiSets() {
-        val refs = customEmojiRepo.getSetReferences()
-        if (refs.isEmpty()) return
-        val parsed = refs.mapNotNull { ref ->
-            Nip30.parseSetReference(ref)?.let { (_, pubkey, dTag) -> pubkey to dTag }
-        }
-        if (parsed.isEmpty()) return
-        // Send per-author via outbox routing to hit each author's write relays,
-        // with a fallback to read+top relays for authors without known relay lists.
-        val subIds = mutableListOf<String>()
-        for ((pubkey, dTag) in parsed) {
-            val filter = Filter(kinds = listOf(Nip30.KIND_EMOJI_SET), authors = listOf(pubkey), dTags = listOf(dTag), limit = 1)
-            val subId = "emoji-set-${pubkey.take(8)}"
-            subIds.add(subId)
-            val targeted = outboxRouter?.subscribeToUserWriteRelays(subId, pubkey, filter)
-            if (targeted == null || targeted.isEmpty()) {
-                val msg = ClientMessage.req(subId, filter)
-                relayPool.sendToReadRelays(msg)
-                relayPool.sendToTopRelays(msg, maxRelays = 5)
+    /** Add or remove a pack on the user's emoji list. Returns false if it couldn't be saved. */
+    suspend fun setPackLinked(ref: String, linked: Boolean): Boolean =
+        // Run in the account scope so leaving the screen can't interrupt a publish halfway.
+        scope.async {
+            editEmojiList {
+                it.copy(setReferences = if (linked) (it.setReferences + ref).distinct() else it.setReferences - ref)
+            }
+        }.await()
+
+    /**
+     * Apply [edit] on top of the newest emoji list the user's relays have. The list is replaceable, so
+     * publishing from a missing or outdated local copy would erase changes made in other apps.
+     */
+    private suspend fun editEmojiList(edit: (UserEmojiList) -> UserEmojiList): Boolean {
+        val s = getSigner() ?: return false
+        // Diff against what the user was looking at, before any newer copy arrives.
+        val before = customEmojiRepo.userEmojiList.value
+        val after = edit(before ?: UserEmojiList(emptyList(), emptyList(), 0))
+        return emojiListMutex.withLock {
+            try {
+                val fetched = fetchPackEvents(
+                    relayPool,
+                    "emoji-packs-list-${System.nanoTime()}",
+                    listOf(Filter(kinds = listOf(Nip30.KIND_USER_EMOJI_LIST), authors = listOf(s.pubkeyHex), limit = 1)),
+                    (relayPool.getWriteRelayUrls() + RelayConfig.DEFAULT_INDEXER_RELAYS).distinct(),
+                    timeoutMs = 4_000
+                )
+                if (fetched.eoseCount == 0 || getUserPubkey() != s.pubkeyHex) return@withLock false
+                val newest = fetched.events
+                    .filter { it.kind == Nip30.KIND_USER_EMOJI_LIST && it.pubkey == s.pubkeyHex }
+                    .maxByOrNull { it.created_at }
+                val local = customEmojiRepo.userEmojiList.value
+                val baseTags = if (newest != null && newest.created_at >= (local?.createdAt ?: 0)) {
+                    newest.tags
+                } else {
+                    local?.let { Nip30.buildUserEmojiListTags(it.emojis, it.setReferences) }.orEmpty()
+                }
+                val baseCreatedAt = maxOf(newest?.created_at ?: 0, local?.createdAt ?: 0)
+                val event = s.signEvent(
+                    kind = Nip30.KIND_USER_EMOJI_LIST,
+                    content = newest?.content.orEmpty(),
+                    tags = Nip30.applyListEdit(baseTags, before, after),
+                    // Must be strictly newer to replace an edit made within the same second.
+                    createdAt = maxOf(System.currentTimeMillis() / 1000, baseCreatedAt + 1)
+                )
+                relayPool.ensureWriteRelaysConnected()
+                val outcome = relayPool.publishWithConfirmation(event.id) {
+                    relayPool.sendToWriteRelays(ClientMessage.event(event))
+                }
+                if (!outcome.confirmed || getUserPubkey() != s.pubkeyHex) return@withLock false
+                customEmojiRepo.updateFromEvent(event)
+                true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("EmojiPacks", "emoji list update failed: ${e.message}")
+                false
             }
         }
-        // Wait for results then clean up — don't close on first EOSE since that
-        // may be a relay with 0 results while slower relays have the data.
-        scope.launch {
-            delay(4_000)
-            for (subId in subIds) subManager.closeSubscription(subId)
+    }
+
+    /** Load the packs at [refs] from their authors' relays, the user's own, and public indexers. */
+    fun fetchEmojiSets(refs: Collection<String>) {
+        val byAuthor = refs.mapNotNull { Nip30.parseSetReference(it) }.groupBy({ it.second }, { it.third })
+        // Relays limit the number of filters per request.
+        for (authors in byAuthor.entries.chunked(10)) {
+            val filters = authors.map { (pubkey, dTags) ->
+                Filter(kinds = listOf(Nip30.KIND_EMOJI_SET), authors = listOf(pubkey), dTags = dTags, limit = dTags.size)
+            }
+            val relays = authors.flatMap { relayListRepo.getWriteRelays(it.key).orEmpty().take(3) } +
+                relayPool.getPinnedRelayUrls() + RelayConfig.DEFAULT_INDEXER_RELAYS
+            scope.launch {
+                val owner = getUserPubkey()
+                val result = fetchPackEvents(
+                    relayPool, "emoji-packs-sets-${System.nanoTime()}", filters, relays.distinct(), timeoutMs = 8_000
+                )
+                if (getUserPubkey() != owner) return@launch
+                result.events
+                    .filter { event ->
+                        event.kind == Nip30.KIND_EMOJI_SET && Nip30.parseEmojiSet(event)?.dTag in byAuthor[event.pubkey].orEmpty()
+                    }
+                    .distinctBy { it.id }
+                    .forEach { customEmojiRepo.updateFromEvent(it) }
+            }
         }
     }
 }

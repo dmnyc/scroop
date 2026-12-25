@@ -109,7 +109,7 @@ class StartupCoordinator(
     private val processingContext: CoroutineContext,
     private val getUserPubkey: () -> String?,
     private val registerAuthSigner: () -> Unit,
-    private val fetchEmojiSets: () -> Unit,
+    private val fetchEmojiSets: (Collection<String>) -> Unit,
     private val getSigner: () -> NostrSigner?,
     private val scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null
 ) {
@@ -123,6 +123,7 @@ class StartupCoordinator(
     private var startupJob: Job? = null
     private var healthSnapshotJob: Job? = null
     private var notifSeedJob: Job? = null
+    private var emojiSetsJob: Job? = null
 
     var relaysInitialized = false
         private set
@@ -139,6 +140,7 @@ class StartupCoordinator(
         startupJob?.cancel()
         healthSnapshotJob?.cancel()
         notifSeedJob?.cancel()
+        emojiSetsJob?.cancel()
         feedSub.reset()
 
         // Stop lifecycle manager and disconnect relays
@@ -185,6 +187,7 @@ class StartupCoordinator(
         startupJob?.cancel()
         healthSnapshotJob?.cancel()
         notifSeedJob?.cancel()
+        emojiSetsJob?.cancel()
         feedSub.reset()
 
         lifecycleManager.stop()
@@ -613,7 +616,7 @@ class StartupCoordinator(
                 // Use actual relay count to avoid waiting for impossible minCount
                 relayPool.awaitAnyConnected(minCount = minOf(3, relayCount), timeoutMs = 5_000)
                 subscribeSelfData()
-                awaitEmojiListThenFetchSets()
+                watchEmojiSetReferences()
 
                 // Show profile if we didn't have it cached but now have it from self-data
                 if (cachedProfile == null) {
@@ -667,7 +670,7 @@ class StartupCoordinator(
                         val pk = getUserPubkey()
                         if (pk != null) subscribeDmsAndNotifications(pk)
                     }
-                    awaitEmojiListThenFetchSets()
+                    watchEmojiSetReferences()
                 }
 
                 follows = cachedFollows.map { it.pubkey }
@@ -759,20 +762,19 @@ class StartupCoordinator(
      * DM and notification subscriptions are fire-and-forget (not feed-blocking).
      */
     /**
-     * Wait for the emoji list (kind 10030) to arrive from EventRouter before
-     * fetching referenced emoji sets. EOSE signals the relay finished sending but
-     * events may still be buffered in the SharedFlow waiting for processing.
+     * Fetch the emoji sets on the user's list (kind 10030), then any added later. The cached list is
+     * available first; a newer one from relays may reference packs added in another app.
      */
-    private suspend fun awaitEmojiListThenFetchSets() {
-        if (customEmojiRepo.userEmojiList.value != null) {
-            fetchEmojiSets()
-            return
+    private fun watchEmojiSetReferences() {
+        emojiSetsJob?.cancel()
+        emojiSetsJob = scope.launch {
+            var fetched = emptySet<String>()
+            customEmojiRepo.userEmojiList.collect { list ->
+                val refs = list?.setReferences.orEmpty().toSet()
+                fetchEmojiSets(refs - fetched)
+                fetched = refs
+            }
         }
-        // Wait for EventRouter to process the kind 10030 event after EOSE
-        withTimeoutOrNull(3_000) {
-            customEmojiRepo.userEmojiList.first { it != null }
-        }
-        fetchEmojiSets()
     }
 
     /**

@@ -8,7 +8,9 @@ data class EmojiSet(
     val title: String,
     val emojis: List<CustomEmoji>,
     val createdAt: Long
-)
+) {
+    val reference: String get() = Nip30.buildSetReference(pubkey, dTag)
+}
 
 data class UserEmojiList(
     val emojis: List<CustomEmoji>,
@@ -36,7 +38,10 @@ object Nip30 {
     fun parseEmojiSet(event: NostrEvent): EmojiSet? {
         if (event.kind != KIND_EMOJI_SET) return null
         val dTag = event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1) ?: return null
-        val title = event.tags.firstOrNull { it.size >= 2 && it[0] == "title" }?.get(1) ?: dTag
+        // Many published packs use "name" instead of "title".
+        val title = listOf("title", "name").firstNotNullOfOrNull { key ->
+            event.tags.firstOrNull { it.size >= 2 && it[0] == key && it[1].isNotBlank() }?.get(1)
+        } ?: dTag
         val emojis = mutableListOf<CustomEmoji>()
         for (tag in event.tags) {
             if (tag.size >= 3 && tag[0] == "emoji") {
@@ -91,7 +96,7 @@ object Nip30 {
     }
 
     fun parseSetReference(ref: String): Triple<Int, String, String>? {
-        val parts = ref.split(":")
+        val parts = ref.split(":", limit = 3) // d-tags may contain colons
         if (parts.size < 3) return null
         val kind = parts[0].toIntOrNull() ?: return null
         return Triple(kind, parts[1], parts[2])
@@ -99,6 +104,55 @@ object Nip30 {
 
     fun buildSetReference(pubkey: String, dTag: String): String {
         return "$KIND_EMOJI_SET:$pubkey:$dTag"
+    }
+
+    /**
+     * Apply the change from [before] to [after] onto [tags], the newest known kind 10030 tags.
+     * Entries added elsewhere since [before] was loaded, and tags we don't understand, survive.
+     */
+    fun applyListEdit(tags: List<List<String>>, before: UserEmojiList?, after: UserEmojiList): List<List<String>> {
+        val oldTags = before?.let { buildUserEmojiListTags(it.emojis, it.setReferences) }.orEmpty().toSet()
+        val newTags = buildUserEmojiListTags(after.emojis, after.setReferences)
+        val removed = oldTags - newTags.toSet()
+        // Compare only the parts we model: tags can carry extra elements such as relay hints.
+        fun key(tag: List<String>) = tag.take(if (tag.firstOrNull() == "emoji") 3 else 2)
+        val kept = tags.filter { key(it) !in removed }
+        val present = kept.map(::key).toSet()
+        return kept + newTags.filter { it !in oldTags && it !in present }.distinct()
+    }
+
+    /**
+     * Remove [shortcodes] from a user's list. A pack can't be referenced minus some emojis, so only
+     * packs containing a removed emoji are replaced by their remaining emojis; the rest stay linked.
+     * [sets] is keyed by set reference.
+     */
+    fun removeFromList(list: UserEmojiList, sets: Map<String, EmojiSet>, shortcodes: Set<String>): UserEmojiList {
+        val (unpacked, kept) = list.setReferences.partition { ref ->
+            sets[ref]?.emojis.orEmpty().any { it.shortcode in shortcodes }
+        }
+        val emojis = (list.emojis + unpacked.flatMap { sets[it]?.emojis.orEmpty() })
+            .filter { it.shortcode !in shortcodes }
+            .distinctBy { it.shortcode }
+        return list.copy(emojis = emojis, setReferences = kept)
+    }
+
+    /** A pack fit for browsing: only emojis we can render and insert, or null if none are left. */
+    fun parseBrowsablePack(event: NostrEvent): EmojiSet? {
+        if (event.tags.any { it.firstOrNull() == "deleted" }) return null
+        val set = parseEmojiSet(event) ?: return null
+        val usable = set.emojis
+            .filter { shortcodeRegex.matches(":${it.shortcode}:") && it.url.startsWith("https://") }
+            .distinctBy { it.shortcode }
+        return if (usable.isEmpty()) null else set.copy(emojis = usable)
+    }
+
+    private val naddrRegex = Regex("naddr1[02-9ac-hj-np-z]+")
+
+    /** Find an emoji pack address in pasted text: a bare naddr, a nostr: URI, or a web link. */
+    fun parsePackLink(text: String): NostrUriData.AddressRef? {
+        val naddr = naddrRegex.find(text.lowercase())?.value ?: return null
+        val ref = Nip19.decodeNostrUri(naddr) as? NostrUriData.AddressRef ?: return null
+        return ref.takeIf { it.kind == KIND_EMOJI_SET && it.author != null }
     }
 
     /** Extract emoji tags for all :shortcode: references found in content. */

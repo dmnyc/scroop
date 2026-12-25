@@ -76,7 +76,9 @@ import com.scroop.app.ui.screen.UserProfileScreen
 import com.scroop.app.ui.screen.ConsoleScreen
 import com.scroop.app.ui.screen.RelayHealthScreen
 import com.scroop.app.ui.screen.CustomEmojiScreen
+import com.scroop.app.ui.screen.EmojiPacksScreen
 import com.scroop.app.ui.screen.PaymentTargetsScreen
+import com.scroop.app.viewmodel.EmojiPacksViewModel
 import com.scroop.app.ui.screen.SearchScreen
 import com.scroop.app.ui.screen.SocialGraphScreen
 import com.scroop.app.ui.screen.BookmarkSetScreen
@@ -169,6 +171,7 @@ object Routes {
     const val ONBOARDING_FIRST_POST = "onboarding/first-post"
     const val RELAY_DETAIL = "relay_detail/{relayUrl}"
     const val CUSTOM_EMOJIS = "custom_emojis"
+    const val EMOJI_PACKS = "emoji_packs"
     const val PAYMENT_TARGETS = "payment_targets"
     const val HASHTAG_FEED = "hashtag/{tag}"
     const val HASHTAG_SET_FEED = "hashtag_set/{name}/{tags}"
@@ -3038,6 +3041,7 @@ fun WispNavHost(
             CustomEmojiScreen(
                 customEmojiRepo = feedViewModel.customEmojiRepo,
                 onBack = { navController.popBackStack() },
+                onOpenPacks = { navController.navigate(Routes.EMOJI_PACKS) },
                 onCreateSet = { name, emojis -> feedViewModel.createEmojiSet(name, emojis) },
                 onUpdateSet = { dTag, title, emojis -> feedViewModel.updateEmojiSet(dTag, title, emojis) },
                 onDeleteSet = { dTag -> feedViewModel.deleteEmojiSet(dTag) },
@@ -3059,6 +3063,16 @@ fun WispNavHost(
                         }
                     }
                 }
+            )
+        }
+
+        composable(Routes.EMOJI_PACKS) {
+            val emojiPacksViewModel: EmojiPacksViewModel = viewModel()
+            emojiPacksViewModel.init(feedViewModel)
+            EmojiPacksScreen(
+                viewModel = emojiPacksViewModel,
+                eventRepo = feedViewModel.eventRepo,
+                onBack = { navController.popBackStack() }
             )
         }
 

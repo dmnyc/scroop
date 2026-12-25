@@ -115,6 +115,8 @@ class EventRouter(
         if (event.kind in intArrayOf(20, 21, 22)) {
             Log.d("GALLERY", "[EventRouter] received kind=${event.kind} id=${event.id.take(12)} pubkey=${event.pubkey.take(8)} sub=$subscriptionId relay=$relayUrl")
         }
+        // Collected directly by fetchPackEvents; browsing strangers' packs shouldn't fill caches.
+        if (subscriptionId.startsWith(EMOJI_PACKS_SUB_PREFIX)) return
         if (subscriptionId == "dms") {
             if (event.kind == 1059) processGiftWrap(event, relayUrl)
             return

@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -61,6 +62,7 @@ import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.scroop.app.nostr.CustomEmoji
 import com.scroop.app.nostr.EmojiSet
+import com.scroop.app.nostr.Nip30
 import com.scroop.app.repo.CustomEmojiRepository
 import com.scroop.app.ui.component.EmojiLibrarySheet
 import com.scroop.app.ui.component.NsecPasteGuard
@@ -77,12 +79,14 @@ fun CustomEmojiScreen(
     onPublishEmojiList: (List<CustomEmoji>, List<String>) -> Unit,
     onAddSet: (String, String) -> Unit,
     onRemoveSet: (String, String) -> Unit,
-    onUploadEmoji: (ContentResolver, Uri, (String) -> Unit) -> Unit = { _, _, _ -> }
+    onUploadEmoji: (ContentResolver, Uri, (String) -> Unit) -> Unit = { _, _, _ -> },
+    onOpenPacks: () -> Unit = {}
 ) {
     val unicodeEmojis by customEmojiRepo.unicodeEmojis.collectAsState()
     val resolvedEmojis by customEmojiRepo.resolvedEmojis.collectAsState()
     val ownSets by customEmojiRepo.ownSets.collectAsState()
     val userEmojiList by customEmojiRepo.userEmojiList.collectAsState()
+    val linkedSets by customEmojiRepo.linkedSets.collectAsState()
 
     var showEmojiLibrary by remember { mutableStateOf(false) }
     var showCreateSetDialog by remember { mutableStateOf(false) }
@@ -116,6 +120,25 @@ fun CustomEmojiScreen(
                 .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            item {
+                Card(onClick = onOpenPacks, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().padding(16.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Emoji packs", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Find packs made by others and manage the ones you use",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null)
+                    }
+                }
+            }
+
             // Quick Reactions section
             item {
                 Text(
@@ -300,6 +323,12 @@ fun CustomEmojiScreen(
                 }
                 if (managingEmojis) {
                     item {
+                        Text(
+                            "Removing an emoji that came from a pack unlinks that pack and keeps its other emojis. To remove a whole pack, use Emoji packs.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.padding(top = 8.dp)
@@ -312,11 +341,11 @@ fun CustomEmojiScreen(
                             }
                             Button(
                                 onClick = {
-                                    // Rebuild: surviving emojis become direct entries,
-                                    // set references are dropped so removed set emojis don't reappear
-                                    val remaining = resolvedEmojis.filter { it.key !in removedShortcodes }
-                                    val newDirectEmojis = remaining.map { (sc, url) -> CustomEmoji(sc, url) }
-                                    onPublishEmojiList(newDirectEmojis, emptyList())
+                                    userEmojiList?.let { list ->
+                                        val sets = linkedSets.mapNotNull { (ref, set) -> set?.let { ref to it } }.toMap()
+                                        val updated = Nip30.removeFromList(list, sets, removedShortcodes)
+                                        onPublishEmojiList(updated.emojis, updated.setReferences)
+                                    }
                                     managingEmojis = false
                                     removedShortcodes = emptySet()
                                 },
