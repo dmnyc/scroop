@@ -98,6 +98,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -144,6 +145,9 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlinx.coroutines.delay
+
+private const val PREVIEW_DEBOUNCE_MS = 300L
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -621,12 +625,21 @@ fun ComposeScreen(
                     val interactionSource = remember { MutableInteractionSource() }
                     val enabled = !publishing && countdownSeconds == null
 
+                    // The last text both sides agreed on. While the ViewModel still holds it, any
+                    // difference means the field is ahead (typing not collected yet), so writing
+                    // the ViewModel's copy back would drop characters.
+                    val syncedText = remember { arrayOf(content.text) }
+
                     // Sync ViewModel -> TextFieldState (for programmatic updates: upload URL, mention select, etc.)
                     LaunchedEffect(content) {
-                        if (textFieldState.text.toString() != content.text) {
-                            textFieldState.edit {
-                                replace(0, length, content.text)
-                                selection = content.selection
+                        val latest = viewModel.content.value
+                        if (latest.text != syncedText[0]) {
+                            syncedText[0] = latest.text
+                            if (textFieldState.text.toString() != latest.text) {
+                                textFieldState.edit {
+                                    replace(0, length, latest.text)
+                                    selection = latest.selection
+                                }
                             }
                         }
                     }
@@ -636,7 +649,8 @@ fun ComposeScreen(
                         snapshotFlow {
                             textFieldState.text.toString() to textFieldState.selection
                         }.collect { (text, selection) ->
-                            if (text != content.text) {
+                            if (text != viewModel.content.value.text) {
+                                syncedText[0] = text
                                 viewModel.updateContent(TextFieldValue(text, selection))
                             }
                         }
@@ -1053,9 +1067,9 @@ fun ComposeScreen(
                         }
                     }
 
-                    // Live preview
+                    // Live preview. Stays up while typing, to show the post as it will publish.
                     AnimatedVisibility(
-                        visible = !imeVisible && (content.text.isNotBlank() || (pollEnabled && pollOptions.any { it.isNotBlank() })) && eventRepo != null
+                        visible = (content.text.isNotBlank() || (pollEnabled && pollOptions.any { it.isNotBlank() })) && eventRepo != null
                     ) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -1091,9 +1105,17 @@ fun ComposeScreen(
                                         )
                                     }
                                 }
+                                // Wait for a pause in typing before re-rendering, and hold off on
+                                // link cards until the keyboard closes so that half-typed URLs are
+                                // never fetched.
+                                val previewText by produceState(content.text, content.text) {
+                                    delay(PREVIEW_DEBOUNCE_MS)
+                                    value = content.text
+                                }
                                 RichContent(
-                                    content = content.text,
+                                    content = previewText,
                                     emojiMap = resolvedEmojis,
+                                    plainLinks = imeVisible,
                                     eventRepo = eventRepo
                                 )
                                 // Poll preview
