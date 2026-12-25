@@ -8,6 +8,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -116,6 +117,7 @@ import money.scruple.ecash.MintQuoteState
 fun ScrupleWalletScreen(
     viewModel: WalletViewModel,
     onBack: () -> Unit,
+    onProfileClick: (String) -> Unit = {},
     switcherBar: @Composable () -> Unit = {}
 ) {
     val repo = viewModel.scrupleRepo ?: return
@@ -304,6 +306,7 @@ fun ScrupleWalletScreen(
                     federationCount = snapshot?.federations?.size ?: 0,
                     history = history,
                     eventRepo = viewModel.eventRepo,
+                    onProfileClick = onProfileClick,
                     restoreReport = restoreReport,
                     onDismissRestoreReport = { viewModel.dismissScrupleRestoreReport() },
                     onSend = { page = "send" },
@@ -369,7 +372,7 @@ fun ScrupleWalletScreen(
                 "deposit" -> ScrupleDepositContent(repo)
                 "withdraw" -> ScrupleWithdrawContent(repo)
                 "federations" -> ScrupleFederationsContent(repo, onFederationJoined = { viewModel.republishScrupleProfile() })
-                "history" -> ScrupleHistoryContent(history, viewModel.eventRepo)
+                "history" -> ScrupleHistoryContent(history, viewModel.eventRepo, onProfileClick)
                 "showbackup" -> ScrupleShowBackupContent(repo)
             }
             Spacer(Modifier.height(32.dp))
@@ -581,6 +584,7 @@ private fun ScrupleHomeContent(
     federationCount: Int,
     history: List<ScrupleTx>,
     eventRepo: EventRepository?,
+    onProfileClick: (String) -> Unit,
     restoreReport: ScrupleRestoreReport?,
     onDismissRestoreReport: () -> Unit,
     onSend: () -> Unit,
@@ -810,7 +814,7 @@ private fun ScrupleHomeContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     } else {
-        history.take(5).forEach { tx -> ScrupleTxRow(tx, eventRepo) }
+        history.take(5).forEach { tx -> ScrupleTxRow(tx, eventRepo, onProfileClick) }
         if (history.size > 5) {
             TextButton(onClick = onHistory) {
                 Text("View all ${history.size} transactions", color = WheatGoldDark)
@@ -893,14 +897,18 @@ private fun relativeTime(timestampSec: Long): String {
 }
 
 @Composable
-private fun ScrupleTxRow(tx: ScrupleTx, eventRepo: EventRepository?) {
+private fun ScrupleTxRow(tx: ScrupleTx, eventRepo: EventRepository?, onProfileClick: (String) -> Unit) {
     val incoming = tx.kind.incoming
     // Tips carry the other party's Nostr pubkey; resolve their profile (fetched
     // on demand, recomposed when it arrives) so history reads like a conversation.
     val profile = rememberProfile(eventRepo, tx.counterpartyPubkey)
+    val profileTap = tx.counterpartyPubkey?.takeIf { it.isNotBlank() }
+        ?.let { pubkey -> Modifier.clickable { onProfileClick(pubkey) } }
+        ?: Modifier
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(profileTap)
             .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -964,7 +972,11 @@ private fun ScrupleTxRow(tx: ScrupleTx, eventRepo: EventRepository?) {
 }
 
 @Composable
-private fun ScrupleHistoryContent(history: List<ScrupleTx>, eventRepo: EventRepository?) {
+private fun ScrupleHistoryContent(
+    history: List<ScrupleTx>,
+    eventRepo: EventRepository?,
+    onProfileClick: (String) -> Unit
+) {
     Spacer(Modifier.height(8.dp))
     if (history.isEmpty()) {
         Text(
@@ -978,7 +990,7 @@ private fun ScrupleHistoryContent(history: List<ScrupleTx>, eventRepo: EventRepo
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        history.forEach { tx -> ScrupleTxRow(tx, eventRepo) }
+        history.forEach { tx -> ScrupleTxRow(tx, eventRepo, onProfileClick) }
     }
 }
 

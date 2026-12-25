@@ -1228,7 +1228,8 @@ fun WispNavHost(
         composable(Routes.WALLET) {
             WalletScreen(
                 viewModel = walletViewModel,
-                onBack = { navController.popBackStack() }
+                onBack = { navController.popBackStack() },
+                onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") }
             )
         }
 

@@ -324,7 +324,8 @@ private fun WalletSwitcherSegment(
 @Composable
 fun WalletScreen(
     viewModel: WalletViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onProfileClick: (String) -> Unit = {}
 ) {
     val walletState by viewModel.walletState.collectAsState()
     val scrupleWalletState by viewModel.scrupleWalletState.collectAsState()
@@ -359,6 +360,7 @@ fun WalletScreen(
         ScrupleWalletScreen(
             viewModel = viewModel,
             onBack = onBack,
+            onProfileClick = onProfileClick,
             switcherBar = switcherBar
         )
         return
