@@ -94,6 +94,8 @@ import com.scroop.app.repo.scruple.normalizeMnemonicWords
 import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.ScrupleGreen
 import com.scroop.app.ui.component.ScrupleGreenBright
+import com.scroop.app.ui.component.ScrupleSeedQrExport
+import com.scroop.app.ui.component.ScrupleSeedQrScanDialog
 import com.scroop.app.ui.component.rememberProfile
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.viewmodel.WalletState
@@ -1937,6 +1939,7 @@ private fun ScrupleBackupContent(
         TextButton(onClick = { clipboard.setText(AnnotatedString(mnemonic)) }) {
             Text("Copy phrase")
         }
+        ScrupleSeedQrExport(mnemonic)
         Spacer(Modifier.height(12.dp))
         Button(
             onClick = onConfirm,
@@ -1990,6 +1993,8 @@ private fun ScrupleShowBackupContent(repo: ScrupleRepository) {
             )
         }
     }
+    Spacer(Modifier.height(12.dp))
+    ScrupleSeedQrExport(mnemonic.orEmpty())
     Spacer(Modifier.height(8.dp))
     Text(
         "Never share this phrase. Scroop never sends it anywhere.",
@@ -2017,6 +2022,7 @@ private fun ScrupleRestoreContent(
     var customUrlsText by rememberSaveable { mutableStateOf("") }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     var showReplaceConfirm by remember { mutableStateOf(false) }
+    var showScanner by remember { mutableStateOf(false) }
 
     LaunchedEffect(restoreState) {
         if (restoreState is ScrupleRestoreState.Success) {
@@ -2029,6 +2035,17 @@ private fun ScrupleRestoreContent(
     val wordCount = words.size
     val isRestoring = restoreState is ScrupleRestoreState.Restoring
     val errorMessage = (restoreState as? ScrupleRestoreState.Error)?.message
+
+    if (showScanner) {
+        ScrupleSeedQrScanDialog(
+            onPhrase = { phrase ->
+                showScanner = false
+                phraseText = phrase
+                if (errorMessage != null) onClearError()
+            },
+            onDismiss = { showScanner = false }
+        )
+    }
 
     if (showReplaceConfirm) {
         AlertDialog(
@@ -2060,7 +2077,7 @@ private fun ScrupleRestoreContent(
 
     Spacer(Modifier.height(16.dp))
     Text(
-        "Enter your 24-word BIP-39 recovery phrase to recover your Scruple eCash balance and transaction history from the mint.",
+        "Enter or scan your 24-word BIP-39 recovery phrase to recover your Scruple eCash balance and transaction history from the mint.",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
@@ -2131,6 +2148,16 @@ private fun ScrupleRestoreContent(
             fontWeight = if (wordCount == 24) FontWeight.SemiBold else FontWeight.Normal,
             modifier = Modifier.weight(1f)
         )
+        TextButton(onClick = { showScanner = true }, enabled = !isRestoring) {
+            Icon(
+                Icons.Default.QrCodeScanner,
+                contentDescription = null,
+                tint = WheatGoldDark,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("Scan QR", color = WheatGoldDark)
+        }
         TextButton(
             onClick = {
                 val clip = clipboard.getText()?.text ?: return@TextButton

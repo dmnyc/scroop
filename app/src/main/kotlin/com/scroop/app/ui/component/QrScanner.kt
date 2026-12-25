@@ -28,10 +28,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,11 +59,40 @@ fun QrScanner(
     onResult: (String) -> Unit,
     modifier: Modifier = Modifier,
     promptText: String? = null,
+) = QrScanner(
+    onScan = { text, _ ->
+        if (text != null) onResult(text)
+        text != null
+    },
+    modifier = modifier,
+    promptText = promptText
+)
+
+/**
+ * Variant that also exposes the raw payload for binary QR codes, whose decoded text may be null.
+ * [onScan] returns true to accept the code and stop, or false to keep scanning.
+ */
+@Composable
+fun QrScanner(
+    onScan: (text: String?, bytes: ByteArray?) -> Boolean,
+    modifier: Modifier = Modifier,
+    promptText: String? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var hasCameraPermission by remember { mutableStateOf(false) }
     var scanned by remember { mutableStateOf(false) }
+    val currentOnScan by rememberUpdatedState(onScan)
+
+    // The camera is bound to the host lifecycle, which outlives a dialog. Release it here so
+    // it doesn't keep running, or deliver a late result, after the scanner is dismissed.
+    DisposableEffect(Unit) {
+        onDispose {
+            scanned = true
+            val provider = ProcessCameraProvider.getInstance(context)
+            provider.addListener({ provider.get().unbindAll() }, ContextCompat.getMainExecutor(context))
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -145,10 +176,9 @@ fun QrScanner(
                                     )
                                     scanner.process(inputImage)
                                         .addOnSuccessListener { barcodes ->
-                                            val value = barcodes.firstOrNull()?.rawValue
-                                            if (value != null && !scanned) {
-                                                scanned = true
-                                                onResult(value)
+                                            val barcode = barcodes.firstOrNull()
+                                            if (barcode != null && !scanned) {
+                                                scanned = currentOnScan(barcode.rawValue, barcode.rawBytes)
                                             }
                                         }
                                         .addOnCompleteListener { imageProxy.close() }
