@@ -50,6 +50,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -149,6 +150,10 @@ fun ScrupleWalletScreen(
     }
 
     if (page == "restore") {
+        // A relay search can hold a decrypted phrase; drop it however this page is left.
+        DisposableEffect(Unit) {
+            onDispose { viewModel.resetScrupleRelayBackupState() }
+        }
         val isRestoring = restoreState is ScrupleRestoreState.Restoring
         Scaffold(
             topBar = {
@@ -187,6 +192,15 @@ fun ScrupleWalletScreen(
                     .padding(horizontal = 16.dp)
                     .verticalScroll(rememberScrollState())
             ) {
+                ScrupleRelayRestoreSection(
+                    status = viewModel.scrupleRelayRestoreStatus.collectAsState().value,
+                    hasExistingWallet = repo.hasWallet(),
+                    currentBalanceGrains = snapshot?.totalUnspent?.value ?: 0L,
+                    enabled = !isRestoring,
+                    onSearch = { viewModel.searchScrupleRelayBackup() },
+                    onSelect = { viewModel.selectScrupleRelayBackup(it) },
+                    onRestore = { viewModel.restoreScrupleWallet(it) }
+                )
                 ScrupleRestoreContent(
                     hasExistingWallet = repo.hasWallet(),
                     currentBalanceGrains = snapshot?.totalUnspent?.value ?: 0L,
@@ -312,6 +326,7 @@ fun ScrupleWalletScreen(
                     onWithdraw = { page = "withdraw" },
                     onFederations = { page = "federations" },
                     onShowBackup = { page = "showbackup" },
+                    onRelayBackup = { page = "relaybackup" },
                     onRestore = {
                         viewModel.clearScrupleRestoreState()
                         page = "restore"
@@ -331,7 +346,8 @@ fun ScrupleWalletScreen(
         "withdraw" to "Withdraw to L1",
         "federations" to "Federations",
         "history" to "History",
-        "showbackup" to "Recovery phrase"
+        "showbackup" to "Recovery phrase",
+        "relaybackup" to "Relay backup"
     )
 
     Scaffold(
@@ -371,6 +387,7 @@ fun ScrupleWalletScreen(
                 "federations" -> ScrupleFederationsContent(repo, onFederationJoined = { viewModel.republishScrupleProfile() })
                 "history" -> ScrupleHistoryContent(history, viewModel.eventRepo)
                 "showbackup" -> ScrupleShowBackupContent(repo)
+                "relaybackup" -> ScrupleRelayBackupContent(viewModel)
             }
             Spacer(Modifier.height(32.dp))
         }
@@ -442,7 +459,7 @@ private fun ScrupleSetupContent(
             shape = RoundedCornerShape(14.dp)
         ) {
             Text(
-                "Restore from 24 words",
+                "Restore wallet",
                 fontWeight = FontWeight.Medium,
                 style = MaterialTheme.typography.bodyLarge
             )
@@ -589,6 +606,7 @@ private fun ScrupleHomeContent(
     onWithdraw: () -> Unit,
     onFederations: () -> Unit,
     onShowBackup: () -> Unit,
+    onRelayBackup: () -> Unit,
     onRestore: () -> Unit,
     onHistory: () -> Unit
 ) {
@@ -848,8 +866,13 @@ private fun ScrupleHomeContent(
     ScrupleSettingsRow("Federations", "Join or inspect mints", onClick = onFederations)
     ScrupleSettingsRow("Recovery phrase", "Show your 24-word backup", onClick = onShowBackup)
     ScrupleSettingsRow(
-        "Restore from 24 words",
-        "Recover balance and history from a backup phrase",
+        "Backup to Nostr relays",
+        "Optional encrypted copy of your recovery phrase",
+        onClick = onRelayBackup
+    )
+    ScrupleSettingsRow(
+        "Restore wallet",
+        "Recover balance and history from 24 words or a relay backup",
         onClick = onRestore
     )
     ScrupleSettingsRow(
@@ -1992,7 +2015,7 @@ private fun ScrupleShowBackupContent(repo: ScrupleRepository) {
     }
     Spacer(Modifier.height(8.dp))
     Text(
-        "Never share this phrase. Scroop never sends it anywhere.",
+        "Never share this phrase. It only leaves this device if you turn on the encrypted relay backup.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.error
     )

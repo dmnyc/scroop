@@ -726,7 +726,10 @@ class ScrupleRepository(
 
     fun isValidL1Address(address: String): Boolean = ScrupleAddress.isValid(address.trim(), NETWORK)
 
-    /** The wallet's 24-word recovery phrase. Keep on screen only — never in logs or relays. */
+    /**
+     * The wallet's 24-word recovery phrase. Never log it, and never send it anywhere except as
+     * the NIP-44 encrypted relay backup the user explicitly opts in to.
+     */
     suspend fun mnemonic(): String = withWalletLock { requireWallet().mnemonic() }
 
     suspend fun refresh() = withWalletLock {

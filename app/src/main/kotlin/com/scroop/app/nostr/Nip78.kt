@@ -129,6 +129,66 @@ object Nip78 {
     fun extractDTag(event: NostrEvent): String? =
         event.tags.firstOrNull { it.size >= 2 && it[0] == "d" }?.get(1)
 
+    // ─── Scruple eCash wallet backup ──────────────────────────────────
+    //
+    // Same event shape as the Spark backup (24-word phrase, NIP-44 encrypted
+    // to self, one addressable event per wallet) under its own `d` tag prefix
+    // so neither wallet's search, restore, or delete can pick up the other's.
+
+    private const val SCRUPLE_D_TAG_PREFIX = "scruple-wallet-backup"
+
+    fun buildScrupleBackupDTag(mnemonic: String): String =
+        "$SCRUPLE_D_TAG_PREFIX:${computeWalletId(mnemonic)}"
+
+    /** Wallet ID from a Scruple backup's `d` tag, or null if [event] isn't one. */
+    fun extractScrupleWalletId(event: NostrEvent): String? =
+        extractDTag(event)
+            ?.takeIf { it.startsWith("$SCRUPLE_D_TAG_PREFIX:") }
+            ?.removePrefix("$SCRUPLE_D_TAG_PREFIX:")
+
+    /** Build + sign a kind-30078 event carrying the encrypted Scruple phrase. */
+    suspend fun createScrupleBackupEvent(signer: NostrSigner, mnemonic: String): NostrEvent {
+        val normalized = normalizeMnemonic(mnemonic)
+        val encrypted = signer.nip44Encrypt(normalized, signer.pubkeyHex)
+        val tags = listOf(
+            listOf("d", buildScrupleBackupDTag(normalized)),
+            listOf("client", "Scroop"),
+            listOf("encryption", "nip44")
+        )
+        return signer.signEvent(kind = KIND, content = encrypted, tags = tags)
+    }
+
+    /**
+     * Decrypt a Scruple backup. Returns null unless it holds 24 words that
+     * match the wallet ID the event was published under.
+     */
+    suspend fun decryptScrupleBackup(signer: NostrSigner, event: NostrEvent): String? {
+        val walletId = extractScrupleWalletId(event) ?: return null
+        if (event.pubkey != signer.pubkeyHex || isDeletedBackup(event)) return null
+        return try {
+            val mnemonic = normalizeMnemonic(signer.nip44Decrypt(event.content, event.pubkey))
+            mnemonic.takeIf { it.split(" ").size == 24 && computeWalletId(it) == walletId }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Newest live Scruple backup per wallet, most recent first. Tombstones are
+     * dropped only after picking the newest event, so a relay that missed a
+     * delete can't bring the old backup back.
+     */
+    fun latestScrupleBackups(events: List<NostrEvent>): List<NostrEvent> =
+        events
+            .filter { it.kind == KIND && extractScrupleWalletId(it) != null }
+            .groupBy { extractScrupleWalletId(it) }
+            .values
+            .map { versions -> versions.maxWith(compareBy({ it.created_at }, { isDeletedBackup(it) })) }
+            .filterNot { isDeletedBackup(it) }
+            .sortedByDescending { it.created_at }
+
     // ─── NWC connection backup ────────────────────────────────────────
     //
     // Cross-platform NWC URI backup per `NWC_BACKUP_PARITY.md`. iOS
