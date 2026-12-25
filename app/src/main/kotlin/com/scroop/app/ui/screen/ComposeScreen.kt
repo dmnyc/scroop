@@ -55,6 +55,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.then
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -118,7 +119,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
-import com.scroop.app.nostr.Nip19
 import com.scroop.app.nostr.Nip88
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.relay.RelayPool
@@ -130,7 +130,12 @@ import com.scroop.app.R
 import com.scroop.app.ui.component.EmojiShortcodePopup
 import com.scroop.app.ui.component.AltTextEditorDialog
 import com.scroop.app.ui.component.EmojiVisualTransformation
+import com.scroop.app.ui.component.CopyRawText
+import com.scroop.app.ui.component.InlineEmojiOverlay
 import com.scroop.app.ui.component.MentionOutputTransformation
+import com.scroop.app.ui.component.NsecPasteGuard
+import com.scroop.app.ui.component.rawTextInputTransformation
+import com.scroop.app.ui.component.rememberInlineEmojiFieldState
 import com.scroop.app.ui.component.ProfilePicture
 import com.scroop.app.ui.component.RichContent
 import com.scroop.app.ui.component.detectEmojiAutocomplete
@@ -216,19 +221,16 @@ fun ComposeScreen(
         if (uris.isNotEmpty()) viewModel.uploadMedia(uris, context.contentResolver, signer)
     }
 
-    val outputTransformation = remember(profileRepo, resolvedEmojis) {
-        MentionOutputTransformation(
-            resolveDisplayName = { bech32 ->
-                if (profileRepo == null) return@MentionOutputTransformation null
-                try {
-                    val data = Nip19.decodeNostrUri("nostr:$bech32")
-                    if (data is com.scroop.app.nostr.NostrUriData.ProfileRef) {
-                        profileRepo.get(data.pubkey)?.displayString
-                    } else null
-                } catch (_: Exception) { null }
-            },
-            resolvedEmojis = resolvedEmojis
-        )
+    val editorTextStyle = MaterialTheme.typography.bodyLarge.copy(
+        color = MaterialTheme.colorScheme.onSurface
+    )
+    val inlineEmoji = rememberInlineEmojiFieldState(editorTextStyle)
+    val inputTransformation = remember(resolvedEmojis, inlineEmoji) {
+        NsecPasteGuard.inputTransformation
+            .then(rawTextInputTransformation(resolvedEmojis, inlineEmoji.blanks))
+    }
+    val outputTransformation = remember(resolvedEmojis, inlineEmoji) {
+        MentionOutputTransformation(resolvedEmojis, inlineEmoji.blanks)
     }
 
     Scaffold(
@@ -642,48 +644,55 @@ fun ComposeScreen(
                         }
                     }
 
-                    BasicTextField(
-                        state = textFieldState,
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(160.dp)
-                            .contentReceiver(object : ReceiveContentListener {
-                                override fun onReceive(
-                                    transferableContent: TransferableContent
-                                ): TransferableContent? {
-                                    if (!transferableContent.hasMediaType(MediaType.Image)) {
-                                        return transferableContent
+                    CopyRawText(textFieldState) {
+                        BasicTextField(
+                            state = textFieldState,
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp)
+                                .contentReceiver(object : ReceiveContentListener {
+                                    override fun onReceive(
+                                        transferableContent: TransferableContent
+                                    ): TransferableContent? {
+                                        if (!transferableContent.hasMediaType(MediaType.Image)) {
+                                            return transferableContent
+                                        }
+                                        val clipData = transferableContent.clipEntry.clipData
+                                        val uris = (0 until clipData.itemCount)
+                                            .mapNotNull { i -> clipData.getItemAt(i).uri }
+                                        if (uris.isNotEmpty()) {
+                                            viewModel.uploadMedia(uris, context.contentResolver, signer)
+                                        }
+                                        return transferableContent.consume { item -> item.uri != null }
                                     }
-                                    val clipData = transferableContent.clipEntry.clipData
-                                    val uris = (0 until clipData.itemCount)
-                                        .mapNotNull { i -> clipData.getItemAt(i).uri }
-                                    if (uris.isNotEmpty()) {
-                                        viewModel.uploadMedia(uris, context.contentResolver, signer)
-                                    }
-                                    return transferableContent.consume { item -> item.uri != null }
-                                }
-                            }),
-                        enabled = enabled,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                        inputTransformation = com.scroop.app.ui.component.NsecPasteGuard.inputTransformation,
-                        lineLimits = TextFieldLineLimits.MultiLine(),
-                        outputTransformation = outputTransformation,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = MaterialTheme.colorScheme.onSurface
-                        ),
-                        decorator = { innerTextField ->
-                            OutlinedTextFieldDefaults.DecorationBox(
-                                value = textFieldState.text.toString(),
-                                innerTextField = innerTextField,
-                                enabled = enabled,
-                                singleLine = false,
-                                visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
-                                interactionSource = interactionSource,
-                                label = { Text(stringResource(R.string.compose_placeholder)) }
-                            )
-                        }
-                    )
+                                }),
+                            enabled = enabled,
+                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                            inputTransformation = inputTransformation,
+                            lineLimits = TextFieldLineLimits.MultiLine(),
+                            outputTransformation = outputTransformation,
+                            onTextLayout = inlineEmoji.onTextLayout,
+                            scrollState = inlineEmoji.scrollState,
+                            textStyle = editorTextStyle,
+                            decorator = { innerTextField ->
+                                OutlinedTextFieldDefaults.DecorationBox(
+                                    value = textFieldState.text.toString(),
+                                    innerTextField = {
+                                        Box {
+                                            innerTextField()
+                                            InlineEmojiOverlay(inlineEmoji, textFieldState, resolvedEmojis)
+                                        }
+                                    },
+                                    enabled = enabled,
+                                    singleLine = false,
+                                    visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
+                                    interactionSource = interactionSource,
+                                    label = { Text(stringResource(R.string.compose_placeholder)) }
+                                )
+                            }
+                        )
+                    }
 
                     // Attach row with preview toggle
                     Spacer(Modifier.height(4.dp))

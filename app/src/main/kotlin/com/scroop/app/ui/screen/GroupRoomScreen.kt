@@ -58,6 +58,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.then
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Reply
@@ -145,7 +146,12 @@ import com.scroop.app.repo.GroupPreview
 import com.scroop.app.ui.component.EmojiReactionPopup
 import com.scroop.app.ui.component.EmojiShortcodePopup
 import com.scroop.app.ui.component.pendingEmojiReactCallback
+import com.scroop.app.ui.component.CopyRawText
+import com.scroop.app.ui.component.InlineEmojiOverlay
 import com.scroop.app.ui.component.MentionOutputTransformation
+import com.scroop.app.ui.component.NsecPasteGuard
+import com.scroop.app.ui.component.rawTextInputTransformation
+import com.scroop.app.ui.component.rememberInlineEmojiFieldState
 import com.scroop.app.ui.component.insertEmojiShortcode
 import com.scroop.app.ui.component.NoteActions
 import com.scroop.app.ui.component.ProfilePicture
@@ -215,9 +221,6 @@ fun GroupRoomScreen(
 
     // BasicTextField state for GIF keyboard support via contentReceiver
     val textFieldState = remember { TextFieldState() }
-    val groupEmojiTransformation = remember(resolvedEmojis) {
-        MentionOutputTransformation(resolveDisplayName = { null }, resolvedEmojis = resolvedEmojis)
-    }
 
     // TextFieldValue mirror for cursor-aware autocomplete detection
     var tfv by remember { mutableStateOf(TextFieldValue()) }
@@ -569,34 +572,48 @@ fun GroupRoomScreen(
                     lineLimits: TextFieldLineLimits,
                     modifier: Modifier = Modifier
                 ) {
-                    BasicTextField(
-                        state = textFieldState,
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        modifier = modifier
-                            .focusRequester(textFieldFocus)
-                            .onFocusChanged { textFieldFocused = it.isFocused }
-                            .then(pasteImagesModifier),
-                        enabled = uploadProgress == null,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                        inputTransformation = com.scroop.app.ui.component.NsecPasteGuard.inputTransformation,
-                        outputTransformation = groupEmojiTransformation,
-                        lineLimits = lineLimits,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = MaterialTheme.colorScheme.onSurface
-                        ),
-                        decorator = { innerTextField ->
-                            Box {
-                                if (textFieldState.text.isEmpty()) {
-                                    Text(
-                                        stringResource(R.string.placeholder_message),
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-                                    )
-                                }
-                                innerTextField()
-                            }
-                        }
+                    val textStyle = MaterialTheme.typography.bodyLarge.copy(
+                        color = MaterialTheme.colorScheme.onSurface
                     )
+                    val inlineEmoji = rememberInlineEmojiFieldState(textStyle)
+                    val inputTransformation = remember(resolvedEmojis, inlineEmoji) {
+                        NsecPasteGuard.inputTransformation
+                            .then(rawTextInputTransformation(resolvedEmojis, inlineEmoji.blanks))
+                    }
+                    val outputTransformation = remember(resolvedEmojis, inlineEmoji) {
+                        MentionOutputTransformation(resolvedEmojis, inlineEmoji.blanks)
+                    }
+                    CopyRawText(textFieldState) {
+                        BasicTextField(
+                            state = textFieldState,
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = modifier
+                                .focusRequester(textFieldFocus)
+                                .onFocusChanged { textFieldFocused = it.isFocused }
+                                .then(pasteImagesModifier),
+                            enabled = uploadProgress == null,
+                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                            inputTransformation = inputTransformation,
+                            outputTransformation = outputTransformation,
+                            onTextLayout = inlineEmoji.onTextLayout,
+                            scrollState = inlineEmoji.scrollState,
+                            lineLimits = lineLimits,
+                            textStyle = textStyle,
+                            decorator = { innerTextField ->
+                                Box {
+                                    if (textFieldState.text.isEmpty()) {
+                                        Text(
+                                            stringResource(R.string.placeholder_message),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                        )
+                                    }
+                                    innerTextField()
+                                    InlineEmojiOverlay(inlineEmoji, textFieldState, resolvedEmojis)
+                                }
+                            }
+                        )
+                    }
                 }
 
                 Box(modifier = Modifier.weight(1f)) {

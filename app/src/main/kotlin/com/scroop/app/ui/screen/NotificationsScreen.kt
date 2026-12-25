@@ -49,6 +49,10 @@ import androidx.compose.material.icons.outlined.UnfoldLess
 import androidx.compose.material.icons.outlined.UnfoldMore
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import com.scroop.app.ui.component.rawTextInputTransformation
+import com.scroop.app.ui.component.rememberInlineEmojiFieldState
+import com.scroop.app.ui.component.CopyRawText
+import com.scroop.app.ui.component.InlineEmojiOverlay
 import com.scroop.app.ui.component.EmojiReactionPopup
 import com.scroop.app.ui.component.EmojiShortcodePopup
 import com.scroop.app.ui.component.detectEmojiAutocomplete
@@ -1994,37 +1998,45 @@ private fun InlineReplyComposer(
                 }
             })
         }
-        val replyOutputTransformation = remember(resolvedEmojis, resolveDisplayName) {
-            com.scroop.app.ui.component.MentionOutputTransformation(
-                resolveDisplayName = resolveDisplayName ?: { null },
-                resolvedEmojis = resolvedEmojis
+        val replyTextStyle = MaterialTheme.typography.bodyMedium.copy(
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        val inlineEmoji = rememberInlineEmojiFieldState(replyTextStyle)
+        val replyInputTransformation = remember(resolvedEmojis, inlineEmoji) {
+            rawTextInputTransformation(resolvedEmojis, inlineEmoji.blanks)
+        }
+        val replyOutputTransformation = remember(resolvedEmojis, inlineEmoji) {
+            com.scroop.app.ui.component.MentionOutputTransformation(resolvedEmojis, inlineEmoji.blanks)
+        }
+        CopyRawText(textFieldState) {
+            BasicTextField(
+                state = textFieldState,
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                modifier = fieldModifier,
+                inputTransformation = replyInputTransformation,
+                outputTransformation = replyOutputTransformation,
+                onTextLayout = inlineEmoji.onTextLayout,
+                scrollState = inlineEmoji.scrollState,
+                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences
+                ),
+                textStyle = replyTextStyle,
+                decorator = { innerTextField ->
+                    Box {
+                        if (textFieldState.text.isEmpty()) {
+                            Text(
+                                placeholder,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        innerTextField()
+                        InlineEmojiOverlay(inlineEmoji, textFieldState, resolvedEmojis)
+                    }
+                }
             )
         }
-        BasicTextField(
-            state = textFieldState,
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            modifier = fieldModifier,
-            outputTransformation = replyOutputTransformation,
-            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
-            keyboardOptions = KeyboardOptions(
-                capitalization = KeyboardCapitalization.Sentences
-            ),
-            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                color = MaterialTheme.colorScheme.onSurface
-            ),
-            decorator = { innerTextField ->
-                Box {
-                    if (textFieldState.text.isEmpty()) {
-                        Text(
-                            placeholder,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    innerTextField()
-                }
-            }
-        )
         Spacer(Modifier.width(6.dp))
         Box(
             modifier = Modifier
