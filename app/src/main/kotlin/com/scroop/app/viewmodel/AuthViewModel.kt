@@ -2,16 +2,33 @@ package com.scroop.app.viewmodel
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.scroop.app.nostr.Keys
 import com.scroop.app.nostr.Nip19
+import com.scroop.app.nostr.Nip49
 import com.scroop.app.nostr.hexToByteArray
 import com.scroop.app.nostr.toHex
+import com.scroop.app.nostr.wipe
 import com.scroop.app.repo.AccountInfo
 import com.scroop.app.repo.FiatPreferences
 import com.scroop.app.repo.KeyRepository
 import com.scroop.app.repo.SigningMode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Reduces a typed, pasted, or scanned key to the form [AuthViewModel.logIn] matches on:
+ * no whitespace, no `nostr:` scheme, and lowercase if a QR code spelled it in capitals.
+ */
+internal fun normalizeKeyInput(raw: String): String {
+    val trimmed = raw.trim()
+    val key = if (trimmed.startsWith("nostr:", ignoreCase = true)) trimmed.substring("nostr:".length) else trimmed
+    return if (key.none { it in 'a'..'z' }) key.lowercase() else key
+}
 
 class AuthViewModel(app: Application) : AndroidViewModel(app) {
     val keyRepo = KeyRepository(app)
@@ -27,6 +44,19 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _signingMode = MutableStateFlow(if (keyRepo.isLoggedIn()) keyRepo.getSigningMode() else null)
     val signingModeFlow: StateFlow<SigningMode?> = _signingMode
+
+    /** An `ncryptsec1…` waiting for its password. The login screen prompts while this is set. */
+    private val _pendingNcryptsec = MutableStateFlow<String?>(null)
+    val pendingNcryptsec: StateFlow<String?> = _pendingNcryptsec
+
+    private val _unlockingNcryptsec = MutableStateFlow(false)
+    val unlockingNcryptsec: StateFlow<Boolean> = _unlockingNcryptsec
+
+    private var unlockJob: Job? = null
+
+    /** True when the last login found its account already here with a key, and switched to it. */
+    var switchedToExistingAccount: Boolean = false
+        private set
 
     val accountsFlow: StateFlow<List<AccountInfo>> = keyRepo.accountsFlow
 
@@ -62,17 +92,25 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun logIn(): Boolean {
-        val input = _nsecInput.value.trim()
+        val input = normalizeKeyInput(_nsecInput.value)
+        switchedToExistingAccount = false
         if (input.isBlank()) {
             _error.value = "Please enter your key"
             return false
         }
         return when {
             input.startsWith("nsec1") -> loginWithNsec(input)
-            input.startsWith("npub1") -> loginWithNpub(input)
-            input.length == 64 && input.all { it in '0'..'9' || it in 'a'..'f' } -> loginWithPubkeyHex(input)
+            Nip49.isNcryptsec(input) -> {
+                // Not a key until it's decrypted, so hand it to the password prompt.
+                _error.value = null
+                _pendingNcryptsec.value = input
+                false
+            }
+            input.startsWith("npub1") -> loginWithPublicKey("npub") { Nip19.npubDecode(input).toHex() }
+            input.startsWith("nprofile1") -> loginWithPublicKey("nprofile") { Nip19.nprofileDecode(input).pubkey }
+            input.length == 64 && input.all { it in '0'..'9' || it in 'a'..'f' } -> loginWithPublicKey("pubkey") { input }
             else -> {
-                _error.value = "Invalid key format — enter an nsec or npub"
+                _error.value = "Invalid key format — enter an nsec, ncryptsec, or npub"
                 false
             }
         }
@@ -80,14 +118,7 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun loginWithNsec(nsec: String): Boolean {
         return try {
-            val privkey = Nip19.nsecDecode(nsec)
-            val keypair = Keys.fromPrivkey(privkey)
-            keyRepo.saveKeypair(keypair)
-            keyRepo.reloadPrefs(keypair.pubkey.toHex())
-            _npub.value = Nip19.npubEncode(keypair.pubkey)
-            _signingMode.value = SigningMode.LOCAL
-            _nsecInput.value = ""
-            _error.value = null
+            loginWithPrivkey(Nip19.nsecDecode(nsec))
             true
         } catch (e: Exception) {
             _error.value = "Invalid nsec key: ${e.message}"
@@ -95,39 +126,93 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun loginWithNpub(npub: String): Boolean {
-        return try {
-            val pubkey = Nip19.npubDecode(npub)
-            val pubkeyHex = pubkey.toHex()
-            keyRepo.savePubkeyReadOnly(pubkeyHex)
-            keyRepo.reloadPrefs(pubkeyHex)
-            _npub.value = Nip19.npubEncode(pubkey)
-            _signingMode.value = SigningMode.READ_ONLY
+    /** Makes [privkey] the active account, then wipes it. KeyRepository stores its own copy. */
+    private fun loginWithPrivkey(privkey: ByteArray) {
+        try {
+            val keypair = Keys.fromPrivkey(privkey)
+            keyRepo.saveKeypair(keypair)
+            keyRepo.reloadPrefs(keypair.pubkey.toHex())
+            _npub.value = Nip19.npubEncode(keypair.pubkey)
+            _signingMode.value = SigningMode.LOCAL
             _nsecInput.value = ""
             _error.value = null
-            true
-        } catch (e: Exception) {
-            _error.value = "Invalid npub: ${e.message}"
-            false
+        } finally {
+            privkey.wipe()
         }
     }
 
-    private fun loginWithPubkeyHex(hex: String): Boolean {
+    /**
+     * Decrypts the pending `ncryptsec` and logs in with it. scrypt needs 64 MiB and a moment at
+     * the usual settings, so it runs off the main thread. [onUnlocked] only fires on success;
+     * failures land in [error].
+     */
+    fun unlockPendingNcryptsec(password: String, onUnlocked: () -> Unit) {
+        val ncryptsec = _pendingNcryptsec.value ?: return
+        if (_unlockingNcryptsec.value) return
+        _unlockingNcryptsec.value = true
+        _error.value = null
+        switchedToExistingAccount = false
+        unlockJob = viewModelScope.launch {
+            try {
+                loginWithPrivkey(withContext(Dispatchers.Default) { Nip49.decrypt(ncryptsec, password) })
+                _pendingNcryptsec.value = null
+                onUnlocked()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Nip49.Nip49Error.WrongPassword) {
+                _error.value = "Wrong password. Check it and try again."
+            } catch (_: Nip49.Nip49Error.TooExpensive) {
+                _error.value = "This key needs more memory than this device has"
+            } catch (_: Nip49.Nip49Error.Malformed) {
+                _error.value = "This isn't a valid ncryptsec key"
+            } catch (e: Exception) {
+                _error.value = "Couldn't use this key: ${e.message}"
+            } finally {
+                _unlockingNcryptsec.value = false
+            }
+        }
+    }
+
+    /** Closes the password prompt, abandoning any unlock still running. */
+    fun cancelPendingNcryptsec() {
+        unlockJob?.cancel()
+        _pendingNcryptsec.value = null
+        _error.value = null
+    }
+
+    private fun loginWithPublicKey(kind: String, decode: () -> String): Boolean {
         return try {
-            keyRepo.savePubkeyReadOnly(hex)
-            keyRepo.reloadPrefs(hex)
-            _npub.value = Nip19.npubEncode(hex.hexToByteArray())
-            _signingMode.value = SigningMode.READ_ONLY
+            val pubkeyHex = decode()
+            // Saving a read-only account replaces the stored one, private key included. If this
+            // account can already sign, switch to it instead.
+            val existing = keyRepo.getAccountList().find { it.pubkeyHex == pubkeyHex }
+            if (existing != null && existing.signingMode != SigningMode.READ_ONLY) {
+                switchAccount(pubkeyHex)
+                switchedToExistingAccount = true
+            } else {
+                keyRepo.savePubkeyReadOnly(pubkeyHex)
+                keyRepo.reloadPrefs(pubkeyHex)
+                _npub.value = Nip19.npubEncode(pubkeyHex.hexToByteArray())
+                _signingMode.value = SigningMode.READ_ONLY
+            }
             _nsecInput.value = ""
             _error.value = null
             true
         } catch (e: Exception) {
-            _error.value = "Invalid pubkey: ${e.message}"
+            _error.value = "Invalid $kind: ${e.message}"
             false
         }
     }
 
     fun loginWithSigner(pubkeyHex: String, signerPackage: String?) {
+        // Saving a signer account deletes any private key stored for it, which may be the only
+        // copy. Switch to the account as it is; logging out first is how to move it to a signer.
+        switchedToExistingAccount = keyRepo.hasPrivateKeyFor(pubkeyHex)
+        if (switchedToExistingAccount) {
+            switchAccount(pubkeyHex)
+            _error.value = null
+            return
+        }
         keyRepo.savePubkeyOnly(pubkeyHex, signerPackage)
         keyRepo.reloadPrefs(pubkeyHex)
         _npub.value = Nip19.npubEncode(pubkeyHex.hexToByteArray())

@@ -1,6 +1,7 @@
 package com.scroop.app.ui.screen
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -13,12 +14,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Button
@@ -66,7 +70,10 @@ import androidx.compose.ui.res.stringResource
 import com.scroop.app.R
 import com.scroop.app.nostr.RemoteSignerBridge
 import com.scroop.app.nostr.toHex
+import com.scroop.app.ui.component.NcryptsecUnlockDialog
 import com.scroop.app.ui.component.NsecPasteGuard
+import com.scroop.app.ui.component.QrScanner
+import com.scroop.app.ui.component.SecureScreenEffect
 import com.scroop.app.ui.component.TorCornerButton
 import com.scroop.app.viewmodel.AuthViewModel
 
@@ -81,6 +88,7 @@ fun AuthScreen(
     val nsecInput by viewModel.nsecInput.collectAsState()
     val error by viewModel.error.collectAsState()
     var nsecVisible by remember { mutableStateOf(false) }
+    var scanning by remember { mutableStateOf(false) }
     val signerAvailable = remember { RemoteSignerBridge.isSignerAvailable(context) }
 
     // Track when signer login completes so we can navigate after the composable
@@ -107,6 +115,9 @@ fun AuthScreen(
             result
         }
         viewModel.loginWithSigner(pubkeyHex, pkg)
+        if (viewModel.switchedToExistingAccount) {
+            Toast.makeText(context, context.getString(R.string.auth_signer_key_kept), Toast.LENGTH_LONG).show()
+        }
         signerLoginComplete = true
     }
 
@@ -116,9 +127,52 @@ fun AuthScreen(
             NsecPasteGuard.nsecPasteAllowed = false
             // Don't let a typed-but-unsubmitted key linger in the ViewModel
             // after the user backs out of this screen.
+            viewModel.cancelPendingNcryptsec()
             viewModel.updateNsecInput("")
         }
     }
+
+    SecureScreenEffect(enabled = nsecVisible && nsecInput.isNotEmpty())
+
+    val logIn: () -> Unit = {
+        if (viewModel.logIn()) {
+            // npub/hex logins are watch-only; say so explicitly. A
+            // pasted hex private key is indistinguishable from a
+            // pubkey and would otherwise silently lack posting.
+            val notice = when {
+                viewModel.switchedToExistingAccount -> R.string.auth_already_added
+                viewModel.keyRepo.isReadOnly() -> R.string.auth_read_only_notice
+                else -> null
+            }
+            notice?.let { Toast.makeText(context, context.getString(it), Toast.LENGTH_LONG).show() }
+            onAuthenticated(false)
+        }
+    }
+
+    if (scanning) {
+        BackHandler { scanning = false }
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+        ) {
+            IconButton(onClick = { scanning = false }, modifier = Modifier.padding(8.dp)) {
+                Icon(Icons.Outlined.Close, contentDescription = stringResource(R.string.cd_close))
+            }
+            QrScanner(
+                onResult = { scanned ->
+                    scanning = false
+                    viewModel.updateNsecInput(scanned)
+                    logIn()
+                },
+                promptText = stringResource(R.string.auth_scan_prompt)
+            )
+        }
+        return
+    }
+
+    NcryptsecUnlockDialog(viewModel = viewModel, onUnlocked = { onAuthenticated(false) })
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -199,11 +253,19 @@ fun AuthScreen(
                 visualTransformation = if (nsecVisible) VisualTransformation.None else PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                 trailingIcon = {
-                    IconButton(onClick = { nsecVisible = !nsecVisible }) {
-                        Icon(
-                            imageVector = if (nsecVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = if (nsecVisible) stringResource(R.string.auth_hide_key) else stringResource(R.string.auth_show_key)
-                        )
+                    Row {
+                        IconButton(onClick = { nsecVisible = !nsecVisible }) {
+                            Icon(
+                                imageVector = if (nsecVisible) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                contentDescription = if (nsecVisible) stringResource(R.string.auth_hide_key) else stringResource(R.string.auth_show_key)
+                            )
+                        }
+                        IconButton(onClick = { scanning = true }) {
+                            Icon(
+                                imageVector = Icons.Outlined.QrCodeScanner,
+                                contentDescription = stringResource(R.string.wallet_scan_qr_code)
+                            )
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
@@ -212,21 +274,7 @@ fun AuthScreen(
             Spacer(Modifier.height(12.dp))
     
             OutlinedButton(
-                onClick = {
-                    if (viewModel.logIn()) {
-                        // npub/hex logins are watch-only; say so explicitly. A
-                        // pasted hex private key is indistinguishable from a
-                        // pubkey and would otherwise silently lack posting.
-                        if (viewModel.keyRepo.isReadOnly()) {
-                            Toast.makeText(
-                                context,
-                                context.getString(R.string.auth_read_only_notice),
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                        onAuthenticated(false)
-                    }
-                },
+                onClick = logIn,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(stringResource(R.string.auth_log_in))

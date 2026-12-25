@@ -286,6 +286,9 @@ class KeyRepository(private val context: Context) {
 
     fun isLoggedIn(): Boolean = encPrefs.getString("pubkey", null) != null
 
+    /** Whether [pubkeyHex]'s private key is stored here, whichever account is active. */
+    fun hasPrivateKeyFor(pubkeyHex: String): Boolean = encPrefs.contains("privkey_$pubkeyHex")
+
     fun hasKeypair(): Boolean = encPrefs.getString("privkey", null) != null
 
     // --- Anon session tracking (plain prefs — not encrypted, no keys stored) ---
