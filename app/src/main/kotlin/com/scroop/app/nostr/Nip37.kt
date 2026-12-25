@@ -22,6 +22,9 @@ object Nip37 {
         val wrapperEventId: String = ""
     )
 
+    /** NIP-37 marks a deleted draft with blank, unencrypted content. */
+    fun isDeleted(event: NostrEvent): Boolean = event.kind == KIND_DRAFT && event.content.isBlank()
+
     fun newDraftId(): String = UUID.randomUUID().toString()
 
     fun buildDraftTags(dTag: String, innerKind: Int): List<List<String>> {

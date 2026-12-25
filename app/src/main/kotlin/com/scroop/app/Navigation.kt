@@ -1123,6 +1123,9 @@ fun WispNavHost(
             // Initialize PoW toggle from persisted preferences
             LaunchedEffect(Unit) {
                 composeViewModel.initPowState(feedViewModel.powPrefs.isNotePowEnabled())
+                composeViewModel.onDraftPublished = { dTag, relayPool, signer ->
+                    draftsViewModel.deleteDraft(dTag, relayPool, signer, feedViewModel.deletedEventsRepo)
+                }
             }
             // Auto-save draft when leaving compose screen (back button, navigation, etc.)
             DisposableEffect(Unit) {
