@@ -541,11 +541,11 @@ private fun QuotedDmPreview(
         eventRepo?.getProfileData(message.senderPubkey)?.displayString
             ?: message.senderPubkey.take(8) + "…"
     }
-    val accentColor = if (parentIsSent) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.5f)
+    val accentColor = if (parentIsSent) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
     else MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
-    val bgColor = if (parentIsSent) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.15f)
+    val bgColor = if (parentIsSent) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)
     else MaterialTheme.colorScheme.outline.copy(alpha = 0.1f)
-    val textColor = if (parentIsSent) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.8f)
+    val textColor = if (parentIsSent) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.8f)
     else MaterialTheme.colorScheme.onSurfaceVariant
 
     Row(
@@ -589,7 +589,7 @@ private fun ReactionChips(
     resolvedEmojis: Map<String, String> = emptyMap()
 ) {
     val grouped = remember(reactions) { reactions.groupBy { it.emoji } }
-    val pillColor = if (isSent) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.15f)
+    val pillColor = if (isSent) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.15f)
                     else MaterialTheme.colorScheme.outline.copy(alpha = 0.15f)
 
     Row(

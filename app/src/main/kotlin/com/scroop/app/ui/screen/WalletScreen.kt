@@ -2782,7 +2782,7 @@ private fun ReceiveAmountContent(
                 shape = fieldShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = Color.White,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
                     disabledContainerColor = fieldBg,
                     disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant
                 )

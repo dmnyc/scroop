@@ -1,12 +1,59 @@
 package com.scroop.app.ui.theme
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 
 object Themes {
+    const val DEFAULT = "scruple"
+    const val CUSTOM = "custom"
+    const val GRAYSCALE = "grayscale"
+
+    /** Starting accent for the Custom theme. */
+    val DefaultAccent = Color(0xFF78A47B)
+
+    /** Presets that were renamed, so a saved choice keeps working. */
+    private val renamed = mapOf("srcery" to "scruple", "amethyst" to "nostr")
+
     val themes = listOf(
+        // Official Scruple palette, matching the scruple-android wallet.
         ThemePreset(
-            name = "custom",
-            displayName = "Custom",
+            name = "scruple",
+            displayName = "Scruple",
+            dark = ThemeColors(
+                primary = Color(0xFF78A47B),
+                onPrimary = Color(0xFF0C140D),
+                secondary = Color(0xFF9CD4A0),
+                background = Color(0xFF0D100E),
+                surface = Color(0xFF141916),
+                surfaceVariant = Color(0xFF1B221E),
+                onBackground = Color(0xFFEFF3F0),
+                onSurface = Color(0xFFEFF3F0),
+                onSurfaceVariant = Color(0xFF8E9B91),
+                outline = Color(0xFF334137),
+                zapColor = Color(0xFFF7931A),
+                repostColor = Color(0xFF60CD84),
+                bookmarkColor = Color(0xFF78A47B),
+                paidColor = Color(0xFFF0C864)
+            ),
+            light = ThemeColors(
+                primary = Color(0xFF4E7A52),
+                secondary = Color(0xFF5A805D),
+                background = Color(0xFFF6F7F5),
+                surface = Color(0xFFFFFFFF),
+                surfaceVariant = Color(0xFFEEF1EE),
+                onBackground = Color(0xFF1E2A21),
+                onSurface = Color(0xFF1E2A21),
+                onSurfaceVariant = Color(0xFF5B675E),
+                outline = Color(0xFFC7D0C9),
+                zapColor = Color(0xFFB85C00),
+                repostColor = Color(0xFF248A49),
+                bookmarkColor = Color(0xFF4E7A52),
+                paidColor = Color(0xFFB88214)
+            )
+        ),
+        ThemePreset(
+            name = "bitcoin",
+            displayName = "Bitcoin",
             dark = ThemeColors(
                 primary = Color(0xFFFF9800),
                 secondary = Color(0xFFFFB74D),
@@ -25,6 +72,74 @@ object Themes {
             light = ThemeColors(
                 primary = Color(0xFFCC7000),
                 secondary = Color(0xFFFFB74D),
+                background = Color(0xFFECECEC),
+                surface = Color(0xFFF5F5F5),
+                surfaceVariant = Color(0xFFE0E0E0),
+                onBackground = Color(0xFF1C1B1F),
+                onSurface = Color(0xFF1C1B1F),
+                onSurfaceVariant = Color(0xFF6B6B6B),
+                outline = Color(0xFFCCCCCC),
+                zapColor = Color(0xFFB85C00),
+                repostColor = Color(0xFF2E7D32),
+                bookmarkColor = Color(0xFFB85C00),
+                paidColor = Color(0xFFC9A000)
+            )
+        ),
+        ThemePreset(
+            name = "nostr",
+            displayName = "Nostr",
+            dark = ThemeColors(
+                primary = Color(0xFF9966CC),
+                secondary = Color(0xFFDA70D6),
+                background = Color(0xFF1D1A24),
+                surface = Color(0xFF282433),
+                surfaceVariant = Color(0xFF383248),
+                onBackground = Color(0xFFE0D8F0),
+                onSurface = Color(0xFFE0D8F0),
+                onSurfaceVariant = Color(0xFFA898C0),
+                outline = Color(0xFF444058),
+                zapColor = Color(0xFFBB88DD),
+                repostColor = Color(0xFFDA70D6),
+                bookmarkColor = Color(0xFFBB88DD),
+                paidColor = Color(0xFFF0E080)
+            ),
+            light = ThemeColors(
+                primary = Color(0xFF7B4BA8),
+                secondary = Color(0xFFB04DAD),
+                background = Color(0xFFE8E4F0),
+                surface = Color(0xFFD8D4E0),
+                surfaceVariant = Color(0xFFC8C4D0),
+                onBackground = Color(0xFF2A2838),
+                onSurface = Color(0xFF2A2838),
+                onSurfaceVariant = Color(0xFF3A3848),
+                outline = Color(0xFF9890A8),
+                zapColor = Color(0xFF9040A0),
+                repostColor = Color(0xFF6A4A8A),
+                bookmarkColor = Color(0xFF9040A0),
+                paidColor = Color(0xFF7850A0)
+            )
+        ),
+        ThemePreset(
+            name = "custom",
+            displayName = "Custom",
+            dark = ThemeColors(
+                primary = Color(0xFF78A47B),
+                secondary = Color(0xFF9CD4A0),
+                background = Color(0xFF0A0A0B),
+                surface = Color(0xFF1C1C1E),
+                surfaceVariant = Color(0xFF2C2C2E),
+                onBackground = Color(0xFFE0E0E0),
+                onSurface = Color(0xFFE0E0E0),
+                onSurfaceVariant = Color(0xFF9998A0),
+                outline = Color(0xFF38383A),
+                zapColor = Color(0xFF78A47B),
+                repostColor = Color(0xFF4CAF50),
+                bookmarkColor = Color(0xFF78A47B),
+                paidColor = Color(0xFFFFD54F)
+            ),
+            light = ThemeColors(
+                primary = Color(0xFF4E7A52),
+                secondary = Color(0xFF9CD4A0),
                 background = Color(0xFFD8D8D8),
                 surface = Color(0xFFE8E8E8),
                 surfaceVariant = Color(0xFFCDCDCD),
@@ -277,40 +392,6 @@ object Themes {
             )
         ),
         ThemePreset(
-            name = "srcery",
-            displayName = "Srcery",
-            dark = ThemeColors(
-                primary = Color(0xFF7CB860),
-                secondary = Color(0xFF6CA0D0),
-                background = Color(0xFF1C1B19),
-                surface = Color(0xFF262424),
-                surfaceVariant = Color(0xFF303030),
-                onBackground = Color(0xFFBAA67F),
-                onSurface = Color(0xFFBAA67F),
-                onSurfaceVariant = Color(0xFF918175),
-                outline = Color(0xFF3A3A3A),
-                zapColor = Color(0xFFFF5F00),
-                repostColor = Color(0xFF6CA0D0),
-                bookmarkColor = Color(0xFF7CB860),
-                paidColor = Color(0xFFFBC000)
-            ),
-            light = ThemeColors(
-                primary = Color(0xFF508040),
-                secondary = Color(0xFF4A80B0),
-                background = Color(0xFFD4CFC0),
-                surface = Color(0xFFC8C2B4),
-                surfaceVariant = Color(0xFFB4AFA0),
-                onBackground = Color(0xFF1C1B19),
-                onSurface = Color(0xFF1C1B19),
-                onSurfaceVariant = Color(0xFF5A5548),
-                outline = Color(0xFF989088),
-                zapColor = Color(0xFFB84800),
-                repostColor = Color(0xFF4A80B0),
-                bookmarkColor = Color(0xFF508040),
-                paidColor = Color(0xFFA08000)
-            )
-        ),
-        ThemePreset(
             name = "kanagawa",
             displayName = "Kanagawa",
             dark = ThemeColors(
@@ -413,40 +494,6 @@ object Themes {
             )
         ),
         ThemePreset(
-            name = "amethyst",
-            displayName = "Amethyst",
-            dark = ThemeColors(
-                primary = Color(0xFF9966CC),
-                secondary = Color(0xFFDA70D6),
-                background = Color(0xFF1D1A24),
-                surface = Color(0xFF282433),
-                surfaceVariant = Color(0xFF383248),
-                onBackground = Color(0xFFE0D8F0),
-                onSurface = Color(0xFFE0D8F0),
-                onSurfaceVariant = Color(0xFFA898C0),
-                outline = Color(0xFF444058),
-                zapColor = Color(0xFFBB88DD),
-                repostColor = Color(0xFFDA70D6),
-                bookmarkColor = Color(0xFFBB88DD),
-                paidColor = Color(0xFFF0E080)
-            ),
-            light = ThemeColors(
-                primary = Color(0xFF7B4BA8),
-                secondary = Color(0xFFB04DAD),
-                background = Color(0xFFE8E4F0),
-                surface = Color(0xFFD8D4E0),
-                surfaceVariant = Color(0xFFC8C4D0),
-                onBackground = Color(0xFF2A2838),
-                onSurface = Color(0xFF2A2838),
-                onSurfaceVariant = Color(0xFF3A3848),
-                outline = Color(0xFF9890A8),
-                zapColor = Color(0xFF9040A0),
-                repostColor = Color(0xFF6A4A8A),
-                bookmarkColor = Color(0xFF9040A0),
-                paidColor = Color(0xFF7850A0)
-            )
-        ),
-        ThemePreset(
             name = "ruby",
             displayName = "Ruby",
             dark = ThemeColors(
@@ -513,10 +560,94 @@ object Themes {
                 bookmarkColor = Color(0xFF2A68A8),
                 paidColor = Color(0xFF506088)
             )
+        ),
+        // Ethan Schoonover's palette; the light accent is darkened for legibility.
+        ThemePreset(
+            name = "solarized",
+            displayName = "Solarized",
+            dark = ThemeColors(
+                primary = Color(0xFFB58900),
+                onPrimary = Color(0xFF002B36),
+                secondary = Color(0xFF2AA198),
+                background = Color(0xFF002B36),
+                surface = Color(0xFF073642),
+                surfaceVariant = Color(0xFF0A3F4C),
+                onBackground = Color(0xFFEEE8D5),
+                onSurface = Color(0xFFEEE8D5),
+                onSurfaceVariant = Color(0xFF93A1A1),
+                outline = Color(0xFF586E75),
+                zapColor = Color(0xFFCB4B16),
+                repostColor = Color(0xFF859900),
+                bookmarkColor = Color(0xFFB58900),
+                paidColor = Color(0xFFB58900)
+            ),
+            light = ThemeColors(
+                primary = Color(0xFF8A6800),
+                onPrimary = Color(0xFFFFFFFF),
+                secondary = Color(0xFF2AA198),
+                background = Color(0xFFFDF6E3),
+                surface = Color(0xFFEEE8D5),
+                surfaceVariant = Color(0xFFE2DCC8),
+                onBackground = Color(0xFF073642),
+                onSurface = Color(0xFF073642),
+                onSurfaceVariant = Color(0xFF586E75),
+                outline = Color(0xFF93A1A1),
+                zapColor = Color(0xFFCB4B16),
+                repostColor = Color(0xFF6B7B00),
+                bookmarkColor = Color(0xFF8A6800),
+                paidColor = Color(0xFFB58900)
+            )
+        ),
+        // No hue at all, so every channel must stay equal. GrayscaleEffect covers images and emoji.
+        ThemePreset(
+            name = GRAYSCALE,
+            displayName = "Grayscale",
+            dark = ThemeColors(
+                primary = Color(0xFFB0B0B0),
+                onPrimary = Color(0xFF0A0A0A),
+                secondary = Color(0xFF8C8C8C),
+                background = Color(0xFF0E0E0E),
+                surface = Color(0xFF1A1A1A),
+                surfaceVariant = Color(0xFF262626),
+                onBackground = Color(0xFFE6E6E6),
+                onSurface = Color(0xFFE6E6E6),
+                onSurfaceVariant = Color(0xFF949494),
+                outline = Color(0xFF3D3D3D),
+                zapColor = Color(0xFFB0B0B0),
+                repostColor = Color(0xFFD6D6D6),
+                bookmarkColor = Color(0xFFD6D6D6),
+                paidColor = Color(0xFFC4C4C4)
+            ),
+            light = ThemeColors(
+                primary = Color(0xFF4A4A4A),
+                onPrimary = Color(0xFFFFFFFF),
+                secondary = Color(0xFF737373),
+                background = Color(0xFFF2F2F2),
+                surface = Color(0xFFFFFFFF),
+                surfaceVariant = Color(0xFFE4E4E4),
+                onBackground = Color(0xFF1A1A1A),
+                onSurface = Color(0xFF1A1A1A),
+                onSurfaceVariant = Color(0xFF5C5C5C),
+                outline = Color(0xFFBDBDBD),
+                zapColor = Color(0xFF4A4A4A),
+                repostColor = Color(0xFF2E2E2E),
+                bookmarkColor = Color(0xFF2E2E2E),
+                paidColor = Color(0xFF666666)
+            )
         )
     )
 
     fun getTheme(name: String): ThemePreset = themes.find { it.name == name } ?: themes.first()
+
+    /**
+     * Theme to use for a [saved] preference. Custom used to be the implicit default, so someone
+     * who picked an accent color without ever choosing a theme stays on Custom.
+     */
+    fun resolveName(saved: String?, hasCustomAccent: Boolean): String = when (saved) {
+        null -> if (hasCustomAccent) CUSTOM else DEFAULT
+        else -> renamed[saved] ?: saved
+    }
+
     fun getThemeNames(): List<String> = themes.map { it.name }
 }
 
@@ -540,5 +671,10 @@ data class ThemeColors(
     val zapColor: Color,
     val repostColor: Color,
     val bookmarkColor: Color,
-    val paidColor: Color
+    val paidColor: Color,
+    val onPrimary: Color = readableOn(primary)
 )
+
+/** White where it meets AA contrast (4.5:1) on [background], otherwise black, which then always does. */
+fun readableOn(background: Color): Color =
+    if (1.05f / (background.luminance() + 0.05f) >= 4.5f) Color.White else Color.Black
