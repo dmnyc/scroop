@@ -162,6 +162,9 @@ fun PostCard(
     unicodeEmojis: List<String> = emptyList(),
     onOpenEmojiLibrary: (() -> Unit)? = null,
     onMuteThread: (() -> Unit)? = null,
+    /** Set on a revealed muted reply: renders a trailing "Hide" on the "replying to"
+     *  row that re-collapses just this reply (per-row reveal, iOS/web parity). */
+    onHideMuted: (() -> Unit)? = null,
     pollVoteCounts: Map<String, Int> = emptyMap(),
     pollTotalVotes: Int = 0,
     userPollVotes: List<String> = emptyList(),
@@ -282,32 +285,48 @@ fun PostCard(
                 }
             }
         }
-        if (Nip10.isReply(event)) {
-            val replyToPubkey = replyTarget?.pubkey
+        val isReply = Nip10.isReply(event)
+        if (isReply || onHideMuted != null) {
+            val replyToPubkey = if (!isReply) null else replyTarget?.pubkey
                 ?: event.tags.firstOrNull { it.size >= 2 && it[0] == "p" }?.get(1)
             val replyProfile = rememberProfile(eventRepo, replyToPubkey)
             val replyToName = remember(replyToPubkey, replyProfile) {
                 replyProfile?.displayString ?: replyToPubkey?.let { (it.take(8) + "...") }
             }
-            if (replyToName != null) {
+            if (replyToName != null || onHideMuted != null) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(bottom = 4.dp)
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.Reply,
-                    contentDescription = null,
-                    modifier = Modifier.size(14.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = stringResource(R.string.post_replying_to, replyToName),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                if (replyToName != null) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.Reply,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.post_replying_to, replyToName),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (onHideMuted != null) {
+                    Text(
+                        text = stringResource(R.string.thread_tap_to_hide),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clickable(onClick = onHideMuted)
+                            .padding(start = 8.dp)
+                    )
+                }
             }
             }
         }

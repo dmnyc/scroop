@@ -1215,6 +1215,18 @@ fun QuotedNote(
         eventRepo.requestQuotedEvent(eventId, relayHints)
     }
 
+    val fromMutedAuthor by remember(eventRepo, eventId) {
+        eventRepo.observeMutedAuthor(eventId)
+    }.collectAsState(initial = false)
+    // Muting an account evicts its notes, so remember who wrote one that was already showing.
+    val mutedPubkeys = eventRepo.muteRepo?.blockedPubkeys?.collectAsState()?.value.orEmpty()
+    var shownAuthor by remember(eventId) { mutableStateOf<String?>(null) }
+    if (event != null) shownAuthor = event.pubkey
+    if (event == null && (fromMutedAuthor || shownAuthor in mutedPubkeys)) {
+        MutedQuotePlaceholder()
+        return
+    }
+
     // Cap nesting: depth >= 1 means we're already inside a quoted note,
     // so force compact preview to avoid squashed action bars
     val effectiveActions = if (quoteDepth >= 1) null else noteActions
@@ -1505,6 +1517,12 @@ private fun QuotedAddressableNote(
     quoteDepth: Int = 0,
     style: TextStyle
 ) {
+    val mutedPubkeys = eventRepo.muteRepo?.blockedPubkeys?.collectAsState()?.value.orEmpty()
+    if (author in mutedPubkeys) {
+        MutedQuotePlaceholder()
+        return
+    }
+
     val event = rememberAddressableEvent(eventRepo, kind, author, dTag)
 
     LaunchedEffect(eventRepo, kind, author, dTag, relayHints) {
@@ -1550,6 +1568,26 @@ private fun QuotedAddressableNote(
                 )
             }
         }
+    }
+}
+
+/** Shown in place of a quoted note whose author is muted, instead of loading forever. */
+@Composable
+private fun MutedQuotePlaceholder() {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.quote_muted_user),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(14.dp)
+        )
     }
 }
 

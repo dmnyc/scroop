@@ -97,6 +97,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     private val pendingAvailabilityAddresses = mutableSetOf<String>()
     private val eventObservations = KeyedObservation<String, NostrEvent?>(this, ::peekEvent)
     private val addressObservations = KeyedObservation<String, NostrEvent?>(this, ::addressSnapshot)
+    private val mutedObservations = KeyedObservation<String, Boolean>(this, ::isFromMutedAuthor)
     @Volatile private var closed = false
     private val seenEventIds = ConcurrentHashMap.newKeySet<String>()  // thread-safe dedup that doesn't evict
 
@@ -317,6 +318,16 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
      */
     fun observeEvent(id: String): Flow<NostrEvent?> = eventObservations.observe(id)
 
+    /** Whether the cached event [id] is hidden because its author is muted. */
+    private fun isFromMutedAuthor(id: String): Boolean =
+        eventCache[id]?.let { muteRepo?.isBlocked(it.pubkey) } == true
+
+    /**
+     * Tells an event hidden by a muted author apart from one that hasn't arrived, since
+     * [observeEvent] emits null for both.
+     */
+    fun observeMutedAuthor(id: String): Flow<Boolean> = mutedObservations.observe(id)
+
     /** Reactive addressable-event observation keyed by kind:author:d-tag. */
     fun observeAddressableEvent(kind: Int, author: String, dTag: String): Flow<NostrEvent?> =
         addressObservations.observe(addressKey(kind, author, dTag))
@@ -344,7 +355,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     private fun trackIncoming(event: NostrEvent) {
         var dirty = false
         synchronized(this) {
-            if (eventObservations.hasCollectors(event.id)) {
+            if (eventObservations.hasCollectors(event.id) || mutedObservations.hasCollectors(event.id)) {
                 pendingAvailabilityIds.add(event.id)
                 dirty = true
             }
@@ -370,7 +381,10 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         if (pendingAvailabilityIds.isNotEmpty()) {
             val drained = pendingAvailabilityIds.toSet()
             pendingAvailabilityIds.clear()
-            for (id in drained) eventObservations.publish(id)
+            for (id in drained) {
+                eventObservations.publish(id)
+                mutedObservations.publish(id)
+            }
         }
         if (pendingAvailabilityAddresses.isNotEmpty()) {
             val drained = pendingAvailabilityAddresses.toSet()
@@ -383,6 +397,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     private fun republishAvailability() = synchronized(this) {
         eventObservations.publishAll()
         addressObservations.publishAll()
+        mutedObservations.publishAll()
     }
 
     /** Cancel internal emission jobs and complete all observation Flows. */
@@ -392,6 +407,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         scope.cancel()
         eventObservations.close()
         addressObservations.close()
+        mutedObservations.close()
         eventVersionFlows.close()
         profileVersionFlows.close()
     }
@@ -1130,7 +1146,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
         _removedEvents.tryEmit(eventId)
         var dirty = false
         synchronized(this) {
-            if (eventObservations.hasCollectors(eventId)) {
+            if (eventObservations.hasCollectors(eventId) || mutedObservations.hasCollectors(eventId)) {
                 pendingAvailabilityIds.add(eventId)
                 dirty = true
             }
