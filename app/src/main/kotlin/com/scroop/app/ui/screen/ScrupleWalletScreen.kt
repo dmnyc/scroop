@@ -10,6 +10,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -641,7 +642,10 @@ private fun ScrupleBalance(grains: Long, unit: ScrupleBalanceUnit, onToggle: () 
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .fillMaxWidth()
+            // No ripple: it would draw a rectangle behind the number.
             .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
                 onClickLabel = "Switch between grains and scruples",
                 onClick = onToggle
             )
