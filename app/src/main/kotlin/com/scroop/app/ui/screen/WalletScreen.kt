@@ -1509,17 +1509,15 @@ private fun WalletHomeContent(
                         contentDescription = "NWC",
                         modifier = Modifier.height(22.dp)
                     )
-                    if (!nwcNodeAlias.isNullOrBlank()) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            nwcNodeAlias,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        nwcNodeAlias?.takeIf { it.isNotBlank() } ?: stringResource(R.string.wallet_nwc_title),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -5727,20 +5725,16 @@ private fun WalletInfoCard(
                         contentDescription = "NWC",
                         modifier = Modifier.height(22.dp)
                     )
-                    if (!nwcNodeAlias.isNullOrBlank()) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            nwcNodeAlias,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                    } else {
-                        Spacer(Modifier.weight(1f))
-                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        nwcNodeAlias?.takeIf { it.isNotBlank() } ?: stringResource(R.string.wallet_nwc_title),
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
                 if (walletMode == WalletMode.SPARK) Spacer(Modifier.weight(1f))
                 Icon(
