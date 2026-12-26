@@ -1209,7 +1209,7 @@ fun WispNavHost(
             DisposableEffect(Unit) {
                 onDispose {
                     if (composeViewModel.content.value.text.isNotBlank()) {
-                        composeViewModel.saveDraft(feedViewModel.relayPool, replyTarget, activeSigner)
+                        composeViewModel.saveDraft(feedViewModel.relayPool, replyTarget, activeSigner, feedViewModel.customEmojiRepo.resolvedEmojis.value)
                     }
                 }
             }
@@ -1220,7 +1220,7 @@ fun WispNavHost(
                 quoteTo = quoteTarget,
                 onBack = { navController.popBackStack() },
                 onSaveDraft = {
-                    composeViewModel.saveDraft(feedViewModel.relayPool, replyTarget, activeSigner)
+                    composeViewModel.saveDraft(feedViewModel.relayPool, replyTarget, activeSigner, feedViewModel.customEmojiRepo.resolvedEmojis.value)
                     navController.popBackStack()
                 },
                 outboxRouter = feedViewModel.outboxRouter,
@@ -1244,8 +1244,10 @@ fun WispNavHost(
             val userProfile = remember(userPubkey, profileVersion) {
                 userPubkey?.let { feedViewModel.eventRepo.getProfileData(it) }
             }
+            val draftResolvedEmojis by feedViewModel.customEmojiRepo.resolvedEmojis.collectAsState()
             DraftsScreen(
                 viewModel = draftsViewModel,
+                resolvedEmojis = draftResolvedEmojis,
                 onBack = { navController.popBackStack() },
                 onDraftClick = onDraftClick@{ draft ->
                     if (!draft.isEditable) {

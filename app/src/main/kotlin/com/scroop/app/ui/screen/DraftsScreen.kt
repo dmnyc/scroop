@@ -56,7 +56,8 @@ fun DraftsScreen(
     onBack: () -> Unit,
     onDraftClick: (Nip37.Draft) -> Unit,
     onDeleteDraft: (String) -> Unit,
-    userProfile: ProfileData? = null
+    userProfile: ProfileData? = null,
+    resolvedEmojis: Map<String, String> = emptyMap()
 ) {
     val drafts by viewModel.drafts.collectAsState()
 
@@ -84,6 +85,7 @@ fun DraftsScreen(
             DraftsTab(
                 drafts = drafts,
                 userProfile = userProfile,
+                resolvedEmojis = resolvedEmojis,
                 onDraftClick = onDraftClick,
                 onDeleteDraft = onDeleteDraft
             )
@@ -95,6 +97,7 @@ fun DraftsScreen(
 private fun DraftsTab(
     drafts: List<Nip37.Draft>,
     userProfile: ProfileData?,
+    resolvedEmojis: Map<String, String>,
     onDraftClick: (Nip37.Draft) -> Unit,
     onDeleteDraft: (String) -> Unit
 ) {
@@ -109,6 +112,7 @@ private fun DraftsTab(
                 DraftItem(
                     draft = draft,
                     userProfile = userProfile,
+                    resolvedEmojis = resolvedEmojis,
                     onClick = { onDraftClick(draft) },
                     onDelete = { onDeleteDraft(draft.dTag) }
                 )
@@ -122,12 +126,14 @@ private fun DraftsTab(
 private fun DraftItem(
     draft: Nip37.Draft,
     userProfile: ProfileData?,
+    resolvedEmojis: Map<String, String>,
     onClick: () -> Unit,
     onDelete: () -> Unit
 ) {
     val isReply = draft.tags.any { it.size >= 2 && it[0] == "e" }
     val displayName = userProfile?.displayString ?: stringResource(R.string.draft_label)
-    val emojiMap = remember(draft.dTag) { Nip30.parseEmojiTags(draft.tags) }
+    // Drafts saved without emoji tags fall back to the user's own collection.
+    val emojiMap = remember(draft.tags, resolvedEmojis) { resolvedEmojis + Nip30.parseEmojiTags(draft.tags) }
     val imetaMap = remember(draft.dTag) { parseImetaTags(draft.tags) }
 
     Column(
