@@ -1255,7 +1255,6 @@ internal fun TopZapperBanner(
             Spacer(Modifier.width(5.dp))
 
             // Zap icon
-            val useZapBolt = com.scroop.app.ui.util.useBoltIcon()
             val fiatMode = com.scroop.app.ui.util.isFiatMode()
             if (fiatMode) {
                 Icon(
@@ -1263,13 +1262,6 @@ internal fun TopZapperBanner(
                     contentDescription = null,
                     tint = orange,
                     modifier = Modifier.size(16.dp)
-                )
-            } else if (useZapBolt) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_bolt),
-                    contentDescription = null,
-                    tint = orange,
-                    modifier = Modifier.size(13.dp)
                 )
             } else {
                 Icon(

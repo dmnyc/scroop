@@ -13,7 +13,7 @@ enum class WalletMode { NONE, NWC, SPARK, SCRUPLE }
  */
 enum class WalletTab { SCRUPLE, BITCOIN }
 
-enum class BalanceUnit { BITCOIN, LIGHTNING, SATS }
+enum class BalanceUnit { BITCOIN, SATS }
 
 internal interface WalletModeStorage {
     fun contains(key: String): Boolean

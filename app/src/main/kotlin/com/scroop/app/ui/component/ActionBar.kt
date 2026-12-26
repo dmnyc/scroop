@@ -102,7 +102,6 @@ fun ActionBar(
     modifier: Modifier = Modifier
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val useZapBoltIcon = com.scroop.app.ui.util.useBoltIcon()
     val fiatMode = com.scroop.app.ui.util.isFiatMode()
     var showEmojiPicker by remember { mutableStateOf(false) }
     var showRepostMenu by remember { mutableStateOf(false) }
@@ -300,13 +299,6 @@ fun ActionBar(
                         contentDescription = stringResource(R.string.cd_zaps),
                         tint = zapTint,
                         modifier = Modifier.size(22.dp)
-                    )
-                } else if (useZapBoltIcon) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_bolt),
-                        contentDescription = stringResource(R.string.cd_zaps),
-                        tint = zapTint,
-                        modifier = Modifier.size(18.dp)
                     )
                 } else {
                     Icon(

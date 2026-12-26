@@ -161,4 +161,11 @@ class WalletModeStoreTest {
         store.setBitcoinMode(WalletMode.SCRUPLE)
         assertEquals(WalletMode.NONE, store.getBitcoinMode())
     }
+
+    @Test
+    fun `a saved lightning balance unit falls back to sats`() {
+        val storage = FakeStorage()
+        storage.putString("balance_unit", "LIGHTNING")
+        assertEquals(BalanceUnit.SATS, WalletModeStore(storage).getBalanceUnit())
+    }
 }
