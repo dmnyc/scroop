@@ -150,7 +150,16 @@ object Routes {
     const val GROUP_ROOM = "group_room/{encodedRelay}/{groupId}?scrollTo={scrollTo}"
     const val GROUP_DETAIL = "group_detail/{encodedRelay}/{groupId}"
     const val FORUM_CATEGORY = "forum/category/{slug}"
-    const val FORUM_TOPIC = "forum/topic/{topicId}"
+    const val FORUM_TOPIC = "forum/topic/{topicId}?postId={postId}"
+
+    fun forumTopic(topicId: String, postId: String? = null): String {
+        val encodedTopic = android.net.Uri.encode(topicId)
+        return if (postId.isNullOrBlank() || postId == topicId) {
+            "forum/topic/$encodedTopic"
+        } else {
+            "forum/topic/$encodedTopic?postId=${android.net.Uri.encode(postId)}"
+        }
+    }
     const val NOTIFICATIONS = "notifications"
     const val BLOSSOM_SERVERS = "blossom_servers"
     const val WALLET = "wallet"
@@ -456,7 +465,7 @@ fun WispNavHost(
             feedViewModel.notifRepo, feedViewModel.getUserPubkey())
     }
 
-    // Initialize Scruple Talk forum viewmodel with active signer and Scruple eCash wallet
+    // Initialize Scruple Talk forum viewmodel with active signer, repos, and Scruple eCash wallet
     LaunchedEffect(groupListInitKey, npub, activeSigner) {
         feedViewModel.awaitAccountSwitch()
         if (feedViewModel.accountSwitching.value || authViewModel.isAddingAccount) return@LaunchedEffect
@@ -464,9 +473,15 @@ fun WispNavHost(
             fetcher = feedViewModel.metadataFetcher,
             scruple = feedViewModel.scrupleRepo,
             signer = activeSigner,
-            pubkeyHex = feedViewModel.getUserPubkey()
+            pubkeyHex = feedViewModel.getUserPubkey(),
+            eventRepository = feedViewModel.eventRepo,
+            pool = feedViewModel.relayPool,
+            router = feedViewModel.outboxRouter,
+            tipReceiver = feedViewModel.scrupleTipReceiver
         )
     }
+
+    var dmListRequestedTab by remember { mutableStateOf<Int?>(null) }
 
     // Initialize notifications viewmodel with shared repos
     LaunchedEffect(Unit) {
@@ -477,10 +492,27 @@ fun WispNavHost(
         )
     }
 
-    // Resolve deep link URI to a navigation route
-    val deepLinkRoute = remember(deepLinkUri) {
+    // Resolve deep link URI (nostr: or talk.scruple.money forum link) to a navigation route
+    val deepLinkForumTarget = remember(deepLinkUri) {
         val uri = deepLinkUri ?: return@remember null
-        Nip19.decodeNostrUri(uri)?.toRoute()
+        com.scroop.app.nostr.ForumLinks.parseUrl(
+            rawUrl = uri,
+            configuredServerUrl = forumViewModel.serverUrl.value,
+            relayUrl = forumViewModel.config.value.relayUrl
+        )
+    }
+    val deepLinkRoute = remember(deepLinkUri, deepLinkForumTarget) {
+        val uri = deepLinkUri ?: return@remember null
+        when (val forumTarget = deepLinkForumTarget) {
+            is com.scroop.app.nostr.ForumLinkTarget.TopicPost ->
+                Routes.forumTopic(forumTarget.topicId, forumTarget.targetPostId)
+            is com.scroop.app.nostr.ForumLinkTarget.Category ->
+                "forum/category/${android.net.Uri.encode(forumTarget.slug)}"
+            is com.scroop.app.nostr.ForumLinkTarget.Profile ->
+                "profile/${forumTarget.pubkeyHex}"
+            is com.scroop.app.nostr.ForumLinkTarget.Home -> Routes.DM_LIST
+            null -> Nip19.decodeNostrUri(uri)?.toRoute()
+        }
     }
 
     // Handle deep links when app is already past loading (onNewIntent)
@@ -490,6 +522,9 @@ fun WispNavHost(
         val currentDest = navController.currentDestination?.route
         // Only navigate directly if we're past the loading/auth screens
         if (currentDest != null && currentDest !in setOf(Routes.LOADING, Routes.AUTH, Routes.SPLASH, Routes.ONBOARDING_PROFILE)) {
+            if (deepLinkForumTarget is com.scroop.app.nostr.ForumLinkTarget.Home) {
+                dmListRequestedTab = 2
+            }
             onDeepLinkConsumed()
             navController.navigate(route)
         }
@@ -804,9 +839,35 @@ fun WispNavHost(
     var pipFullScreenPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
     var pipFullScreenAspectRatio by remember { mutableStateOf(16f / 9f) }
 
+    val forumLinkUi = remember(forumViewModel, navController) {
+        com.scroop.app.ui.component.ForumLinkUi(
+            forumViewModel = forumViewModel,
+            onOpenForumTopic = { tid, pid ->
+                navController.navigate(Routes.forumTopic(tid, pid))
+            },
+            onOpenForumCategory = { slug ->
+                navController.navigate("forum/category/${android.net.Uri.encode(slug)}")
+            },
+            onOpenForumHome = {
+                dmListRequestedTab = 2
+                navController.navigate(Routes.DM_LIST) {
+                    popUpTo(Routes.FEED) { inclusive = false }
+                    launchSingleTop = true
+                }
+            },
+            onOpenProfile = { pk ->
+                navController.navigate("profile/$pk")
+            },
+            onOpenNote = { eventId ->
+                navController.navigate("thread/$eventId")
+            }
+        )
+    }
+
     Box(modifier = Modifier.padding(innerPadding)) {
     CompositionLocalProvider(
-        LocalScrupleTipUi provides scrupleTipUi
+        LocalScrupleTipUi provides scrupleTipUi,
+        com.scroop.app.ui.component.LocalForumUi provides forumLinkUi
     ) {
     NavHost(
         navController = navController,
@@ -1561,12 +1622,14 @@ fun WispNavHost(
                     navController.navigate("forum/category/${android.net.Uri.encode(slug)}")
                 },
                 onForumTopic = { topicId ->
-                    navController.navigate("forum/topic/${android.net.Uri.encode(topicId)}")
+                    navController.navigate(Routes.forumTopic(topicId))
                 },
                 onGoToWallet = {
                     walletViewModel.selectWalletTab(com.scroop.app.repo.WalletTab.SCRUPLE)
                     navController.navigate(Routes.WALLET)
-                }
+                },
+                requestedTab = dmListRequestedTab,
+                onRequestedTabConsumed = { dmListRequestedTab = null }
             )
         }
 
@@ -1579,25 +1642,43 @@ fun WispNavHost(
                 categorySlug = slug,
                 forumViewModel = forumViewModel,
                 eventRepo = feedViewModel.eventRepo,
+                userPubkey = feedViewModel.getUserPubkey(),
                 onBack = { navController.popBackStack() },
                 onOpenTopic = { topicId ->
-                    navController.navigate("forum/topic/${android.net.Uri.encode(topicId)}")
+                    navController.navigate(Routes.forumTopic(topicId))
                 }
             )
         }
 
         composable(
             Routes.FORUM_TOPIC,
-            arguments = listOf(navArgument("topicId") { type = NavType.StringType })
+            arguments = listOf(
+                navArgument("topicId") { type = NavType.StringType },
+                navArgument("postId") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                }
+            )
         ) { backStackEntry ->
             val topicId = backStackEntry.arguments?.getString("topicId") ?: return@composable
+            val postId = backStackEntry.arguments?.getString("postId")
             com.scroop.app.ui.screen.ForumTopicScreen(
                 topicId = topicId,
+                targetPostId = postId,
                 forumViewModel = forumViewModel,
                 eventRepo = feedViewModel.eventRepo,
                 userPubkey = feedViewModel.getUserPubkey(),
                 onBack = { navController.popBackStack() },
-                onProfileClick = { pk -> navController.navigate("profile/$pk") }
+                onProfileClick = { pk -> navController.navigate("profile/$pk") },
+                onNoteClick = { id -> navController.navigate("thread/$id") },
+                onOpenForumTopic = { tid, pid ->
+                    navController.navigate(Routes.forumTopic(tid, pid))
+                },
+                onGoToWallet = {
+                    walletViewModel.selectWalletTab(com.scroop.app.repo.WalletTab.SCRUPLE)
+                    navController.navigate(Routes.WALLET)
+                }
             )
         }
 

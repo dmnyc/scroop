@@ -4,7 +4,9 @@ import android.util.Log
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Keys
 import com.scroop.app.nostr.LocalSigner
+import com.scroop.app.nostr.Nip7D
 import com.scroop.app.nostr.NipScrupleTips
+import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.NostrSigner
 import com.scroop.app.nostr.ScrupleMintEntry
 import com.scroop.app.relay.RelayConfig
@@ -78,7 +80,10 @@ class ScrupleTipManager(
         isAnonymous: Boolean = false,
         eventId: String? = null,
         aTag: String? = null,
-        eventKind: Int? = null
+        eventKind: Int? = null,
+        forumTopicId: String? = null,
+        forumRelayUrl: String? = null,
+        publishToForumRelay: (suspend (NostrEvent) -> Result<NostrEvent>)? = null
     ) {
         val profile = eventRepo.getProfileData(recipientPubkey)
         val scrupleConfig = eventRepo.getScrupleTipConfig(recipientPubkey)
@@ -163,6 +168,24 @@ class ScrupleTipManager(
                 eventRepo.addEvent(event)
                 if (eventId != null) {
                     eventRepo.markUserScrupleTipped(eventId)
+                }
+                if (forumTopicId != null && publishToForumRelay != null && eventSigner is LocalSigner) {
+                    runCatching {
+                        val normalizedForumRelay = forumRelayUrl?.let { Nip7D.normalizeRelayUrl(it) }
+                        val forumTags = buildList {
+                            add(Nip7D.PROTECTED_TAG)
+                            addAll(tags)
+                            if (!normalizedForumRelay.isNullOrBlank()) {
+                                add(listOf("E", forumTopicId.lowercase(), normalizedForumRelay))
+                            } else {
+                                add(listOf("E", forumTopicId.lowercase()))
+                            }
+                        }
+                        val forumEvent = eventSigner.signEvent(NipScrupleTips.KIND, message, forumTags)
+                        publishToForumRelay(forumEvent)
+                    }.onFailure { err ->
+                        Log.w("ScrupleTips", "Forum relay mirror publish skipped/failed: ${err.message}")
+                    }
                 }
                 Log.i("ScrupleTips", "Sent tip ${amountGrains} grains to ${recipientPubkey.take(8)} event=${event.id.take(8)}")
                 _tipSent.tryEmit(TipSuccess(inFlightKey, recipientPubkey, amountGrains))

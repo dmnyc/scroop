@@ -109,7 +109,7 @@ class Nip7DTest {
     }
 
     @Test
-    fun parseAppConfigAndAdmissionStatus_handleEcashAndOnChainFields() {
+    fun parseAppConfigAndAdmissionStatus_enforceMainnetOnlyEcash() {
         val api = ForumApiClient()
         val configJson = json.parseToJsonElement(
             """
@@ -126,6 +126,7 @@ class Nip7DTest {
                 "enabled": true,
                 "acceptedNetworks": ["mainnet", "testnet"],
                 "mints": [
+                  {"network": "mainnet", "url": "https://scruple.grownostr.org", "federationId": "927995125a1100a2e1ee6d56d048632008d18a52911047bec85b2f7ffbf0f9f5"},
                   {"network": "testnet", "url": "https://testmint.scruple.money", "federationId": "b5786e95336b32259468f7fd2ccf0dfed3619d51896bffcddd17a5f4f0028d5f"}
                 ]
               }
@@ -137,8 +138,34 @@ class Nip7DTest {
         assertEquals("wss://talk.scruple.money", cfg.relayUrl)
         assertEquals(5000L, cfg.requiredGrains)
         assertTrue(cfg.ecash.enabled)
-        assertEquals(listOf("mainnet", "testnet"), cfg.ecash.acceptedNetworks)
+        assertTrue(cfg.isMainnetEcashEnabled)
+        assertEquals(listOf("mainnet"), cfg.ecash.acceptedNetworks)
         assertEquals(1, cfg.ecash.mints.size)
+        assertEquals("mainnet", cfg.ecash.mints.first().network)
+        assertEquals("https://scruple.grownostr.org", cfg.ecash.mints.first().url)
+
+        // A server that only advertises testnet eCash must not enable eCash admission in Scroop
+        val testnetOnlyJson = json.parseToJsonElement(
+            """
+            {
+              "relayUrl": "wss://talk.scruple.money",
+              "requiredGrains": 5000,
+              "network": "mainnet",
+              "ecash": {
+                "enabled": true,
+                "acceptedNetworks": ["testnet"],
+                "mints": [
+                  {"network": "testnet", "url": "https://testmint.scruple.money", "federationId": null}
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val testnetOnlyCfg = api.parseAppConfig(testnetOnlyJson, "https://talk.scruple.money")
+        assertFalse(testnetOnlyCfg.ecash.enabled)
+        assertFalse(testnetOnlyCfg.isMainnetEcashEnabled)
+        assertTrue(testnetOnlyCfg.ecash.acceptedNetworks.isEmpty())
+        assertTrue(testnetOnlyCfg.ecash.mints.isEmpty())
 
         val statusJson = json.parseToJsonElement(
             """
@@ -151,8 +178,8 @@ class Nip7DTest {
               "invoice": null,
               "ecashPayment": {
                 "id": "pay-1",
-                "network": "testnet",
-                "federationId": "b5786e95336b32259468f7fd2ccf0dfed3619d51896bffcddd17a5f4f0028d5f",
+                "network": "mainnet",
+                "federationId": "927995125a1100a2e1ee6d56d048632008d18a52911047bec85b2f7ffbf0f9f5",
                 "grossGrains": 5000,
                 "feeGrains": 1,
                 "netGrains": 4999,
@@ -166,7 +193,7 @@ class Nip7DTest {
         assertTrue(status.whitelisted)
         assertNull(status.invoice)
         assertNotNull(status.ecashPayment)
-        assertEquals("testnet", status.ecashPayment!!.network)
+        assertEquals("mainnet", status.ecashPayment!!.network)
         assertEquals(4999L, status.ecashPayment!!.netGrains)
         assertFalse(Nip7D.hasProtectedTag(listOf(listOf("-", "extra"))))
     }

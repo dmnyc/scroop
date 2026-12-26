@@ -66,10 +66,13 @@ data class ForumAppConfig(
     val blossomUploadMaxBytes: Long = 100L * 1024L * 1024L,
     val ecash: ForumEcashConfig = ForumEcashConfig(
         enabled = true,
-        acceptedNetworks = listOf("mainnet", "testnet"),
+        acceptedNetworks = listOf("mainnet"),
         mints = emptyList()
     )
-)
+) {
+    val isMainnetEcashEnabled: Boolean
+        get() = ecash.enabled && ecash.acceptedNetworks.any { it.equals("mainnet", ignoreCase = true) }
+}
 
 data class ForumInvoice(
     val id: String,
@@ -285,18 +288,22 @@ class ForumApiClient {
 
         val ecashObj = runCatching { obj["ecash"]?.jsonObject }.getOrNull()
         val ecash = if (ecashObj != null) {
-            val enabled = ecashObj["enabled"]?.jsonPrimitive?.booleanOrNull ?: false
+            val rawEnabled = ecashObj["enabled"]?.jsonPrimitive?.booleanOrNull ?: false
             val networks = ecashObj["acceptedNetworks"]?.jsonArray
-                ?.mapNotNull { it.jsonPrimitive.content.takeIf(String::isNotBlank) }
+                ?.mapNotNull { it.jsonPrimitive.content.trim().lowercase().takeIf(String::isNotBlank) }
+                ?.filter { it != "testnet" }
+                ?.distinct()
                 ?: emptyList()
             val mints = ecashObj["mints"]?.jsonArray?.mapNotNull { el ->
                 val m = el.jsonObject
-                val net = m["network"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val net = m["network"]?.jsonPrimitive?.content?.trim()?.lowercase() ?: return@mapNotNull null
+                if (net == "testnet") return@mapNotNull null
                 val url = m["url"]?.jsonPrimitive?.content ?: return@mapNotNull null
                 val fedId = runCatching { m["federationId"]?.jsonPrimitive?.content }
                     .getOrNull()?.takeIf { it.isNotBlank() && it != "null" }
                 ForumEcashMintInfo(network = net, url = url, federationId = fedId)
             } ?: emptyList()
+            val enabled = rawEnabled && networks.contains("mainnet")
             ForumEcashConfig(enabled = enabled, acceptedNetworks = networks, mints = mints)
         } else {
             // Backwards-compatible default when talking to a relay that hasn't exposed `ecash` yet
@@ -340,7 +347,7 @@ class ForumApiClient {
         val ecashPayment = ecashObj?.let {
             ForumEcashReceipt(
                 id = it["id"]?.jsonPrimitive?.content ?: "",
-                network = it["network"]?.jsonPrimitive?.content ?: "testnet",
+                network = it["network"]?.jsonPrimitive?.content ?: "mainnet",
                 federationId = it["federationId"]?.jsonPrimitive?.content ?: "",
                 grossGrains = it["grossGrains"]?.jsonPrimitive?.longOrNull ?: 0L,
                 feeGrains = it["feeGrains"]?.jsonPrimitive?.longOrNull ?: 0L,

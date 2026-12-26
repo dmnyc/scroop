@@ -18,6 +18,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -30,6 +31,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -37,6 +39,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -45,9 +48,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.scroop.app.R
+import com.scroop.app.nostr.Nip7D
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.ForumConnectionState
 import com.scroop.app.viewmodel.ForumViewModel
+import kotlinx.coroutines.launch
 
 private enum class CategorySort { ACTIVITY, NEWEST, REPLIES }
 
@@ -57,13 +62,16 @@ fun ForumCategoryScreen(
     categorySlug: String,
     forumViewModel: ForumViewModel,
     eventRepo: EventRepository,
+    userPubkey: String? = null,
     onBack: () -> Unit,
     onOpenTopic: (String) -> Unit
 ) {
     val config by forumViewModel.config.collectAsState()
+    val serverUrl by forumViewModel.serverUrl.collectAsState()
     val allTopics by forumViewModel.allTopics.collectAsState()
     val indexLoading by forumViewModel.indexLoading.collectAsState()
     val connectionState by forumViewModel.connectionState.collectAsState()
+    val scope = rememberCoroutineScope()
 
     val category = remember(config.categories, categorySlug) {
         config.categories.firstOrNull { it.slug == categorySlug }
@@ -73,6 +81,7 @@ fun ForumCategoryScreen(
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showNewTopicDialog by remember { mutableStateOf(false) }
+    var pendingDeleteTopicId by remember { mutableStateOf<String?>(null) }
 
     val topics = remember(allTopics, categorySlug, sort, searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -236,6 +245,11 @@ fun ForumCategoryScreen(
                             item = item,
                             categoryName = null,
                             eventRepo = eventRepo,
+                            serverUrl = serverUrl,
+                            relayUrl = config.relayUrl,
+                            onDelete = if (userPubkey != null && userPubkey == item.topic.pubkey) {
+                                { pendingDeleteTopicId = item.topic.id }
+                            } else null,
                             onClick = { onOpenTopic(item.topic.id) }
                         )
                         HorizontalDivider(
@@ -257,6 +271,29 @@ fun ForumCategoryScreen(
             onUploadMedia = { bytes, mime -> forumViewModel.uploadMedia(bytes, mime) },
             onPublish = { title, slug, content -> forumViewModel.createTopic(title, slug, content) },
             onTopicCreated = { topicId -> onOpenTopic(topicId) }
+        )
+    }
+
+    pendingDeleteTopicId?.let { delTopicId ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteTopicId = null },
+            title = { Text("Delete topic?") },
+            text = { Text("This publishes a NIP-09 deletion request for this topic on the relay.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDeleteTopicId = null
+                    scope.launch {
+                        forumViewModel.deleteOwnEvent(delTopicId, Nip7D.KIND_FORUM_TOPIC)
+                    }
+                }) {
+                    Text(stringResource(R.string.btn_delete), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteTopicId = null }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            }
         )
     }
 }
