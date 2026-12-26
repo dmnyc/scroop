@@ -4,7 +4,9 @@ import android.util.Log
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Keys
 import com.scroop.app.nostr.LocalSigner
+import com.scroop.app.nostr.Nip7D
 import com.scroop.app.nostr.NipScrupleTips
+import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.NostrSigner
 import com.scroop.app.nostr.ScrupleMintEntry
 import com.scroop.app.relay.RelayConfig
@@ -78,7 +80,10 @@ class ScrupleTipManager(
         isAnonymous: Boolean = false,
         eventId: String? = null,
         aTag: String? = null,
-        eventKind: Int? = null
+        eventKind: Int? = null,
+        forumTopicId: String? = null,
+        forumRelayUrl: String? = null,
+        publishToForumRelay: (suspend (NostrEvent) -> Result<NostrEvent>)? = null
     ) {
         val profile = eventRepo.getProfileData(recipientPubkey)
         val scrupleConfig = eventRepo.getScrupleTipConfig(recipientPubkey)
@@ -102,8 +107,10 @@ class ScrupleTipManager(
             return
         }
         val inFlightKey = eventId ?: aTag ?: recipientPubkey
-        scope.launch(Dispatchers.IO) {
-            inFlightTracker.acquire(inFlightKey)
+        if (!inFlightTracker.tryAcquireExclusive(inFlightKey)) {
+            return
+        }
+        val job = scope.launch(Dispatchers.IO) {
             try {
                 val fed = pickFederation(mints, amountGrains)
                 val swapFee = scrupleRepo.swapFeeGrains(fed.fedId)
@@ -164,6 +171,30 @@ class ScrupleTipManager(
                 if (eventId != null) {
                     eventRepo.markUserScrupleTipped(eventId)
                 }
+                // Mirror to the NIP-70 forum relay when signing locally (including anonymous
+                // tips, which always use a fresh local ephemeral LocalSigner). Non-anonymous
+                // remote-signer accounts skip mirroring to avoid prompting an external signer
+                // twice for one tip; the tip is still fetched into the thread via public relays.
+                if (forumTopicId != null && publishToForumRelay != null && eventSigner is LocalSigner) {
+                    runCatching {
+                        val normalizedForumRelay = forumRelayUrl?.let { Nip7D.normalizeRelayUrl(it) }
+                        val forumTags = buildList {
+                            add(Nip7D.PROTECTED_TAG)
+                            addAll(tags)
+                            if (!normalizedForumRelay.isNullOrBlank()) {
+                                add(listOf("E", forumTopicId.lowercase(), normalizedForumRelay))
+                            } else {
+                                add(listOf("E", forumTopicId.lowercase()))
+                            }
+                        }
+                        val forumEvent = eventSigner.signEvent(NipScrupleTips.KIND, message, forumTags)
+                        publishToForumRelay(forumEvent).getOrThrow()
+                    }.onFailure { err ->
+                        Log.w("ScrupleTips", "Forum relay mirror publish failed: ${err.message}")
+                    }
+                } else if (forumTopicId != null && publishToForumRelay != null) {
+                    Log.d("ScrupleTips", "Skipping NIP-70 forum relay mirror for remote signer; tip published to public relays")
+                }
                 Log.i("ScrupleTips", "Sent tip ${amountGrains} grains to ${recipientPubkey.take(8)} event=${event.id.take(8)}")
                 _tipSent.tryEmit(TipSuccess(inFlightKey, recipientPubkey, amountGrains))
                 scope.launch {
@@ -182,9 +213,10 @@ class ScrupleTipManager(
             } catch (e: LinkageError) {
                 Log.e("ScrupleTips", "Tip failed (native linkage)", e)
                 _tipError.tryEmit("Scruple native library error: ${e.message ?: e::class.simpleName}")
-            } finally {
-                inFlightTracker.release(inFlightKey)
             }
+        }
+        job.invokeOnCompletion {
+            inFlightTracker.release(inFlightKey)
         }
     }
 
@@ -240,6 +272,14 @@ internal class ScrupleKeyTracker {
             counts[key] = (counts[key] ?: 0) + 1
             _activeKeys.value = counts.keys.toSet()
         }
+    }
+
+    /** Atomically acquires [key] only if not currently active; prevents double-sends on rapid re-taps. */
+    fun tryAcquireExclusive(key: String): Boolean = synchronized(lock) {
+        if ((counts[key] ?: 0) > 0) return false
+        counts[key] = 1
+        _activeKeys.value = counts.keys.toSet()
+        true
     }
 
     fun release(key: String) {

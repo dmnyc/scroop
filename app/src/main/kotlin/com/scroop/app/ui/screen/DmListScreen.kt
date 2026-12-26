@@ -92,7 +92,9 @@ fun DmListScreen(
     onGroupRoom: (relayUrl: String, groupId: String) -> Unit = { _, _ -> },
     onForumCategory: (slug: String) -> Unit = {},
     onForumTopic: (topicId: String) -> Unit = {},
-    onGoToWallet: () -> Unit = {}
+    onGoToWallet: () -> Unit = {},
+    requestedTab: Int? = null,
+    onRequestedTabConsumed: () -> Unit = {}
 ) {
     val conversations by viewModel.conversationList.collectAsState()
     val groups by groupListViewModel.groups.collectAsState()
@@ -100,6 +102,12 @@ fun DmListScreen(
     val forumConfig by forumViewModel.config.collectAsState()
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    LaunchedEffect(requestedTab) {
+        if (requestedTab != null) {
+            selectedTab = requestedTab
+            onRequestedTabConsumed()
+        }
+    }
     var showJoinDialog by remember { mutableStateOf(false) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var showDiscoverSheet by remember { mutableStateOf(false) }
@@ -241,6 +249,8 @@ fun DmListScreen(
             categories = forumConfig.categories,
             initialCategorySlug = newTopicCategorySlug,
             blossomEnabled = forumConfig.blossomUrl.isNotBlank(),
+            forumViewModel = forumViewModel,
+            eventRepo = eventRepo,
             onDismiss = { showNewTopicDialog = false },
             onUploadMedia = { bytes, mime -> forumViewModel.uploadMedia(bytes, mime) },
             onPublish = { title, slug, content -> forumViewModel.createTopic(title, slug, content) },

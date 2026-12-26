@@ -71,10 +71,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
@@ -89,8 +92,15 @@ import com.scroop.app.repo.ForumAppConfig
 import com.scroop.app.repo.ForumConnectionState
 import com.scroop.app.repo.scruple.ScrupleRepository
 import com.scroop.app.repo.scruple.formatGrains
+import com.scroop.app.repo.scruple.formatGrainsShort
+import com.scroop.app.ui.component.ForumEventMoreMenu
+import com.scroop.app.ui.component.ForumMentionDropdown
+import com.scroop.app.ui.component.ForumMentionHelper
+import com.scroop.app.ui.component.ForumTrackedMention
 import com.scroop.app.ui.component.ProfilePicture
 import com.scroop.app.ui.component.ScrupleGreen
+import com.scroop.app.ui.component.rememberProfile
+import com.scroop.app.ui.component.scrupleAccentColor
 import com.scroop.app.viewmodel.ForumCategorySummary
 import com.scroop.app.viewmodel.ForumTopicWithStats
 import com.scroop.app.viewmodel.ForumViewModel
@@ -121,6 +131,8 @@ fun ForumTabContent(
 
     var subTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Boards, 1 = Latest
     var showServerDialog by remember { mutableStateOf(false) }
+    var pendingDeleteTopicId by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(forumViewModel) {
         forumViewModel.actionError.collect { msg ->
@@ -343,6 +355,11 @@ fun ForumTabContent(
                                     item = item,
                                     categoryName = categoryNames[item.topic.categorySlug],
                                     eventRepo = eventRepo,
+                                    serverUrl = serverUrl,
+                                    relayUrl = config.relayUrl,
+                                    onDelete = if (userPubkey != null && userPubkey == item.topic.pubkey) {
+                                        { pendingDeleteTopicId = item.topic.id }
+                                    } else null,
                                     onClick = { onOpenTopic(item.topic.id) }
                                 )
                                 HorizontalDivider(
@@ -364,6 +381,29 @@ fun ForumTabContent(
             onSave = { newUrl ->
                 showServerDialog = false
                 forumViewModel.setServerUrl(newUrl)
+            }
+        )
+    }
+
+    pendingDeleteTopicId?.let { delTopicId ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteTopicId = null },
+            title = { Text("Delete topic?") },
+            text = { Text("This publishes a NIP-09 deletion request for this topic on the relay.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDeleteTopicId = null
+                    scope.launch {
+                        forumViewModel.deleteOwnEvent(delTopicId, Nip7D.KIND_FORUM_TOPIC)
+                    }
+                }) {
+                    Text(stringResource(R.string.btn_delete), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteTopicId = null }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
             }
         )
     }
@@ -457,7 +497,7 @@ private fun ForumBoardRow(
         val latestAuthor = summary.latestAuthorPubkey
         val latestAt = summary.latestActivityAt
         if (latest != null && latestAuthor != null && latestAt != null) {
-            val profile = remember(latestAuthor) { eventRepo.getProfileData(latestAuthor) }
+            val profile = rememberProfile(eventRepo, latestAuthor)
             Spacer(Modifier.height(8.dp))
             Surface(
                 shape = RoundedCornerShape(8.dp),
@@ -498,13 +538,23 @@ fun ForumTopicListRow(
     item: ForumTopicWithStats,
     categoryName: String?,
     eventRepo: EventRepository,
+    serverUrl: String = ForumApiClient.DEFAULT_BASE_URL,
+    relayUrl: String = "wss://talk.scruple.money",
+    onDelete: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
-    val authorProfile = remember(item.topic.pubkey) { eventRepo.getProfileData(item.topic.pubkey) }
+    val authorProfile = rememberProfile(eventRepo, item.topic.pubkey)
     val authorName = authorProfile?.displayString ?: (item.topic.pubkey.take(8) + "…")
     val excerpt = remember(item.topic.content) {
         item.topic.content.replace(Regex("\\s+"), " ").trim().take(120)
     }
+    val engagementVersion by remember(eventRepo, item.topic.id) {
+        eventRepo.engagementVersion(item.topic.id)
+    }.collectAsState(initial = 0)
+    val scrupleTipGrains = remember(eventRepo, item.topic.id, engagementVersion) {
+        eventRepo.getScrupleTipGrains(item.topic.id)
+    }
+    val scrupleAccent = scrupleAccentColor()
 
     Column(
         modifier = Modifier
@@ -542,6 +592,15 @@ fun ForumTopicListRow(
                 text = formatForumRelativeTime(item.lastActivityAt),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.width(2.dp))
+            ForumEventMoreMenu(
+                event = item.topic.event,
+                topicId = item.topic.id,
+                serverUrl = serverUrl,
+                relayUrl = relayUrl,
+                isOp = true,
+                onDelete = onDelete
             )
         }
         Spacer(Modifier.height(6.dp))
@@ -598,6 +657,22 @@ fun ForumTopicListRow(
                     )
                 }
             }
+            if (scrupleTipGrains > 0L) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_scruple_symbol),
+                        contentDescription = stringResource(R.string.cd_scruple_tip),
+                        tint = scrupleAccent,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        text = formatGrainsShort(scrupleTipGrains),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scrupleAccent
+                    )
+                }
+            }
         }
     }
 }
@@ -623,12 +698,7 @@ private fun ForumAdmissionGate(
 
     val required = config.requiredGrains
     val hasEnoughWalletBalance = (walletBalanceGrains ?: 0L) >= required
-    val ecashNetworksLabel = remember(config.ecash.acceptedNetworks) {
-        if (config.ecash.acceptedNetworks.isEmpty()) "Mainnet & Testnet"
-        else config.ecash.acceptedNetworks.joinToString(" & ") {
-            it.replaceFirstChar { c -> c.uppercase() }
-        }
-    }
+    val mainnetEcashEnabled = config.isMainnetEcashEnabled
 
     LaunchedEffect(paymentTab) {
         if (paymentTab == 1 && admissionStatus?.invoice == null) {
@@ -711,97 +781,113 @@ private fun ForumAdmissionGate(
                 Spacer(Modifier.height(14.dp))
 
                 if (paymentTab == 0) {
-                    // Instant Scruple eCash Admission
+                    // Instant Mainnet Scruple eCash Admission
                     Text(
-                        text = "Accepted eCash networks: $ecashNetworksLabel",
+                        text = "Accepted eCash network: Mainnet",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
 
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surface
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                    if (!mainnetEcashEnabled) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Scroop eCash Wallet",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = walletBalanceGrains?.let { formatGrains(it) } ?: "Not opened yet",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (hasEnoughWalletBalance) ScrupleGreen else MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                            TextButton(onClick = onOpenWallet) {
-                                Text("Wallet")
-                            }
-                        }
-                    }
-
-                    Spacer(Modifier.height(12.dp))
-
-                    Button(
-                        onClick = onPayWithWallet,
-                        enabled = !busy && hasEnoughWalletBalance,
-                        colors = ButtonDefaults.buttonColors(containerColor = ScrupleGreen),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        if (busy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = Color.White
+                            Text(
+                                text = "Mainnet eCash admission is not yet enabled on this forum server (testnet eCash is no longer supported). Use On-Chain admission instead.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp)
                             )
-                            Spacer(Modifier.width(8.dp))
-                            Text("Redeeming eCash…")
-                        } else {
-                            Text("Pay ${formatGrains(required)} with eCash")
                         }
-                    }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Scroop eCash Wallet (Mainnet)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = walletBalanceGrains?.let { formatGrains(it) } ?: "Not opened yet",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (hasEnoughWalletBalance) ScrupleGreen else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                TextButton(onClick = onOpenWallet) {
+                                    Text("Wallet")
+                                }
+                            }
+                        }
 
-                    if (!hasEnoughWalletBalance) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "Fund your Scruple wallet with at least ${formatGrains(required)} or paste a scashA… bearer token below.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                        Spacer(Modifier.height(12.dp))
 
-                    Spacer(Modifier.height(10.dp))
-                    TextButton(
-                        onClick = { showManualPaste = !showManualPaste },
-                        modifier = Modifier.align(Alignment.CenterHorizontally)
-                    ) {
-                        Text(if (showManualPaste) "Hide manual token input" else "Paste scashA… token manually")
-                    }
-
-                    if (showManualPaste) {
-                        OutlinedTextField(
-                            value = manualToken,
-                            onValueChange = { manualToken = it },
-                            label = { Text("scashA… eCash token") },
-                            placeholder = { Text("scashA…") },
-                            maxLines = 4,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedButton(
-                            onClick = { onPayWithManualToken(manualToken) },
-                            enabled = !busy && manualToken.isNotBlank(),
+                        Button(
+                            onClick = onPayWithWallet,
+                            enabled = !busy && hasEnoughWalletBalance,
+                            colors = ButtonDefaults.buttonColors(containerColor = ScrupleGreen),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Redeem Token & Join")
+                            if (busy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text("Redeeming eCash…")
+                            } else {
+                                Text("Pay ${formatGrains(required)} with Mainnet eCash")
+                            }
+                        }
+
+                        if (!hasEnoughWalletBalance) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "Fund your Scruple wallet with at least ${formatGrains(required)} or paste a mainnet scashA… bearer token below.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+                        TextButton(
+                            onClick = { showManualPaste = !showManualPaste },
+                            modifier = Modifier.align(Alignment.CenterHorizontally)
+                        ) {
+                            Text(if (showManualPaste) "Hide manual token input" else "Paste mainnet scashA… token manually")
+                        }
+
+                        if (showManualPaste) {
+                            OutlinedTextField(
+                                value = manualToken,
+                                onValueChange = { manualToken = it },
+                                label = { Text("Mainnet scashA… eCash token") },
+                                placeholder = { Text("scashA…") },
+                                maxLines = 4,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = { onPayWithManualToken(manualToken) },
+                                enabled = !busy && manualToken.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Redeem Mainnet Token & Join")
+                            }
                         }
                     }
                 } else {
@@ -908,6 +994,8 @@ fun ForumNewTopicDialog(
     categories: List<Nip7D.ForumCategory>,
     initialCategorySlug: String?,
     blossomEnabled: Boolean,
+    forumViewModel: ForumViewModel? = null,
+    eventRepo: EventRepository? = null,
     onDismiss: () -> Unit,
     onUploadMedia: suspend (ByteArray, String) -> Result<String>,
     onPublish: suspend (title: String, categorySlug: String, content: String) -> Result<Nip7D.ForumTopic>,
@@ -923,10 +1011,20 @@ fun ForumNewTopicDialog(
         )
     }
     var title by remember { mutableStateOf("") }
-    var body by remember { mutableStateOf("") }
+    var body by remember { mutableStateOf(TextFieldValue("")) }
+    var bodyMentions by remember { mutableStateOf<List<ForumTrackedMention>>(emptyList()) }
     var submitting by remember { mutableStateOf(false) }
     var uploading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    val forumMemberPubkeys = forumViewModel?.forumMemberPubkeys?.collectAsState()?.value ?: emptySet()
+    val postCountByAuthor = forumViewModel?.postCountByAuthor?.collectAsState()?.value ?: emptyMap()
+    val profileVersion = eventRepo?.profileVersion?.collectAsState()?.value ?: 0
+    val mentionTrigger = remember(body) { ForumMentionHelper.detectTrigger(body) }
+    val mentionCandidates = remember(mentionTrigger, forumMemberPubkeys, postCountByAuthor, profileVersion) {
+        val trigger = mentionTrigger ?: return@remember emptyList()
+        forumViewModel?.searchMentionCandidates(query = trigger.query).orEmpty()
+    }
 
     val mediaPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
@@ -941,7 +1039,10 @@ fun ForumNewTopicDialog(
                 val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
                 onUploadMedia(bytes, mime)
                     .onSuccess { url ->
-                        body = if (body.isBlank()) url else "${body.trimEnd()}\n\n$url"
+                        val cur = body.text
+                        val nextText = if (cur.isBlank()) url else "${cur.trimEnd()}\n\n$url"
+                        bodyMentions = ForumMentionHelper.shiftMentions(cur, nextText, bodyMentions)
+                        body = TextFieldValue(nextText, TextRange(nextText.length))
                     }
                     .onFailure { err ->
                         error = err.message ?: "Media upload failed."
@@ -989,10 +1090,32 @@ fun ForumNewTopicDialog(
                     enabled = !submitting,
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (mentionTrigger != null && mentionCandidates.isNotEmpty()) {
+                    ForumMentionDropdown(
+                        candidates = mentionCandidates,
+                        query = mentionTrigger.query,
+                        onSelect = { candidate ->
+                            val (nextValue, nextMentions) = ForumMentionHelper.insertMention(
+                                value = body,
+                                triggerStart = mentionTrigger.startIndex,
+                                displayName = candidate.profile?.displayString,
+                                pubkey = candidate.pubkey,
+                                mentions = bodyMentions
+                            )
+                            body = nextValue
+                            bodyMentions = nextMentions
+                        }
+                    )
+                }
                 OutlinedTextField(
                     value = body,
-                    onValueChange = { body = it; error = null },
+                    onValueChange = { next ->
+                        bodyMentions = ForumMentionHelper.shiftMentions(body.text, next.text, bodyMentions)
+                        body = next
+                        error = null
+                    },
                     label = { Text("Discussion body") },
+                    placeholder = { Text("Type @ to mention a member…") },
                     minLines = 4,
                     maxLines = 8,
                     enabled = !submitting,
@@ -1029,12 +1152,13 @@ fun ForumNewTopicDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = !submitting && !uploading && title.isNotBlank() && body.isNotBlank(),
+                enabled = !submitting && !uploading && title.isNotBlank() && body.text.isNotBlank(),
                 onClick = {
+                    val resolvedBody = ForumMentionHelper.materializeMentions(body.text, bodyMentions)
                     scope.launch {
                         submitting = true
                         error = null
-                        onPublish(title, selectedSlug, body)
+                        onPublish(title, selectedSlug, resolvedBody)
                             .onSuccess { topic ->
                                 submitting = false
                                 onDismiss()

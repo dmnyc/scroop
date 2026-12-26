@@ -93,6 +93,18 @@ class ScrupleTipReceiver(
 
     private val mutex = Mutex()
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
+    private val noteKeyLock = Any()
+    private val inFlightNoteKeys = HashSet<String>()
+
+    private fun tryAcquireNoteKeys(keys: List<String>): Boolean = synchronized(noteKeyLock) {
+        if (keys.any { it in inFlightNoteKeys }) return false
+        inFlightNoteKeys.addAll(keys)
+        true
+    }
+
+    private fun releaseNoteKeys(keys: List<String>) = synchronized(noteKeyLock) {
+        inFlightNoteKeys.removeAll(keys.toSet())
+    }
 
     /** Refresh reactive claimed state after switching Nostr accounts. */
     fun reload(pubkeyHex: String?) {
@@ -213,26 +225,33 @@ class ScrupleTipReceiver(
             val keys = NipScrupleTips.claimKeys(effectiveFedId, valid)
             if (keys.isEmpty()) return RedeemResult.Failed("No claimable notes in token")
 
-            mutex.withLock {
-                val claimedSet = readClaimed(myPubkey)
-                if (claimedSet.containsAll(keys)) {
-                    markEventClaimedLocked(myPubkey, eventId)
-                    return RedeemResult.AlreadyRedeemed
-                }
+            if (!tryAcquireNoteKeys(keys)) {
+                return RedeemResult.Failed("Redeem already in progress")
             }
+            try {
+                mutex.withLock {
+                    val claimedSet = readClaimed(myPubkey)
+                    if (claimedSet.containsAll(keys)) {
+                        markEventClaimedLocked(myPubkey, eventId)
+                        return RedeemResult.AlreadyRedeemed
+                    }
+                }
 
-            scrupleRepo.receive(
-                token = token,
-                isTip = true,
-                tipperPubkey = senderPubkey,
-                historyId = "tip-rx:${eventId.lowercase()}",
-            )
+                scrupleRepo.receive(
+                    token = token,
+                    isTip = true,
+                    tipperPubkey = senderPubkey,
+                    historyId = "tip-rx:${eventId.lowercase()}",
+                )
 
-            mutex.withLock {
-                val claimedSet = readClaimed(myPubkey).toMutableSet()
-                claimedSet.addAll(keys)
-                writeClaimed(myPubkey, claimedSet)
-                markEventClaimedLocked(myPubkey, eventId)
+                mutex.withLock {
+                    val claimedSet = readClaimed(myPubkey).toMutableSet()
+                    claimedSet.addAll(keys)
+                    writeClaimed(myPubkey, claimedSet)
+                    markEventClaimedLocked(myPubkey, eventId)
+                }
+            } finally {
+                releaseNoteKeys(keys)
             }
 
             val amount = valid.notes.sumOf { it.amount.value }
@@ -269,24 +288,23 @@ class ScrupleTipReceiver(
         val keys = NipScrupleTips.claimKeys(fedId, info)
         if (keys.isEmpty()) return NoteTokenRedeemResult.Failed("Token contains no notes")
 
-        val myPubkey = getUserPubkey()
-        if (myPubkey != null) {
-            mutex.withLock {
-                if (readClaimed(myPubkey).containsAll(keys)) {
-                    _claimedNoteKeys.update { it + keys }
-                    return NoteTokenRedeemResult.AlreadyRedeemed
-                }
-            }
-        } else if (_claimedNoteKeys.value.containsAll(keys)) {
-            return NoteTokenRedeemResult.AlreadyRedeemed
-        }
-
-        val flightKey = "note:${keys.first()}"
-        if (!inFlight.add(flightKey)) {
+        if (!tryAcquireNoteKeys(keys)) {
             return NoteTokenRedeemResult.Failed("Redeem already in progress")
         }
 
         try {
+            val myPubkey = getUserPubkey()
+            if (myPubkey != null) {
+                mutex.withLock {
+                    if (readClaimed(myPubkey).containsAll(keys)) {
+                        _claimedNoteKeys.update { it + keys }
+                        return NoteTokenRedeemResult.AlreadyRedeemed
+                    }
+                }
+            } else if (_claimedNoteKeys.value.containsAll(keys)) {
+                return NoteTokenRedeemResult.AlreadyRedeemed
+            }
+
             if (!scrupleRepo.isConnected.value) {
                 if (!scrupleRepo.hasWallet()) {
                     return NoteTokenRedeemResult.NoWallet
@@ -343,7 +361,7 @@ class ScrupleTipReceiver(
             Log.w("ScrupleTips", "Note token redeem failed: $msg")
             return NoteTokenRedeemResult.Failed(msg)
         } finally {
-            inFlight.remove(flightKey)
+            releaseNoteKeys(keys)
         }
     }
 
@@ -367,29 +385,36 @@ class ScrupleTipReceiver(
         val keys = NipScrupleTips.claimKeys(tip.fedId, valid)
         if (keys.isEmpty()) return
 
-        mutex.withLock {
-            val claimedSet = readClaimed(myPubkey)
-            if (claimedSet.containsAll(keys)) {
-                markEventClaimedLocked(myPubkey, tip.eventId)
-                return
+        // Reserve claim keys across concurrent events (e.g. original + forum-mirror kind:9322
+        // sharing the same eCash notes) so only one coroutine calls scrupleRepo.receive().
+        if (!tryAcquireNoteKeys(keys)) return
+        try {
+            mutex.withLock {
+                val claimedSet = readClaimed(myPubkey)
+                if (claimedSet.containsAll(keys)) {
+                    markEventClaimedLocked(myPubkey, tip.eventId)
+                    return
+                }
             }
-        }
 
-        // SDK swaps every note in the token into our HD keychain in one STARK swap.
-        scrupleRepo.receive(
-            token = tip.token,
-            isTip = true,
-            tipperPubkey = tip.senderPubkey,
-            historyId = "tip-rx:${tip.eventId.lowercase()}",
-            historyMemo = tip.message.trim(),
-            timestampSec = tip.createdAt,
-        )
+            // SDK swaps every note in the token into our HD keychain in one STARK swap.
+            scrupleRepo.receive(
+                token = tip.token,
+                isTip = true,
+                tipperPubkey = tip.senderPubkey,
+                historyId = "tip-rx:${tip.eventId.lowercase()}",
+                historyMemo = tip.message.trim(),
+                timestampSec = tip.createdAt,
+            )
 
-        mutex.withLock {
-            val claimedSet = readClaimed(myPubkey).toMutableSet()
-            claimedSet.addAll(keys)
-            writeClaimed(myPubkey, claimedSet)
-            markEventClaimedLocked(myPubkey, tip.eventId)
+            mutex.withLock {
+                val claimedSet = readClaimed(myPubkey).toMutableSet()
+                claimedSet.addAll(keys)
+                writeClaimed(myPubkey, claimedSet)
+                markEventClaimedLocked(myPubkey, tip.eventId)
+            }
+        } finally {
+            releaseNoteKeys(keys)
         }
 
         val amount = valid.notes.sumOf { it.amount.value }
