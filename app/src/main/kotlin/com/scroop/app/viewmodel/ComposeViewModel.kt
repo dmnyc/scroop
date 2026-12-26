@@ -274,6 +274,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     var currentDraftId: String? = null
         private set
 
+    /** Called once a post that came from a saved draft is out, to delete that draft. */
+    var onDraftPublished: ((dTag: String, relayPool: RelayPool, signer: NostrSigner) -> Unit)? = null
+
     fun init(
         profileRepo: ProfileRepository,
         contactRepo: ContactRepository,
@@ -794,6 +797,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
         // Hand off to PowManager for background mining if PoW enabled
         if (_powEnabled.value && powManager != null) {
+            val draftId = takeDraftId()
             powManager.submitNote(
                 signer = signer,
                 content = finalContent,
@@ -801,6 +805,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 kind = eventKind,
                 inboxPubkeys = inboxPubkeys,
                 onPublished = {
+                    // Only now: mining can fail or be canceled, and the draft is the only copy left.
+                    deleteDraftOnPublish(relayPool, signer, draftId)
                     if (replyTo != null) {
                         eventRepo?.addReplyCount(replyTo.id, "pow-pending")
                         val rootId = Nip10.getRootId(replyTo)
@@ -810,7 +816,6 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     }
                 }
             )
-            deleteDraftOnPublish(relayPool, signer)
             _content.value = TextFieldValue()
             _mentions.value = emptyList()
             savedStateHandle.remove<String>("draft_content")
@@ -1137,25 +1142,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
     }
 
-    fun deleteDraftOnPublish(relayPool: RelayPool, signer: NostrSigner?) {
-        val dTag = currentDraftId ?: return
-        if (signer == null) return
-        currentDraftId = null
+    /** Hands off the draft being edited, so later edits start a new one. */
+    private fun takeDraftId(): String? = currentDraftId.also { currentDraftId = null }
 
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
-            try {
-                val tags = Nip37.buildDraftTags(dTag, 1)
-                val encrypted = signer.nip44Encrypt("", signer.pubkeyHex)
-                val event = signer.signEvent(
-                    kind = Nip37.KIND_DRAFT,
-                    content = encrypted,
-                    tags = tags
-                )
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-            } catch (_: Exception) {
-                // Best effort
-            }
-        }
+    private fun deleteDraftOnPublish(relayPool: RelayPool, signer: NostrSigner, dTag: String? = takeDraftId()) {
+        if (dTag != null) onDraftPublished?.invoke(dTag, relayPool, signer)
     }
 
     fun clear() {

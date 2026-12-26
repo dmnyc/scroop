@@ -30,6 +30,9 @@ object Nip37 {
             tags.firstOrNull { it.size >= 2 && it[0] == name }?.get(1)?.takeIf { it.isNotBlank() }
     }
 
+    /** NIP-37 marks a deleted draft with blank, unencrypted content. */
+    fun isDeleted(event: NostrEvent): Boolean = event.kind == KIND_DRAFT && event.content.isBlank()
+
     fun newDraftId(): String = UUID.randomUUID().toString()
 
     fun buildDraftTags(dTag: String, innerKind: Int): List<List<String>> {
