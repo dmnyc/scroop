@@ -37,6 +37,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -91,7 +92,6 @@ import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.filled.Receipt
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.ArrowOutward
 import androidx.compose.material.icons.filled.CloudUpload
@@ -1532,7 +1532,7 @@ private fun WalletHomeContent(
                 IconButton(onClick = onSettings) {
                     Box {
                         Icon(
-                            Icons.Default.Settings,
+                            painterResource(R.drawable.ic_sliders),
                             contentDescription = "Settings",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1638,7 +1638,11 @@ private fun WalletHomeContent(
             verticalArrangement = Arrangement.Center,
             modifier = Modifier
                 .heightIn(min = 96.dp)
-                .clickable {
+                // No ripple: it would draw a rectangle behind the number.
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {
                     balanceDisplay = balanceDisplay.next()
                     WalletBalanceDisplayMode.write(prefs, pubkey, balanceDisplay)
                 }
@@ -1697,9 +1701,8 @@ private fun WalletHomeContent(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     } else {
-                        // BalanceUnit selects between three sat denominations
-                        // — SATS ("1,234" + "sats" subtitle), BITCOIN ("₿ 0.00001234"
-                        // BTC-denominated), LIGHTNING (⚡ + sats inline).
+                        // BalanceUnit selects between two sat denominations
+                        // — SATS ("1,234" + "sats" subtitle), BITCOIN ("₿ 1,234").
                         // The setting lives in Wallet Settings → Display Unit.
                         when (balanceUnit) {
                             BalanceUnit.SATS -> {
@@ -1728,23 +1731,6 @@ private fun WalletHomeContent(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        "%,d".format(balanceSats),
-                                        style = MaterialTheme.typography.displayLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                }
-                            }
-                            BalanceUnit.LIGHTNING -> {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_bolt),
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.height(40.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
                                     Text(
                                         "%,d".format(balanceSats),
                                         style = MaterialTheme.typography.displayLarge,
@@ -1920,7 +1906,7 @@ private fun WalletHomeContent(
 }
 
 @Composable
-private fun WalletActionButton(
+internal fun WalletActionButton(
     icon: ImageVector,
     label: String,
     tint: Color,
@@ -4593,7 +4579,7 @@ private fun WalletSettingsContent(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-            val units = listOf(BalanceUnit.SATS, BalanceUnit.BITCOIN, BalanceUnit.LIGHTNING)
+            val units = listOf(BalanceUnit.SATS, BalanceUnit.BITCOIN)
             units.forEach { unit ->
                 val selected = balanceUnit == unit
                 val tint = if (selected) MaterialTheme.colorScheme.primary
@@ -4620,16 +4606,6 @@ private fun WalletSettingsContent(
                             style = MaterialTheme.typography.bodySmall,
                             maxLines = 1
                         )
-                        BalanceUnit.LIGHTNING -> {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_bolt),
-                                contentDescription = null,
-                                tint = tint,
-                                modifier = Modifier.height(14.dp)
-                            )
-                            Spacer(Modifier.width(2.dp))
-                            Text("1,000", color = tint, style = MaterialTheme.typography.bodySmall, maxLines = 1)
-                        }
                         BalanceUnit.SATS -> Text(
                             "1,000 sats",
                             color = tint,
@@ -5191,12 +5167,13 @@ private fun LightningAddressQRContent(
 // --- Delete Wallet Confirmation ---
 
 @Composable
-private fun DeleteWalletConfirmContent(
+internal fun DeleteWalletConfirmContent(
     confirmText: String,
     onConfirmTextChange: (String) -> Unit,
     onDelete: () -> Unit,
     onCancel: () -> Unit,
     walletMode: WalletMode = WalletMode.SPARK,
+    note: String? = null,
     modifier: Modifier = Modifier
 ) {
     val isNwc = walletMode == WalletMode.NWC
@@ -5243,6 +5220,17 @@ private fun DeleteWalletConfirmContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
         )
+
+        if (note != null) {
+            Spacer(Modifier.height(8.dp))
+
+            Text(
+                note,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
 
         if (!isNwc) {
             Spacer(Modifier.height(8.dp))

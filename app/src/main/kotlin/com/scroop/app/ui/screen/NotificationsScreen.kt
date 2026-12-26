@@ -553,18 +553,10 @@ private fun NotificationFilterSheet(
                     val iconTint = if (enabled) MaterialTheme.colorScheme.primary
                                    else MaterialTheme.colorScheme.outline
                     if (filter == NotificationFilter.ZAPS) {
-                        val useBolt = com.scroop.app.ui.util.useBoltIcon()
                         val fiatMode = com.scroop.app.ui.util.isFiatMode()
                         if (fiatMode) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_coin_stack),
-                                contentDescription = null,
-                                tint = iconTint,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        } else if (useBolt) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_bolt),
                                 contentDescription = null,
                                 tint = iconTint,
                                 modifier = Modifier.size(22.dp)
@@ -2462,16 +2454,12 @@ private fun DailySummaryBar(
                 active = isFiltered && NotificationFilter.REACTIONS in enabledTypes,
                 onClick = { onFilterSelect(NotificationFilter.REACTIONS) })
             run {
-                val useZapBolt = com.scroop.app.ui.util.useBoltIcon()
                 val fiatMode = com.scroop.app.ui.util.isFiatMode()
                 val zapActive = isFiltered && NotificationFilter.ZAPS in enabledTypes
                 val zapCtx = LocalContext.current
                 val zapLabel = com.scroop.app.ui.util.AmountFormatter.formatShort(summary.zapSats, zapCtx)
                 if (fiatMode) {
                     SummaryStatPainter(painterResource(R.drawable.ic_coin_stack), zapLabel,
-                        active = zapActive, onClick = { onFilterSelect(NotificationFilter.ZAPS) })
-                } else if (useZapBolt) {
-                    SummaryStatPainter(painterResource(R.drawable.ic_bolt), zapLabel,
                         active = zapActive, onClick = { onFilterSelect(NotificationFilter.ZAPS) })
                 } else {
                     SummaryStat(Icons.Outlined.CurrencyBitcoin, zapLabel,
