@@ -2,17 +2,13 @@ package com.scroop.app.viewmodel
 
 import android.app.Application
 import android.content.ContentResolver
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
-import android.util.Base64
 import android.webkit.MimeTypeMap
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
-import com.madebyevan.thumbhash.ThumbHash
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Keys
 import com.scroop.app.nostr.Nip10
@@ -21,11 +17,12 @@ import com.scroop.app.nostr.Nip18
 import com.scroop.app.nostr.Nip19
 import com.scroop.app.nostr.Nip37
 import com.scroop.app.nostr.Nip68
-import com.scroop.app.nostr.Nip71
 import com.scroop.app.nostr.Nip69
+import com.scroop.app.nostr.Nip71
 import com.scroop.app.nostr.Nip88
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.NostrSigner
+import com.scroop.app.nostr.NostrUriData
 import com.scroop.app.nostr.toHex
 import com.scroop.app.relay.OutboxRouter
 import com.scroop.app.relay.RelayPool
@@ -41,16 +38,35 @@ import com.scroop.app.repo.InterfacePreferences
 import com.scroop.app.repo.ProfileRepository
 import com.scroop.app.repo.RelayListRepository
 import com.scroop.app.R
+import com.scroop.app.ui.component.ComposerMedia
+import com.scroop.app.ui.component.attachableUrls
+import com.scroop.app.ui.component.composeNoteContent
+import com.scroop.app.ui.component.draftMediaTags
+import com.scroop.app.ui.component.draftText
+import com.scroop.app.ui.component.imetaTags
+import com.scroop.app.ui.component.moveItem
+import com.scroop.app.ui.component.noteReferenceRange
+import com.scroop.app.ui.component.parseDraftMedia
+import com.scroop.app.ui.component.pastedNoteReference
+import com.scroop.app.ui.component.removalRange
+import com.scroop.app.ui.component.sanitizeAltText
+import com.scroop.app.ui.component.toImetaEntry
+import com.scroop.app.ui.component.toVideoMeta
 import com.scroop.app.ui.util.GifToMp4Converter
 import com.scroop.app.ui.util.MediaCompressor
+import com.scroop.app.util.MediaProbe
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 private val NOSTR_URI_REGEX = Regex("nostr:(npub1[a-z0-9]{58}|nprofile1[a-z0-9]+|note1[a-z0-9]{58}|nevent1[a-z0-9]+)")
 // Matches bare bech32 IDs not already preceded by "nostr:" or embedded in a URL
@@ -70,6 +86,14 @@ private fun restoreMentionsFromState(state: SavedStateHandle): List<Mention> {
         Mention(start, end, parts[2])
     }
 }
+
+private fun restoreMediaFromState(state: SavedStateHandle): List<ComposerMedia> =
+    state.get<String>("draft_media")?.let {
+        runCatching { Json.decodeFromString<List<ComposerMedia>>(it) }.getOrNull()
+    }.orEmpty()
+
+private fun restoreQuoteFromState(state: SavedStateHandle): NostrEvent? =
+    state.get<String>("draft_quote")?.let { runCatching { NostrEvent.fromJson(it) }.getOrNull() }
 
 class ComposeViewModel(app: Application, private val savedStateHandle: SavedStateHandle) : AndroidViewModel(app) {
     private val keyRepo = KeyRepository(app)
@@ -94,8 +118,33 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     private val _uploadProgress = MutableStateFlow<String?>(null)
     val uploadProgress: StateFlow<String?> = _uploadProgress
 
-    private val _uploadedUrls = MutableStateFlow<List<String>>(emptyList())
-    val uploadedUrls: StateFlow<List<String>> = _uploadedUrls
+    /** The draft's images and videos in publish order. Their URLs aren't in the text. */
+    private val _media = MutableStateFlow(restoreMediaFromState(savedStateHandle))
+    val media: StateFlow<List<ComposerMedia>> = _media
+
+    private fun setMedia(media: List<ComposerMedia>) {
+        _media.value = media
+        savedStateHandle["draft_media"] = Json.encodeToString(media)
+    }
+
+    /** A note quoted by pasting its link, as opposed to one the composer was opened to quote. */
+    private val _pastedQuote = MutableStateFlow(restoreQuoteFromState(savedStateHandle))
+    val pastedQuote: StateFlow<NostrEvent?> = _pastedQuote
+
+    private val _lookingUpQuote = MutableStateFlow(false)
+    val lookingUpQuote: StateFlow<Boolean> = _lookingUpQuote
+    private var quoteLookup: Job? = null
+    private var openedToQuote = false
+
+    private fun setPastedQuote(quote: NostrEvent?) {
+        _pastedQuote.value = quote
+        savedStateHandle["draft_quote"] = quote?.toJson()
+    }
+
+    /** Called when the screen opens, with whether it was opened to quote a note. */
+    fun configureForQuote(quoting: Boolean) {
+        openedToQuote = quoting
+    }
 
     private val _countdownSeconds = MutableStateFlow<Int?>(null)
     val countdownSeconds: StateFlow<Int?> = _countdownSeconds
@@ -156,43 +205,20 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     private val _galleryMode = MutableStateFlow(false)
     val galleryMode: StateFlow<Boolean> = _galleryMode
 
-    /** Tracks whether the current gallery upload contains a video (to prevent mixing). */
-    private val _galleryHasVideo = MutableStateFlow(false)
-
-    /** Tracks uploaded media metadata for imeta tags and gallery orientation detection. */
-    private val _uploadedMediaMeta = mutableMapOf<String, UploadedMediaMeta>()
-
-    private data class UploadedMediaMeta(
-        val mimeType: String,
-        val dimensions: Pair<Int, Int>? = null,
-        val thumbhash: String? = null
-    )
-
-    /** Image description (NIP-92 imeta `alt`) per uploaded image URL.
-     *  Blank/absent means undescribed — no `alt` slot, and no imeta tag,
-     *  is emitted for that image. */
-    private val _altTexts = MutableStateFlow<Map<String, String>>(emptyMap())
-    val altTexts: StateFlow<Map<String, String>> = _altTexts
-
     /**
      * Set (or clear, when blank-after-trim) the alt text for [url]. The
      * trimmed, ALT_TEXT_MAX_CHARS-capped value is what gets stored and
      * later emitted.
      */
     fun setAltText(url: String, rawAlt: String) {
-        val sanitized = com.scroop.app.ui.component.sanitizeAltText(rawAlt)
-        _altTexts.value = if (sanitized == null) _altTexts.value - url else _altTexts.value + (url to sanitized)
+        val alt = sanitizeAltText(rawAlt)
+        setMedia(_media.value.map { if (it.url == url) it.copy(alt = alt) else it })
     }
-
-    /**
-     * True when [url] is an uploaded image, so alt text applies — GIFs that
-     * transcode to video are excluded.
-     */
-    fun isImageUpload(url: String): Boolean =
-        _uploadedMediaMeta[url]?.mimeType?.startsWith("image/") == true
 
     companion object {
         const val MAX_GALLERY_IMAGES = 21
+        private const val QUOTE_LOOKUP_MS = 8_000L
+        private const val MEDIA_LOOKUP_MS = 8_000L
     }
 
     fun toggleGalleryMode() {
@@ -306,8 +332,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     val mime = contentResolver.getType(uri) ?: ""
                     // GIFs are transcoded to MP4 during upload, so treat them as video for gallery constraints.
                     val isVideo = mime.startsWith("video/") || mime == "image/gif"
-                    val currentUrls = _uploadedUrls.value
-                    if (isVideo && currentUrls.isNotEmpty()) {
+                    val current = _media.value
+                    if (isVideo && current.isNotEmpty()) {
                         _error.value = "Video gallery posts can only contain one video"
                         break
                     }
@@ -315,11 +341,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                         _error.value = "Video gallery posts can only contain one video"
                         break
                     }
-                    if (!isVideo && _galleryHasVideo.value) {
+                    if (!isVideo && current.any { it.isVideo }) {
                         _error.value = "Cannot mix images and videos in a gallery post"
                         break
                     }
-                    if (!isVideo && currentUrls.size >= MAX_GALLERY_IMAGES) {
+                    if (!isVideo && current.size >= MAX_GALLERY_IMAGES) {
                         _error.value = "Gallery posts can contain up to $MAX_GALLERY_IMAGES images"
                         break
                     }
@@ -332,26 +358,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                         rawMime.startsWith("image/") -> MediaCompressor.compressForContent(rawBytes, rawMime).asTriple()
                         else -> Triple(rawBytes, rawMime, rawExt)
                     }
-                    // Re-extract dimensions from post-pipeline bytes so dim tags match what's uploaded.
-                    val dims = extractDimensionsFromBytes(bytes, mime)
-                    val thumbhash = if (mime.startsWith("image/")) createThumbhash(bytes) else null
+                    // Probe the processed bytes so the imeta describes what's uploaded.
+                    val probed = MediaProbe.probe(bytes, mime, getApplication<Application>().cacheDir)
                     val url = blossomRepo.uploadMedia(bytes, mime, ext, signer)
-                    _uploadedUrls.value = _uploadedUrls.value + url
-                    _uploadedMediaMeta[url] = UploadedMediaMeta(
-                        mimeType = mime,
-                        dimensions = dims,
-                        thumbhash = thumbhash
-                    )
-                    if (_galleryMode.value && mime.startsWith("video/")) {
-                        _galleryHasVideo.value = true
-                    }
-                    // In gallery mode, don't insert URLs into the text — they're shown in the pager
-                    if (!_galleryMode.value) {
-                        val current = _content.value.text
-                        val newText = if (current.isBlank()) url else "$current\n$url"
-                        _content.value = TextFieldValue(newText, TextRange(newText.length))
-                        savedStateHandle["draft_content"] = newText
-                    }
+                    val item = ComposerMedia(url, probed.mimeType, probed.dim, probed.thumbhash, probed.blurhash)
+                    setMedia(_media.value + item)
                 } catch (e: Exception) {
                     _error.value = "Upload failed: ${e.message}"
                     break
@@ -361,18 +372,98 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
     }
 
-    fun removeMediaUrl(url: String) {
-        _uploadedUrls.value = _uploadedUrls.value - url
-        _uploadedMediaMeta.remove(url)
-        _altTexts.value = _altTexts.value - url
-        // Reset video flag if all media removed
-        if (_uploadedUrls.value.isEmpty()) _galleryHasVideo.value = false
-        if (!_galleryMode.value) {
-            val current = _content.value.text
-            val newText = current.replace(url, "").replace("\n\n", "\n").trim()
-            _content.value = TextFieldValue(newText, TextRange(newText.length))
-            savedStateHandle["draft_content"] = newText
+    fun removeMedia(index: Int) {
+        setMedia(_media.value.filterIndexed { i, _ -> i != index })
+    }
+
+    fun moveMedia(from: Int, to: Int) {
+        setMedia(moveItem(_media.value, from, to))
+    }
+
+    /** Pasted media still being read for its `imeta` details. */
+    private var mediaLookups = listOf<Job>()
+
+    /** Turns the first pasted image or video link still in the text into an attachment. */
+    fun attachPastedUrl() {
+        val text = _content.value.text
+        val range = attachableUrls(text).firstOrNull() ?: return
+        val url = text.substring(range)
+        setMedia(_media.value + ComposerMedia(url))
+        removeFromText(range)
+        mediaLookups += viewModelScope.launch {
+            val probed = MediaProbe.fetch(url, getApplication<Application>().cacheDir) ?: return@launch
+            setMedia(_media.value.map {
+                if (it.url != url || it.mimeType != null) it
+                else it.copy(
+                    mimeType = probed.mimeType,
+                    dim = probed.dim,
+                    thumbhash = probed.thumbhash,
+                    blurhash = probed.blurhash
+                )
+            })
         }
+    }
+
+    /** A post holds one quote, and private replies and gallery posts can't carry any. */
+    private fun canQuotePastedNote(): Boolean =
+        !openedToQuote && _pastedQuote.value == null && !_privateReply.value && !_galleryMode.value
+
+    /**
+     * Quotes the note [bech32] links to. The link stays in the text until the note is found, so if
+     * it never is, the post still has the link.
+     */
+    private fun quotePastedNote(bech32: String) {
+        val repo = eventRepo ?: return
+        val ref = Nip19.decodeNostrUri("nostr:$bech32") as? NostrUriData.NoteRef ?: return
+        if (!canQuotePastedNote() || quoteLookup?.isActive == true) return
+        quoteLookup = viewModelScope.launch {
+            _lookingUpQuote.value = true
+            try {
+                val note = repo.getEvent(ref.eventId) ?: withTimeoutOrNull(QUOTE_LOOKUP_MS) {
+                    repo.requestQuotedEvent(ref.eventId, ref.relays)
+                    repo.observeEvent(ref.eventId).filterNotNull().first()
+                }
+                val range = noteReferenceRange(_content.value.text, bech32) ?: return@launch
+                if (note == null) {
+                    _error.value = getApplication<Application>().getString(R.string.compose_quote_not_found)
+                } else if (canQuotePastedNote() && !repo.isPrivate(note.id)) {
+                    setPastedQuote(note)
+                    removeFromText(range)
+                }
+            } finally {
+                _lookingUpQuote.value = false
+            }
+        }
+    }
+
+    fun removePastedQuote() = setPastedQuote(null)
+
+    private fun removeFromText(token: IntRange) {
+        val value = _content.value
+        val range = removalRange(value.text, token)
+        val removed = range.last + 1 - range.first
+        shiftMentions(range.first, range.last + 1, -removed)
+        fun moved(position: Int) = when {
+            position <= range.first -> position
+            position > range.last -> position - removed
+            else -> range.first
+        }
+        val text = value.text.removeRange(range)
+        _content.value = TextFieldValue(text, TextRange(moved(value.selection.start), moved(value.selection.end)))
+        savedStateHandle["draft_content"] = text
+        detectHashtags(text)
+    }
+
+    /** Moves mentions after an edit of [start] until [end] that changed the length by [delta]. */
+    private fun shiftMentions(start: Int, end: Int, delta: Int) {
+        _mentions.value = _mentions.value.mapNotNull { m ->
+            when {
+                end <= m.start -> m.copy(start = m.start + delta, end = m.end + delta)
+                start >= m.end -> m
+                else -> null // edit overlaps the mention range — user is breaking it; drop
+            }
+        }
+        saveMentionsToState()
     }
 
     fun updateContent(value: TextFieldValue) {
@@ -381,24 +472,21 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         if (prev.text != value.text) {
             val (editStart, oldEnd, newEnd) = diffRange(prev.text, value.text)
             if (editStart >= 0) {
-                val delta = (newEnd - editStart) - (oldEnd - editStart)
-                _mentions.value = _mentions.value.mapNotNull { m ->
-                    when {
-                        oldEnd <= m.start -> m.copy(start = m.start + delta, end = m.end + delta)
-                        editStart >= m.end -> m
-                        else -> null // edit overlaps the mention range — user is breaking it; drop
-                    }
-                }
-                saveMentionsToState()
+                shiftMentions(editStart, oldEnd, newEnd - oldEnd)
             }
         }
 
         // Auto-prefix bare bech32 IDs with nostr:
         val prefixed = prefixBareBech32(value)
+        if (prefixed.text != value.text) {
+            val (start, end, _) = diffRange(value.text, prefixed.text)
+            shiftMentions(start, end, prefixed.text.length - value.text.length)
+        }
         _content.value = prefixed
         savedStateHandle["draft_content"] = prefixed.text
         detectMentionQuery(prefixed)
         detectHashtags(prefixed.text)
+        pastedNoteReference(prev.text, value.text, value.selection.end)?.let { quotePastedNote(it) }
     }
 
     /** Returns (editStart, oldEnd, newEnd) for the minimal edit between [old] and [new].
@@ -537,14 +625,16 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     ) {
         val rawText = _content.value.text
         val (materialized, _) = materializeMentions(rawText, _mentions.value)
-        val text = materialized.trim()
+        // A gallery post's media goes in its tags and its text is only the caption.
+        val text = if (_galleryMode.value) materialized.trim() else composeNoteContent(materialized, _media.value)
+        val quote = quoteTo ?: _pastedQuote.value
 
         // Gallery posts can have an empty caption — the media is the content
-        if (text.isBlank() && !_galleryMode.value) {
+        if (text.isBlank() && !_galleryMode.value && _pastedQuote.value == null) {
             _error.value = getApplication<Application>().getString(R.string.error_post_empty)
             return
         }
-        if (_galleryMode.value && _uploadedUrls.value.isEmpty()) {
+        if (_galleryMode.value && _media.value.isEmpty()) {
             _error.value = "Gallery post requires at least one uploaded image or video"
             return
         }
@@ -564,7 +654,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         if (!useTimer || timerSeconds <= 0) {
             viewModelScope.launch {
                 try {
-                    val sentCount = publishNote(text, s, relayPool, replyTo, quoteTo, outboxRouter, powManager, powPrefs, resolvedEmojis)
+                    val sentCount = publishNote(text, s, relayPool, replyTo, quote, outboxRouter, powManager, powPrefs, resolvedEmojis)
                     if (sentCount == 0) return@launch
                     onNotePublished?.invoke()
                     onSuccess()
@@ -575,7 +665,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             }
             return
         }
-        startCountdown(text, s, relayPool, replyTo, quoteTo, outboxRouter, onSuccess, onNotePublished, powManager, powPrefs, resolvedEmojis, timerSeconds)
+        startCountdown(text, s, relayPool, replyTo, quote, outboxRouter, onSuccess, onNotePublished, powManager, powPrefs, resolvedEmojis, timerSeconds)
     }
 
     private fun startCountdown(
@@ -647,6 +737,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         powPrefs: com.scroop.app.repo.PowPreferences? = null,
         resolvedEmojis: Map<String, String> = emptyMap()
     ): Int {
+        // Give pasted media a moment to be read, so its details make it into the note.
+        withTimeoutOrNull(MEDIA_LOOKUP_MS) { mediaLookups.joinAll() }
         val tags = mutableListOf<List<String>>()
         if (_explicit.value) {
             tags.add(listOf("content-warning", ""))
@@ -670,6 +762,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // + emojis inside the encrypted rumor.
         if (replyTo != null && _privateReply.value) {
             for (hashtag in _hashtags.value) tags.add(listOf("t", hashtag))
+            tags.addAll(imetaTags(_media.value))
             tags.addAll(Nip30.buildEmojiTagsForContent(content, resolvedEmojis))
             if (interfacePrefs.isClientTagEnabled()) tags.add(listOf("client", "Scroop"))
             return publishPrivateReply(content, replyTo, tags, signer, relayPool, powPrefs)
@@ -691,41 +784,20 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // Build poll tags if poll is enabled
         val eventKind: Int
         if (_galleryMode.value) {
-            val urls = _uploadedUrls.value
-            if (urls.isEmpty()) {
+            val media = _media.value
+            if (media.isEmpty()) {
                 _error.value = "Gallery post requires at least one uploaded image or video"
                 _publishing.value = false
                 return 0
             }
-            // Detect if media is video or image based on URL extension
-            val videoExts = setOf("mp4", "webm", "mov", "avi", "mkv", "m4v")
-            val isVideo = urls.any { url ->
-                val ext = url.substringAfterLast('.').lowercase().substringBefore('?')
-                ext in videoExts
-            }
-            if (isVideo) {
-                val videoUrl = urls.first()
-                val meta = _uploadedMediaMeta[videoUrl]
-                val dims = meta?.dimensions
-                val dimStr = dims?.let { "${it.first}x${it.second}" }
-                val isVertical = dims != null && dims.second > dims.first
-                val videoMeta = listOf(Nip71.VideoMeta(url = videoUrl, mimeType = meta?.mimeType, dim = dimStr))
-                tags.addAll(Nip71.buildVideoTags(title = null, media = videoMeta, hashtags = _hashtags.value))
+            val video = media.firstOrNull { it.isVideo }
+            if (video != null) {
+                val size = video.dim?.split('x')?.mapNotNull { it.toIntOrNull() }
+                val isVertical = size?.size == 2 && size[1] > size[0]
+                tags.addAll(Nip71.buildVideoTags(title = null, media = listOf(video.toVideoMeta()), hashtags = _hashtags.value))
                 eventKind = if (isVertical) Nip71.KIND_VIDEO_VERTICAL else Nip71.KIND_VIDEO_HORIZONTAL
             } else {
-                val altTexts = _altTexts.value
-                val imetaEntries = urls.map { url ->
-                    val meta = _uploadedMediaMeta[url]
-                    val dimStr = meta?.dimensions?.let { "${it.first}x${it.second}" }
-                    Nip68.ImetaEntry(
-                        url = url,
-                        mimeType = meta?.mimeType,
-                        thumbhash = meta?.thumbhash,
-                        dim = dimStr,
-                        alt = altTexts[url]
-                    )
-                }
-                tags.addAll(Nip68.buildPictureTags(title = null, media = imetaEntries, hashtags = _hashtags.value))
+                tags.addAll(Nip68.buildPictureTags(title = null, media = media.map { it.toImetaEntry() }, hashtags = _hashtags.value))
                 eventKind = Nip68.KIND_PICTURE
             }
         } else if (_pollEnabled.value) {
@@ -760,23 +832,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             eventKind = 1
         }
 
-        if (!_galleryMode.value) {
-            val altTexts = _altTexts.value
-            val imageEntries = _uploadedUrls.value.mapNotNull { url ->
-                val meta = _uploadedMediaMeta[url] ?: return@mapNotNull null
-                if (!meta.mimeType.startsWith("image/")) return@mapNotNull null
-                Nip68.ImetaEntry(
-                    url = url,
-                    mimeType = meta.mimeType,
-                    thumbhash = meta.thumbhash,
-                    dim = meta.dimensions?.let { "${it.first}x${it.second}" },
-                    alt = altTexts[url]
-                )
-            }
-            if (imageEntries.isNotEmpty()) {
-                tags.addAll(Nip68.buildPictureTags(title = null, media = imageEntries))
-            }
-        }
+        if (!_galleryMode.value) tags.addAll(imetaTags(_media.value))
 
         // Add emoji tags for any :shortcode: references in the content
         tags.addAll(Nip30.buildEmojiTagsForContent(content, resolvedEmojis))
@@ -815,16 +871,14 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             _mentions.value = emptyList()
             savedStateHandle.remove<String>("draft_content")
             savedStateHandle.remove<Array<String>>("draft_mentions")
-            _uploadedUrls.value = emptyList()
-            _uploadedMediaMeta.clear()
-            _altTexts.value = emptyMap()
+            clearAttachments()
             _error.value = null
             _publishing.value = false
             return -1
         }
 
         val event = signer.signEvent(kind = eventKind, content = finalContent, tags = tags)
-        android.util.Log.d("GALLERY", "[ComposeVM] publishNote kind=$eventKind id=${event.id.take(12)} content='${finalContent.take(50)}' tags=${tags.size} galleryMode=${_galleryMode.value} uploadedUrls=${_uploadedUrls.value.size}")
+        android.util.Log.d("GALLERY", "[ComposeVM] publishNote kind=$eventKind id=${event.id.take(12)} content='${finalContent.take(50)}' tags=${tags.size} galleryMode=${_galleryMode.value} media=${_media.value.size}")
         val msg = ClientMessage.event(event)
         val doSend = {
             if (outboxRouter != null && inboxPubkeys.isNotEmpty()) {
@@ -879,9 +933,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         deleteDraftOnPublish(relayPool, signer)
         _content.value = TextFieldValue()
         savedStateHandle.remove<String>("draft_content")
-        _uploadedUrls.value = emptyList()
-        _uploadedMediaMeta.clear()
-        _altTexts.value = emptyMap()
+        clearAttachments()
         _error.value = null
         _publishing.value = false
         return outcome.sentCount
@@ -933,9 +985,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _mentions.value = emptyList()
         savedStateHandle.remove<String>("draft_content")
         savedStateHandle.remove<Array<String>>("draft_mentions")
-        _uploadedUrls.value = emptyList()
-        _uploadedMediaMeta.clear()
-        _altTexts.value = emptyMap()
+        clearAttachments()
         _error.value = null
         _publishing.value = false
         _privateReply.value = false
@@ -991,103 +1041,38 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         return Triple(bytes, mimeType, ext)
     }
 
-    private fun extractDimensionsFromBytes(bytes: ByteArray, mime: String): Pair<Int, Int>? {
-        return try {
-            if (mime.startsWith("video/")) {
-                val tmp = java.io.File.createTempFile("dims_", ".mp4", getApplication<Application>().cacheDir)
-                try {
-                    tmp.writeBytes(bytes)
-                    val retriever = android.media.MediaMetadataRetriever()
-                    try {
-                        retriever.setDataSource(tmp.absolutePath)
-                        val w = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
-                        val h = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
-                        if (w != null && h != null && w > 0 && h > 0) w to h else null
-                    } finally {
-                        retriever.release()
-                    }
-                } finally {
-                    tmp.delete()
-                }
-            } else if (mime.startsWith("image/")) {
-                val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
-            } else null
-        } catch (_: Exception) { null }
-    }
-
-    private fun createThumbhash(bytes: ByteArray): String? {
-        return try {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            val srcWidth = bounds.outWidth
-            val srcHeight = bounds.outHeight
-            if (srcWidth <= 0 || srcHeight <= 0) return null
-
-            val sampleSize = calculateThumbhashSampleSize(srcWidth, srcHeight)
-            val bitmap = BitmapFactory.decodeByteArray(
-                bytes,
-                0,
-                bytes.size,
-                BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            ) ?: return null
-
-            val scaled = if (bitmap.width <= 100 && bitmap.height <= 100) bitmap else {
-                val scale = minOf(100f / bitmap.width, 100f / bitmap.height)
-                Bitmap.createScaledBitmap(
-                    bitmap,
-                    (bitmap.width * scale).toInt().coerceAtLeast(1),
-                    (bitmap.height * scale).toInt().coerceAtLeast(1),
-                    true
-                )
-            }
-
-            try {
-                val pixels = IntArray(scaled.width * scaled.height)
-                scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
-                val rgba = ByteArray(pixels.size * 4)
-                for (i in pixels.indices) {
-                    val pixel = pixels[i]
-                    val px = i * 4
-                    rgba[px] = ((pixel shr 16) and 0xFF).toByte()
-                    rgba[px + 1] = ((pixel shr 8) and 0xFF).toByte()
-                    rgba[px + 2] = (pixel and 0xFF).toByte()
-                    rgba[px + 3] = ((pixel ushr 24) and 0xFF).toByte()
-                }
-                Base64.encodeToString(
-                    ThumbHash.rgbaToThumbHash(scaled.width, scaled.height, rgba),
-                    Base64.NO_WRAP
-                )
-            } finally {
-                if (scaled !== bitmap) bitmap.recycle()
-                scaled.recycle()
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun calculateThumbhashSampleSize(width: Int, height: Int): Int {
-        var sampleSize = 1
-        while (width / (sampleSize * 2) >= 100 || height / (sampleSize * 2) >= 100) {
-            sampleSize *= 2
-        }
-        return sampleSize
-    }
-
     fun loadDraft(draft: Nip37.Draft) {
         currentDraftId = draft.dTag
-        val text = draft.content
+        clearAttachments()
+        openedToQuote = false
+        val media = parseDraftMedia(draft.tags)
+        // A pasted quote is saved as a link on the last line.
+        val quoteId = draft.tags.firstOrNull { it.size >= 2 && it[0] == "q" }?.get(1)
+        val quoteLink = draft.content.substringAfterLast('\n').removePrefix("nostr:").takeIf {
+            quoteId != null && (Nip19.decodeNostrUri("nostr:$it") as? NostrUriData.NoteRef)?.eventId == quoteId
+        }
+        val body = if (quoteLink == null) draft.content else draft.content.removeSuffix("nostr:$quoteLink").removeSuffix("\n")
+        val text = listOfNotNull(draftText(body, media).ifEmpty { null }, quoteLink?.let { "nostr:$it" }).joinToString("\n")
         _content.value = TextFieldValue(text, TextRange(text.length))
         savedStateHandle["draft_content"] = text
-        // Re-apply descriptions saved with the draft (imeta inner tags keyed
-        // by URL). Entries for URLs the user re-attaches resurface on the
-        // chips; undescribed uploads are unaffected.
-        _altTexts.value = com.scroop.app.ui.component.parseImetaTags(draft.tags)
-            .mapNotNull { (url, meta) -> meta.alt?.let { url to it } }
-            .toMap()
+        // Any left over belong to the text this replaces. A draft has its mentions spelled out.
+        _mentions.value = emptyList()
+        saveMentionsToState()
+        setMedia(media)
+        quoteLink?.let { quotePastedNote(it) }
     }
+
+    private fun clearAttachments() {
+        setMedia(emptyList())
+        mediaLookups.forEach { it.cancel() }
+        mediaLookups = emptyList()
+        quoteLookup?.cancel()
+        setPastedQuote(null)
+    }
+
+    /** Whether there's anything worth saving as a draft. */
+    fun hasDraftContent(): Boolean =
+        _content.value.text.isNotBlank() || _media.value.isNotEmpty() || _pastedQuote.value != null
 
     fun saveDraft(
         relayPool: RelayPool,
@@ -1096,8 +1081,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     ) {
         // Materialize @mentions into nostr:nprofile URIs so the draft is restorable as a standalone text.
         val (materialized, _) = materializeMentions(_content.value.text, _mentions.value)
-        val text = materialized.trim()
-        if (text.isBlank() || signer == null) return
+        val media = _media.value
+        val quote = _pastedQuote.value
+        if (signer == null || !hasDraftContent()) return
+        // The same content the post would have, so other apps show the draft in full.
+        val body = composeNoteContent(materialized, media)
+        val text = if (quote == null) body else Nip18.appendNoteUri(body, quote.id, authorHex = quote.pubkey)
 
         val draftId = currentDraftId ?: Nip37.newDraftId()
         currentDraftId = draftId
@@ -1108,15 +1097,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 if (replyTo != null) {
                     innerTags.addAll(Nip10.buildReplyTags(replyTo))
                 }
-                // Alt text rides in the draft as imeta inner tags keyed by URL
-                // so a restored draft can re-apply the descriptions. Only
-                // described images get a tag.
-                for ((draftAltUrl, draftAlt) in _altTexts.value) {
-                    val normalizedAlt = com.scroop.app.ui.component.normalizeAltBreaks(draftAlt)
-                    if (normalizedAlt.isNotEmpty()) {
-                        innerTags.add(listOf("imeta", "url $draftAltUrl", "alt $normalizedAlt"))
-                    }
-                }
+                innerTags.addAll(draftMediaTags(media))
+                quote?.let { innerTags.add(listOf("q", it.id)) }
                 val innerJson = Nip37.serializeDraftContent(
                     pubkeyHex = signer.pubkeyHex,
                     innerKind = 1,
@@ -1165,7 +1147,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         savedStateHandle.remove<String>("draft_content")
         savedStateHandle.remove<Array<String>>("draft_mentions")
         _error.value = null
-        _uploadedUrls.value = emptyList()
+        clearAttachments()
+        openedToQuote = false
         _uploadProgress.value = null
         _explicit.value = false
         _hashtags.value = emptyList()
@@ -1173,9 +1156,6 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _privateReply.value = false
         _privateReplyLocked.value = false
         _galleryMode.value = false
-        _galleryHasVideo.value = false
-        _uploadedMediaMeta.clear()
-        _altTexts.value = emptyMap()
         _pollEnabled.value = false
         _pollOptions.value = listOf("", "")
         _pollType.value = Nip88.PollType.SINGLECHOICE

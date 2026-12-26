@@ -90,6 +90,9 @@
     <string name="compose_publish">Publish</string>
     <string name="compose_publishing">Publishing…</string>
     <string name="compose_uploading">Uploading…</string>
+    <string name="compose_attach_link">Attach the pasted link</string>
+    <string name="compose_quote_looking_up">Looking up the note to quote…</string>
+    <string name="compose_quote_not_found">Couldn\'t find that note, so it stays as a link.</string>
     <string name="compose_mining">Mining in progress…</string>
     <string name="compose_scheduling">Scheduling…</string>
     <string name="compose_schedule_post">Schedule Post</string>
@@ -954,6 +957,12 @@
     <string name="alt_chip_saved">✓ALT</string>
     <string name="cd_add_alt_text">Add alt text</string>
     <string name="cd_remove_image">Remove image</string>
+    <string name="cd_remove_video">Remove video</string>
+    <string name="cd_remove_quote">Remove quoted note</string>
+    <string name="cd_attached_image">Attached image %1$d</string>
+    <string name="cd_attached_video">Attached video %1$d</string>
+    <string name="attachment_move_earlier">Move earlier</string>
+    <string name="attachment_move_later">Move later</string>
     <string name="alt_editor_explainer">A short description makes your photo accessible to screen reader users — and gives everyone context if the image doesn\'t load.</string>
     <string name="alt_editor_hint">Describe this image…</string>
     <string name="alt_editor_chars_remaining">%1$d remaining</string>
