@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.scroop.app.R
 import com.scroop.app.repo.FiatPreferences
+import com.scroop.app.repo.scruple.formatGrainsCompact
 import com.scroop.app.repo.scruple.formatGrainsShort
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.ui.util.AmountFormatter
@@ -336,7 +337,10 @@ fun ActionBar(
         val showScrupleCount = !effectiveZapInProgress && scrupleTipGrains > 0L && (isScrupleTip || zapSats == 0L)
         if (showScrupleCount) {
             Text(
-                text = formatGrainsShort(scrupleTipGrains),
+                // The Scruple icon already names the unit. The Bitcoin icon doesn't,
+                // so a Scruple total beside it keeps "gr" to not read as sats.
+                text = if (isScrupleTip) formatGrainsCompact(scrupleTipGrains)
+                else formatGrainsShort(scrupleTipGrains),
                 style = MaterialTheme.typography.labelSmall,
                 color = if (hasUserScrupleTipped || isScrupleTipAnimating) scrupleAccent else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

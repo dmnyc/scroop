@@ -71,7 +71,7 @@ fun formatGrainsCompact(grains: Long): String = when {
 }
 
 /**
- * Compact grain count for note action bars, e.g. 500 -> "500 gr",
+ * Compact grain count for places without a Scruple icon to name the unit, e.g. 500 -> "500 gr",
  * 1_000 -> "1k gr", 1_500 -> "1.5k gr", 100_000 -> "100k gr", 1_000_000 -> "1M gr".
  */
 fun formatGrainsShort(grains: Long): String = "${formatGrainsCompact(grains)} gr"
