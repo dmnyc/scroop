@@ -75,8 +75,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.scroop.app.R
@@ -88,6 +90,9 @@ import com.scroop.app.repo.scruple.formatGrainsShort
 import com.scroop.app.ui.component.ClientTagSection
 import com.scroop.app.ui.component.ForumEventMoreMenu
 import com.scroop.app.ui.component.ForumLinkUi
+import com.scroop.app.ui.component.ForumMentionDropdown
+import com.scroop.app.ui.component.ForumMentionHelper
+import com.scroop.app.ui.component.ForumTrackedMention
 import com.scroop.app.ui.component.LocalForumUi
 import com.scroop.app.ui.component.LocalScrupleTipUi
 import com.scroop.app.ui.component.ProfilePicture
@@ -158,6 +163,8 @@ fun ForumTopicScreen(
     val repliesByTopicId by forumViewModel.repliesByTopicId.collectAsState()
     val reactionsByTargetId by forumViewModel.reactionsByTargetId.collectAsState()
     val postCountByAuthor by forumViewModel.postCountByAuthor.collectAsState()
+    val forumMemberPubkeys by forumViewModel.forumMemberPubkeys.collectAsState()
+    val profileVersion = eventRepo?.profileVersion?.collectAsState()?.value ?: 0
 
     // Support bare `/t/<replyId>` or reply `nevent1` links by resolving to parent topic + target reply.
     val matchedReply = if (targetPostId == null && !topicsById.containsKey(topicId)) {
@@ -180,7 +187,8 @@ fun ForumTopicScreen(
     var threadedMode by rememberSaveable { mutableStateOf(false) }
     var highlightedId by remember { mutableStateOf<String?>(null) }
     var scrolledTargetKey by remember { mutableStateOf<String?>(null) }
-    var replyDraft by rememberSaveable { mutableStateOf("") }
+    var replyDraft by remember { mutableStateOf(TextFieldValue("")) }
+    var replyMentions by remember { mutableStateOf<List<ForumTrackedMention>>(emptyList()) }
     var replyTarget by remember { mutableStateOf<ReplyTarget?>(null) }
     var submitting by remember { mutableStateOf(false) }
     var uploading by remember { mutableStateOf(false) }
@@ -270,7 +278,10 @@ fun ForumTopicScreen(
                 val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
                 forumViewModel.uploadMedia(bytes, mime)
                     .onSuccess { url ->
-                        replyDraft = if (replyDraft.isBlank()) url else "${replyDraft.trimEnd()}\n\n$url"
+                        val cur = replyDraft.text
+                        val nextText = if (cur.isBlank()) url else "${cur.trimEnd()}\n\n$url"
+                        replyMentions = ForumMentionHelper.shiftMentions(cur, nextText, replyMentions)
+                        replyDraft = TextFieldValue(nextText, TextRange(nextText.length))
                     }
                     .onFailure { err ->
                         Toast.makeText(context, err.message ?: "Upload failed", Toast.LENGTH_LONG).show()
@@ -389,6 +400,53 @@ fun ForumTopicScreen(
                             }
                         }
 
+                        val threadParticipantPubkeys = remember(topic, replies) {
+                            buildSet {
+                                add(topic.pubkey)
+                                replies.forEach { add(it.pubkey) }
+                            }
+                        }
+                        val mentionTrigger = remember(replyDraft) {
+                            ForumMentionHelper.detectTrigger(replyDraft)
+                        }
+                        val mentionCandidates = remember(
+                            mentionTrigger,
+                            forumMemberPubkeys,
+                            threadParticipantPubkeys,
+                            postCountByAuthor,
+                            profileVersion
+                        ) {
+                            val trigger = mentionTrigger ?: return@remember emptyList()
+                            forumViewModel.searchMentionCandidates(
+                                query = trigger.query,
+                                priorityPubkeys = threadParticipantPubkeys
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = mentionTrigger != null && mentionCandidates.isNotEmpty(),
+                            enter = fadeIn() + expandVertically(),
+                            exit = fadeOut() + shrinkVertically()
+                        ) {
+                            ForumMentionDropdown(
+                                candidates = mentionCandidates,
+                                query = mentionTrigger?.query.orEmpty(),
+                                onSelect = { candidate ->
+                                    val trigger = mentionTrigger ?: return@ForumMentionDropdown
+                                    val (nextValue, nextMentions) = ForumMentionHelper.insertMention(
+                                        value = replyDraft,
+                                        triggerStart = trigger.startIndex,
+                                        displayName = candidate.profile?.displayString,
+                                        pubkey = candidate.pubkey,
+                                        mentions = replyMentions
+                                    )
+                                    replyDraft = nextValue
+                                    replyMentions = nextMentions
+                                },
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+
                         Row(
                             verticalAlignment = Alignment.Bottom,
                             modifier = Modifier
@@ -413,17 +471,28 @@ fun ForumTopicScreen(
                             }
                             OutlinedTextField(
                                 value = replyDraft,
-                                onValueChange = { replyDraft = it },
-                                placeholder = { Text("Write a reply…") },
+                                onValueChange = { next ->
+                                    replyMentions = ForumMentionHelper.shiftMentions(
+                                        replyDraft.text,
+                                        next.text,
+                                        replyMentions
+                                    )
+                                    replyDraft = next
+                                },
+                                placeholder = { Text("Write a reply… Type @ to mention") },
                                 maxLines = 5,
                                 enabled = !submitting,
                                 modifier = Modifier.weight(1f)
                             )
                             Spacer(Modifier.width(4.dp))
                             IconButton(
-                                enabled = !submitting && !uploading && replyDraft.isNotBlank(),
+                                enabled = !submitting && !uploading && replyDraft.text.isNotBlank(),
                                 onClick = {
                                     val t = topic
+                                    val resolvedBody = ForumMentionHelper.materializeMentions(
+                                        replyDraft.text,
+                                        replyMentions
+                                    )
                                     scope.launch {
                                         submitting = true
                                         val res = forumViewModel.createReply(
@@ -431,11 +500,12 @@ fun ForumTopicScreen(
                                             parentId = replyTarget?.id ?: t.id,
                                             parentAuthorPubkey = replyTarget?.pubkey ?: t.pubkey,
                                             parentKind = replyTarget?.kind ?: Nip7D.KIND_FORUM_TOPIC,
-                                            content = replyDraft
+                                            content = resolvedBody
                                         )
                                         submitting = false
                                         if (res.isSuccess) {
-                                            replyDraft = ""
+                                            replyDraft = TextFieldValue("")
+                                            replyMentions = emptyList()
                                             replyTarget = null
                                         }
                                     }
@@ -447,7 +517,7 @@ fun ForumTopicScreen(
                                     Icon(
                                         Icons.AutoMirrored.Filled.Send,
                                         contentDescription = "Publish reply",
-                                        tint = if (replyDraft.isNotBlank()) MaterialTheme.colorScheme.primary
+                                        tint = if (replyDraft.text.isNotBlank()) MaterialTheme.colorScheme.primary
                                         else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
@@ -527,7 +597,10 @@ fun ForumTopicScreen(
                             onQuote = {
                                 replyTarget = ReplyTarget(topic.id, topic.pubkey, Nip7D.KIND_FORUM_TOPIC, 1)
                                 val quoted = topic.content.lines().take(4).joinToString("\n") { "> $it" }
-                                replyDraft = if (replyDraft.isBlank()) "$quoted\n\n" else "$replyDraft\n\n$quoted\n\n"
+                                val cur = replyDraft.text
+                                val nextText = if (cur.isBlank()) "$quoted\n\n" else "$cur\n\n$quoted\n\n"
+                                replyMentions = ForumMentionHelper.shiftMentions(cur, nextText, replyMentions)
+                                replyDraft = TextFieldValue(nextText, TextRange(nextText.length))
                             },
                             onScrupleZap = {
                                 scrupleTipTarget = ForumScrupleTipTarget(
@@ -624,7 +697,10 @@ fun ForumTopicScreen(
                                 onQuote = {
                                     replyTarget = ReplyTarget(r.id, r.pubkey, Nip7D.KIND_FORUM_REPLY, postIndex)
                                     val quoted = r.content.lines().take(4).joinToString("\n") { "> $it" }
-                                    replyDraft = if (replyDraft.isBlank()) "$quoted\n\n" else "$replyDraft\n\n$quoted\n\n"
+                                    val cur = replyDraft.text
+                                    val nextText = if (cur.isBlank()) "$quoted\n\n" else "$cur\n\n$quoted\n\n"
+                                    replyMentions = ForumMentionHelper.shiftMentions(cur, nextText, replyMentions)
+                                    replyDraft = TextFieldValue(nextText, TextRange(nextText.length))
                                 },
                                 onScrupleZap = {
                                     scrupleTipTarget = ForumScrupleTipTarget(

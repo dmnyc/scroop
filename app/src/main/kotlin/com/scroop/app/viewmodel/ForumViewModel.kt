@@ -8,10 +8,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
+import com.scroop.app.nostr.LocalSigner
+import com.scroop.app.nostr.Nip19
 import com.scroop.app.nostr.Nip7D
 import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.NostrSigner
+import com.scroop.app.nostr.NotificationType
+import com.scroop.app.nostr.ProfileData
+import com.scroop.app.nostr.hexToByteArray
 import com.scroop.app.relay.OutboxRouter
 import com.scroop.app.relay.RelayConfig
 import com.scroop.app.relay.RelayPool
@@ -23,6 +28,7 @@ import com.scroop.app.repo.ForumAppConfig
 import com.scroop.app.repo.ForumConnectionState
 import com.scroop.app.repo.ForumRelayClient
 import com.scroop.app.repo.MetadataFetcher
+import com.scroop.app.repo.NotificationRepository
 import com.scroop.app.repo.scruple.ScrupleRepository
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -59,6 +65,14 @@ data class ForumCategorySummary(
     val latestActivityAt: Long?
 )
 
+@Immutable
+data class ForumMentionCandidate(
+    val pubkey: String,
+    val profile: ProfileData?,
+    val postCount: Int,
+    val isThreadParticipant: Boolean
+)
+
 class ForumViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val TAG = "ForumVM"
@@ -74,12 +88,14 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
 
     private var metadataFetcher: MetadataFetcher? = null
     private var eventRepo: EventRepository? = null
+    private var notifRepo: NotificationRepository? = null
     private var relayPool: RelayPool? = null
     private var outboxRouter: OutboxRouter? = null
     private var scrupleTipReceiver: ScrupleTipReceiver? = null
     private var scrupleRepo: ScrupleRepository? = null
     private var activeSigner: NostrSigner? = null
     private var activePubkeyHex: String? = null
+    private val serverMemberPubkeys = ConcurrentHashMap.newKeySet<String>()
 
     private var indexUnsub: (() -> Unit)? = null
     private val topicSubLock = Any()
@@ -165,6 +181,9 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
     private val _postCountByAuthor = MutableStateFlow<Map<String, Int>>(emptyMap())
     val postCountByAuthor: StateFlow<Map<String, Int>> = _postCountByAuthor.asStateFlow()
 
+    private val _forumMemberPubkeys = MutableStateFlow<Set<String>>(emptySet())
+    val forumMemberPubkeys: StateFlow<Set<String>> = _forumMemberPubkeys.asStateFlow()
+
     private var initialized = false
     private var rebuildPending = false
 
@@ -176,11 +195,13 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         eventRepository: EventRepository? = null,
         pool: RelayPool? = null,
         router: OutboxRouter? = null,
-        tipReceiver: ScrupleTipReceiver? = null
+        tipReceiver: ScrupleTipReceiver? = null,
+        notificationRepository: NotificationRepository? = null
     ) {
         metadataFetcher = fetcher
         scrupleRepo = scruple
         eventRepo = eventRepository
+        notifRepo = notificationRepository
         relayPool = pool
         outboxRouter = router
         scrupleTipReceiver = tipReceiver
@@ -230,6 +251,8 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
             reactionsMap.clear()
             deletedByTarget.clear()
         }
+        serverMemberPubkeys.clear()
+        _forumMemberPubkeys.value = emptySet()
         _admissionStatus.value = null
         _admissionError.value = null
         _admissionBusy.value = false
@@ -258,6 +281,8 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
             reactionsMap.clear()
             deletedByTarget.clear()
         }
+        serverMemberPubkeys.clear()
+        _forumMemberPubkeys.value = emptySet()
         _admissionStatus.value = null
         _admissionError.value = null
         recomputeDerivedState()
@@ -316,19 +341,131 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
     private fun ensureIndexSubscription() {
         if (indexUnsub != null) return
         _indexLoading.value = true
+        val myPk = activePubkeyHex
+        val filters = buildList {
+            add(Filter(kinds = listOf(Nip7D.KIND_FORUM_TOPIC), limit = 500))
+            add(Filter(kinds = listOf(Nip7D.KIND_FORUM_REPLY), limit = 500))
+            add(Filter(kinds = listOf(Nip7D.KIND_REACTION), limit = 500))
+            add(Filter(kinds = listOf(NipScrupleTips.KIND), limit = 300))
+            add(Filter(kinds = listOf(Nip7D.KIND_DELETION), limit = 200))
+            if (!myPk.isNullOrBlank()) {
+                add(Filter(kinds = listOf(Nip7D.KIND_FORUM_TOPIC), pTags = listOf(myPk), limit = 200))
+                add(Filter(kinds = listOf(Nip7D.KIND_FORUM_REPLY), pTags = listOf(myPk), limit = 200))
+                add(Filter(kinds = listOf(Nip7D.KIND_FORUM_REPLY), bigPTags = listOf(myPk), limit = 200))
+            }
+        }
         indexUnsub = relayClient.subscribe(
             subId = "forum-index",
-            filters = listOf(
-                Filter(kinds = listOf(Nip7D.KIND_FORUM_TOPIC), limit = 500),
-                Filter(kinds = listOf(Nip7D.KIND_FORUM_REPLY), limit = 500),
-                Filter(kinds = listOf(Nip7D.KIND_REACTION), limit = 500),
-                Filter(kinds = listOf(NipScrupleTips.KIND), limit = 300),
-                Filter(kinds = listOf(Nip7D.KIND_DELETION), limit = 200)
-            ),
+            filters = filters,
             onEvent = { ev -> ingestEvent(ev) },
             onEose = { _indexLoading.value = false },
             onClosed = { _indexLoading.value = false }
         )
+
+        // Silently fetch full whitelisted member pubkeys for `@` mention autocomplete when
+        // using a local signer (avoids popping an external remote-signer approval dialog).
+        val localSigner = activeSigner as? LocalSigner
+        if (localSigner != null) {
+            val base = _serverUrl.value
+            accountScope.launch(Dispatchers.IO) {
+                runCatching { apiClient.fetchForumMemberPubkeys(base, localSigner) }
+                    .onSuccess { pks ->
+                        if (pks.isNotEmpty()) {
+                            serverMemberPubkeys.addAll(pks)
+                            for (pk in pks) {
+                                metadataFetcher?.queueProfileFetch(pk)
+                            }
+                            scheduleRebuild()
+                        }
+                    }
+            }
+        }
+    }
+
+    /**
+     * Filter and rank forum members for the `@` mention popout in topic/reply compose boxes.
+     * Ranks thread participants first, then prefix/substring matches on display name, handle,
+     * NIP-05, or npub, breaking ties by forum post count.
+     */
+    fun searchMentionCandidates(
+        query: String,
+        priorityPubkeys: Set<String> = emptySet(),
+        limit: Int = 8
+    ): List<ForumMentionCandidate> {
+        val cleanQuery = query.trim().lowercase()
+        val myPk = activePubkeyHex?.lowercase()
+        val counts = _postCountByAuthor.value
+        val repo = eventRepo
+        val normalizedPriority = priorityPubkeys.map { it.lowercase() }.toSet()
+
+        val allPubkeys = LinkedHashSet<String>()
+        for (pk in normalizedPriority) {
+            if (pk != myPk) allPubkeys.add(pk)
+        }
+        for (pk in _forumMemberPubkeys.value) {
+            val lower = pk.lowercase()
+            if (lower != myPk) allPubkeys.add(lower)
+        }
+
+        data class Scored(val candidate: ForumMentionCandidate, val tier: Int)
+        val scored = ArrayList<Scored>(allPubkeys.size)
+
+        for (pk in allPubkeys) {
+            val profile = repo?.getProfileData(pk)
+            if (profile == null) {
+                metadataFetcher?.queueProfileFetch(pk)
+            }
+            val display = profile?.displayString ?: pk.take(8)
+            val handle = profile?.name?.trim()
+            val nip05 = profile?.nip05?.trim()
+            val npub = runCatching { Nip19.npubEncode(pk.hexToByteArray()) }.getOrDefault(pk)
+
+            val tier = if (cleanQuery.isEmpty()) {
+                3
+            } else {
+                val dnLower = display.lowercase()
+                val handleLower = handle?.lowercase().orEmpty()
+                val nip05Lower = nip05?.lowercase().orEmpty()
+                val npubLower = npub.lowercase()
+                when {
+                    dnLower.startsWith(cleanQuery) || handleLower.startsWith(cleanQuery) -> 0
+                    nip05Lower.startsWith(cleanQuery) || npubLower.startsWith(cleanQuery) || pk.startsWith(cleanQuery) -> 1
+                    dnLower.contains(cleanQuery) || handleLower.contains(cleanQuery) ||
+                        nip05Lower.contains(cleanQuery) || npubLower.contains(cleanQuery) -> 2
+                    else -> continue
+                }
+            }
+
+            scored.add(
+                Scored(
+                    candidate = ForumMentionCandidate(
+                        pubkey = pk,
+                        profile = profile,
+                        postCount = counts[pk] ?: 0,
+                        isThreadParticipant = pk in normalizedPriority
+                    ),
+                    tier = tier
+                )
+            )
+        }
+
+        scored.sortWith(
+            compareBy<Scored> { it.tier }
+                .thenByDescending { it.candidate.isThreadParticipant }
+                .thenByDescending { it.candidate.postCount }
+                .thenBy { (it.candidate.profile?.displayString ?: it.candidate.pubkey).lowercase() }
+        )
+        return scored.take(limit).map { it.candidate }
+    }
+
+    /** Resolve a forum topic title & post body for rendering in NotificationsScreen. */
+    fun resolveForumPost(topicId: String, postId: String?): Pair<String?, String?> {
+        val topic = _topicsById.value[topicId]
+        val content = when {
+            postId != null && postId != topicId -> _repliesById.value[postId]?.content
+            else -> topic?.content
+        }
+        return topic?.title to content
     }
 
     fun subscribeToTopic(topicId: String): Long {
@@ -849,10 +986,16 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         if (trimmedContent.isEmpty()) return Result.failure(IllegalArgumentException("Topic body is required."))
 
         return try {
+            val mentionedPubkeys = Nip7D.extractMentionedPubkeys(trimmedContent)
+                .filterNot { it.equals(signer.pubkeyHex, ignoreCase = true) }
             val signed = signer.signEvent(
                 kind = Nip7D.KIND_FORUM_TOPIC,
                 content = trimmedContent,
-                tags = Nip7D.buildTopicTags(trimmedTitle, categorySlug)
+                tags = Nip7D.buildTopicTags(
+                    title = trimmedTitle,
+                    categorySlug = categorySlug,
+                    mentionedPubkeys = mentionedPubkeys
+                )
             )
             val published = relayClient.publish(signed).getOrThrow()
             ingestEvent(published)
@@ -877,6 +1020,8 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("Reply cannot be empty."))
 
         return try {
+            val mentionedPubkeys = Nip7D.extractMentionedPubkeys(trimmed)
+                .filterNot { it.equals(signer.pubkeyHex, ignoreCase = true) }
             val signed = signer.signEvent(
                 kind = Nip7D.KIND_FORUM_REPLY,
                 content = trimmed,
@@ -887,7 +1032,8 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
                     parentAuthorPubkey = parentAuthorPubkey,
                     parentKind = parentKind,
                     categorySlug = topic.categorySlug,
-                    relayUrl = _config.value.relayUrl
+                    relayUrl = _config.value.relayUrl,
+                    mentionedPubkeys = mentionedPubkeys
                 )
             )
             val published = relayClient.publish(signed).getOrThrow()
@@ -981,6 +1127,11 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
 
     internal fun ingestEvent(event: NostrEvent) {
         var changed = false
+        var pendingNotif: (() -> Unit)? = null
+        val deletedNotifIds = ArrayList<String>()
+        val myPk = activePubkeyHex?.lowercase()
+        val notif = notifRepo
+
         synchronized(stateLock) {
             when (event.kind) {
                 Nip7D.KIND_DELETION -> {
@@ -988,8 +1139,20 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
                     for (id in targets) {
                         val set = deletedByTarget.getOrPut(id) { HashSet() }
                         if (set.add(event.pubkey)) changed = true
-                        topicsMap[id]?.let { if (it.pubkey == event.pubkey) { topicsMap.remove(id); changed = true } }
-                        repliesMap[id]?.let { if (it.pubkey == event.pubkey) { repliesMap.remove(id); changed = true } }
+                        topicsMap[id]?.let {
+                            if (it.pubkey == event.pubkey) {
+                                topicsMap.remove(id)
+                                deletedNotifIds.add(id)
+                                changed = true
+                            }
+                        }
+                        repliesMap[id]?.let {
+                            if (it.pubkey == event.pubkey) {
+                                repliesMap.remove(id)
+                                deletedNotifIds.add(id)
+                                changed = true
+                            }
+                        }
                         reactionsMap[id]?.let { if (it.pubkey == event.pubkey) { reactionsMap.remove(id); changed = true } }
                     }
                 }
@@ -998,6 +1161,23 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
                     if (!topicsMap.containsKey(parsed.id)) {
                         topicsMap[parsed.id] = parsed
                         changed = true
+                        if (myPk != null && notif != null &&
+                            !parsed.pubkey.equals(myPk, ignoreCase = true) &&
+                            !isDeleted(parsed.id, parsed.pubkey) &&
+                            myPk in Nip7D.getTopicMentionedPubkeys(event)
+                        ) {
+                            pendingNotif = {
+                                notif.addForumNotification(
+                                    event = event,
+                                    myPubkey = myPk,
+                                    type = NotificationType.MENTION,
+                                    topicId = parsed.id,
+                                    postId = parsed.id,
+                                    topicTitle = parsed.title,
+                                    postContent = parsed.content
+                                )
+                            }
+                        }
                     }
                 }
                 Nip7D.KIND_FORUM_REPLY -> {
@@ -1008,6 +1188,45 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
                         val token = activeTopicToken
                         if (activeTopicId == parsed.topicId && token != 0L) {
                             fetchPublicScrupleTipsForTargets(listOf(parsed.id), expectedToken = token)
+                        }
+                        if (myPk != null && notif != null &&
+                            !parsed.pubkey.equals(myPk, ignoreCase = true) &&
+                            !isDeleted(parsed.id, parsed.pubkey)
+                        ) {
+                            val parentTopic = topicsMap[parsed.topicId]
+                            val parentReply = if (parsed.parentId != parsed.topicId) {
+                                repliesMap[parsed.parentId]
+                            } else null
+                            val isMention = Nip7D.isReplyMentionForUser(
+                                reply = parsed,
+                                myPubkey = myPk,
+                                topicAuthorPubkey = parentTopic?.pubkey,
+                                parentAuthorPubkey = parentReply?.pubkey
+                            )
+                            val isReplyToMe =
+                                parsed.topicAuthorPubkey.equals(myPk, ignoreCase = true) ||
+                                    parentTopic?.pubkey.equals(myPk, ignoreCase = true) ||
+                                    parsed.parentAuthorPubkey.equals(myPk, ignoreCase = true) ||
+                                    parentReply?.pubkey.equals(myPk, ignoreCase = true)
+                            val notifType = when {
+                                isMention -> NotificationType.MENTION
+                                isReplyToMe -> NotificationType.REPLY
+                                else -> null
+                            }
+                            if (notifType != null) {
+                                val titleSnapshot = parentTopic?.title
+                                pendingNotif = {
+                                    notif.addForumNotification(
+                                        event = event,
+                                        myPubkey = myPk,
+                                        type = notifType,
+                                        topicId = parsed.topicId,
+                                        postId = parsed.id,
+                                        topicTitle = titleSnapshot,
+                                        postContent = parsed.content
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1028,8 +1247,17 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+        pendingNotif?.invoke()
+        if (deletedNotifIds.isNotEmpty() && notif != null) {
+            for (id in deletedNotifIds) notif.removeForumNotification(id)
+        }
         if (event.kind != Nip7D.KIND_DELETION) {
             metadataFetcher?.queueProfileFetch(event.pubkey)
+            if (event.kind == Nip7D.KIND_FORUM_TOPIC || event.kind == Nip7D.KIND_FORUM_REPLY) {
+                for (mentionedPk in Nip7D.extractMentionedPubkeys(event.content)) {
+                    metadataFetcher?.queueProfileFetch(mentionedPk)
+                }
+            }
         }
         if (changed) {
             scheduleRebuild()
@@ -1057,6 +1285,8 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         val repliesByTopic: Map<String, List<Nip7D.ForumReply>>
         val reactionsByTarget: Map<String, List<Nip7D.ForumReaction>>
         val postCounts: Map<String, Int>
+        val memberPubkeys = LinkedHashSet<String>()
+        memberPubkeys.addAll(serverMemberPubkeys)
 
         synchronized(stateLock) {
             val tMap = LinkedHashMap<String, Nip7D.ForumTopic>()
@@ -1065,6 +1295,7 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
                 if (!isDeleted(t.id, t.pubkey)) {
                     tMap[t.id] = t
                     counts[t.pubkey] = (counts[t.pubkey] ?: 0) + 1
+                    memberPubkeys.add(t.pubkey)
                 }
             }
             activeTopics = tMap
@@ -1076,6 +1307,7 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
                     rById[r.id] = r
                     rByTopic.getOrPut(r.topicId) { ArrayList() }.add(r)
                     counts[r.pubkey] = (counts[r.pubkey] ?: 0) + 1
+                    memberPubkeys.add(r.pubkey)
                 }
             }
             for (list in rByTopic.values) {
@@ -1088,6 +1320,7 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
             for (rx in reactionsMap.values) {
                 if (!isDeleted(rx.id, rx.pubkey)) {
                     rxByTarget.getOrPut(rx.targetId) { ArrayList() }.add(rx)
+                    memberPubkeys.add(rx.pubkey)
                 }
             }
             reactionsByTarget = rxByTarget
@@ -1129,6 +1362,7 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         _repliesByTopicId.value = repliesByTopic
         _reactionsByTargetId.value = reactionsByTarget
         _postCountByAuthor.value = postCounts
+        _forumMemberPubkeys.value = memberPubkeys
         _allTopics.value = topicsStats
         _categorySummaries.value = summaries
     }

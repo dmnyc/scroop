@@ -74,8 +74,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.google.zxing.BarcodeFormat
@@ -92,6 +94,9 @@ import com.scroop.app.repo.scruple.ScrupleRepository
 import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.repo.scruple.formatGrainsShort
 import com.scroop.app.ui.component.ForumEventMoreMenu
+import com.scroop.app.ui.component.ForumMentionDropdown
+import com.scroop.app.ui.component.ForumMentionHelper
+import com.scroop.app.ui.component.ForumTrackedMention
 import com.scroop.app.ui.component.ProfilePicture
 import com.scroop.app.ui.component.ScrupleGreen
 import com.scroop.app.ui.component.rememberProfile
@@ -989,6 +994,8 @@ fun ForumNewTopicDialog(
     categories: List<Nip7D.ForumCategory>,
     initialCategorySlug: String?,
     blossomEnabled: Boolean,
+    forumViewModel: ForumViewModel? = null,
+    eventRepo: EventRepository? = null,
     onDismiss: () -> Unit,
     onUploadMedia: suspend (ByteArray, String) -> Result<String>,
     onPublish: suspend (title: String, categorySlug: String, content: String) -> Result<Nip7D.ForumTopic>,
@@ -1004,10 +1011,20 @@ fun ForumNewTopicDialog(
         )
     }
     var title by remember { mutableStateOf("") }
-    var body by remember { mutableStateOf("") }
+    var body by remember { mutableStateOf(TextFieldValue("")) }
+    var bodyMentions by remember { mutableStateOf<List<ForumTrackedMention>>(emptyList()) }
     var submitting by remember { mutableStateOf(false) }
     var uploading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    val forumMemberPubkeys = forumViewModel?.forumMemberPubkeys?.collectAsState()?.value ?: emptySet()
+    val postCountByAuthor = forumViewModel?.postCountByAuthor?.collectAsState()?.value ?: emptyMap()
+    val profileVersion = eventRepo?.profileVersion?.collectAsState()?.value ?: 0
+    val mentionTrigger = remember(body) { ForumMentionHelper.detectTrigger(body) }
+    val mentionCandidates = remember(mentionTrigger, forumMemberPubkeys, postCountByAuthor, profileVersion) {
+        val trigger = mentionTrigger ?: return@remember emptyList()
+        forumViewModel?.searchMentionCandidates(query = trigger.query).orEmpty()
+    }
 
     val mediaPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
@@ -1022,7 +1039,10 @@ fun ForumNewTopicDialog(
                 val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
                 onUploadMedia(bytes, mime)
                     .onSuccess { url ->
-                        body = if (body.isBlank()) url else "${body.trimEnd()}\n\n$url"
+                        val cur = body.text
+                        val nextText = if (cur.isBlank()) url else "${cur.trimEnd()}\n\n$url"
+                        bodyMentions = ForumMentionHelper.shiftMentions(cur, nextText, bodyMentions)
+                        body = TextFieldValue(nextText, TextRange(nextText.length))
                     }
                     .onFailure { err ->
                         error = err.message ?: "Media upload failed."
@@ -1070,10 +1090,32 @@ fun ForumNewTopicDialog(
                     enabled = !submitting,
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (mentionTrigger != null && mentionCandidates.isNotEmpty()) {
+                    ForumMentionDropdown(
+                        candidates = mentionCandidates,
+                        query = mentionTrigger.query,
+                        onSelect = { candidate ->
+                            val (nextValue, nextMentions) = ForumMentionHelper.insertMention(
+                                value = body,
+                                triggerStart = mentionTrigger.startIndex,
+                                displayName = candidate.profile?.displayString,
+                                pubkey = candidate.pubkey,
+                                mentions = bodyMentions
+                            )
+                            body = nextValue
+                            bodyMentions = nextMentions
+                        }
+                    )
+                }
                 OutlinedTextField(
                     value = body,
-                    onValueChange = { body = it; error = null },
+                    onValueChange = { next ->
+                        bodyMentions = ForumMentionHelper.shiftMentions(body.text, next.text, bodyMentions)
+                        body = next
+                        error = null
+                    },
                     label = { Text("Discussion body") },
+                    placeholder = { Text("Type @ to mention a member…") },
                     minLines = 4,
                     maxLines = 8,
                     enabled = !submitting,
@@ -1110,12 +1152,13 @@ fun ForumNewTopicDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = !submitting && !uploading && title.isNotBlank() && body.isNotBlank(),
+                enabled = !submitting && !uploading && title.isNotBlank() && body.text.isNotBlank(),
                 onClick = {
+                    val resolvedBody = ForumMentionHelper.materializeMentions(body.text, bodyMentions)
                     scope.launch {
                         submitting = true
                         error = null
-                        onPublish(title, selectedSlug, body)
+                        onPublish(title, selectedSlug, resolvedBody)
                             .onSuccess { topic ->
                                 submitting = false
                                 onDismiss()

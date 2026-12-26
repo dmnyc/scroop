@@ -236,6 +236,42 @@ class ForumApiClient {
     }
 
     /**
+     * Fetch whitelisted forum member pubkeys via NIP-98 authenticated `GET /api/analytics/forum-summary`.
+     * Returns an empty list gracefully if the server does not expose the endpoint or rejects auth.
+     */
+    suspend fun fetchForumMemberPubkeys(baseUrl: String, signer: NostrSigner): List<String> = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        val url = "$cleanBase/api/analytics/forum-summary"
+        val authEvent = signer.signEvent(
+            kind = 27235,
+            content = "",
+            tags = listOf(listOf("u", url), listOf("method", "GET"))
+        )
+        val encodedAuth = Base64.encodeToString(
+            authEvent.toJson().toByteArray(Charsets.UTF_8),
+            Base64.NO_WRAP
+        )
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("Accept", "application/json")
+            .header("Authorization", "Nostr $encodedAuth")
+            .header("User-Agent", "Scroop/1.0 (Android; Nostr)")
+            .build()
+        val obj = executeJson(request)
+        val out = LinkedHashSet<String>()
+        runCatching { obj["memberPubkeys"]?.jsonArray }.getOrNull()?.forEach { el ->
+            val pk = runCatching { el.jsonPrimitive.content.trim().lowercase() }.getOrNull()
+            if (pk != null && pk.length == 64) out.add(pk)
+        }
+        runCatching { obj["postCountByAuthor"]?.jsonObject }.getOrNull()?.keys?.forEach { key ->
+            val pk = key.trim().lowercase()
+            if (pk.length == 64) out.add(pk)
+        }
+        out.toList()
+    }
+
+    /**
      * Upload media directly to the Scruple Talk Blossom server (`PUT <blossomUrl>/upload`)
      * using a BUD-11 `kind: 24242` Base64url authorization token scoped to the server host.
      */

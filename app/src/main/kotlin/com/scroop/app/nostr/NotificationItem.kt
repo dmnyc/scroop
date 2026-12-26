@@ -23,6 +23,14 @@ data class FlatNotificationItem(
     val dmRumorId: String? = null,
     /** NIP-29 group ID (from h-tag) — when set, clicking navigates to the group room. */
     val groupChatId: String? = null,
+    /** Scruple Talk forum topic ID (`kind:11`) — when set, clicking navigates to the forum thread. */
+    val forumTopicId: String? = null,
+    /** Scruple Talk forum post ID (`kind:11` or `kind:1111`) for scrolling to a specific reply. */
+    val forumPostId: String? = null,
+    /** Cached topic title for Scruple Talk forum notifications. */
+    val forumTopicTitle: String? = null,
+    /** Cached post body for Scruple Talk forum notifications (private NIP-70 events aren't on public relays). */
+    val forumPostContent: String? = null,
     /** Zap poll option index — when set, this zap was a vote on a kind 6969 zap poll. */
     val zapPollOptionIndex: Int? = null,
     /**

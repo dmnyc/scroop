@@ -477,7 +477,8 @@ fun WispNavHost(
             eventRepository = feedViewModel.eventRepo,
             pool = feedViewModel.relayPool,
             router = feedViewModel.outboxRouter,
-            tipReceiver = feedViewModel.scrupleTipReceiver
+            tipReceiver = feedViewModel.scrupleTipReceiver,
+            notificationRepository = feedViewModel.notifRepo
         )
     }
 
@@ -3802,6 +3803,12 @@ fun WispNavHost(
                 resolveGroupMessage = { groupChatId, messageId ->
                     val result = feedViewModel.groupRepo.findGroupMessage(groupChatId, messageId)
                     Triple(result?.content, result?.groupName, result?.emojiTags ?: emptyMap())
+                },
+                onForumNotificationClick = { topicId, postId ->
+                    navController.navigate(Routes.forumTopic(topicId, postId))
+                },
+                resolveForumPost = { topicId, postId ->
+                    forumViewModel.resolveForumPost(topicId, postId)
                 },
                 fetchGroupPreview = { relayUrl, groupId -> groupListViewModel.fetchGroupPreview(relayUrl, groupId) },
                 onAddEmojiSet = { pk, dTag -> feedViewModel.addSetToEmojiList(pk, dTag) },

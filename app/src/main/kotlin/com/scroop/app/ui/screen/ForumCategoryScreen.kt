@@ -267,6 +267,8 @@ fun ForumCategoryScreen(
             categories = config.categories,
             initialCategorySlug = categorySlug,
             blossomEnabled = config.blossomUrl.isNotBlank(),
+            forumViewModel = forumViewModel,
+            eventRepo = eventRepo,
             onDismiss = { showNewTopicDialog = false },
             onUploadMedia = { bytes, mime -> forumViewModel.uploadMedia(bytes, mime) },
             onPublish = { title, slug, content -> forumViewModel.createTopic(title, slug, content) },

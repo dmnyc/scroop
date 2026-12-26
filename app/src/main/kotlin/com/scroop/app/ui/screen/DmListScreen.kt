@@ -249,6 +249,8 @@ fun DmListScreen(
             categories = forumConfig.categories,
             initialCategorySlug = newTopicCategorySlug,
             blossomEnabled = forumConfig.blossomUrl.isNotBlank(),
+            forumViewModel = forumViewModel,
+            eventRepo = eventRepo,
             onDismiss = { showNewTopicDialog = false },
             onUploadMedia = { bytes, mime -> forumViewModel.uploadMedia(bytes, mime) },
             onPublish = { title, slug, content -> forumViewModel.createTopic(title, slug, content) },

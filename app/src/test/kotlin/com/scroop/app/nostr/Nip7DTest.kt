@@ -109,6 +109,65 @@ class Nip7DTest {
     }
 
     @Test
+    fun mentions_extractAndTagTopicAndReplyAndDetectNotifications() {
+        val alice = "1".repeat(64)
+        val bob = "2".repeat(64)
+        val carol = "3".repeat(64)
+        val aliceNpub = Nip19.npubEncode(alice.hexToByteArray())
+        val bobNpub = Nip19.npubEncode(bob.hexToByteArray())
+        val carolNpub = Nip19.npubEncode(carol.hexToByteArray())
+
+        val body = "Hi nostr:$bobNpub and nostr:$carolNpub (code `nostr:$aliceNpub`)\n```\nnostr:$aliceNpub\n```"
+        assertEquals(listOf(bob, carol), Nip7D.extractMentionedPubkeys(body))
+
+        val topicTags = Nip7D.buildTopicTags(
+            title = "Mention test",
+            categorySlug = "general-discussion",
+            mentionedPubkeys = listOf(bob, carol, bob)
+        )
+        assertEquals(listOf(bob, carol), Nip7D.getPTagPubkeys(topicTags))
+
+        val topicEv = NostrEvent(
+            id = "a".repeat(64),
+            pubkey = alice,
+            created_at = 1700000100L,
+            kind = Nip7D.KIND_FORUM_TOPIC,
+            tags = topicTags,
+            content = body,
+            sig = "0".repeat(128)
+        )
+        assertEquals(setOf(bob, carol), Nip7D.getTopicMentionedPubkeys(topicEv))
+
+        val replyTags = Nip7D.buildReplyTags(
+            topicId = topicEv.id,
+            topicAuthorPubkey = alice,
+            parentId = topicEv.id,
+            parentAuthorPubkey = alice,
+            parentKind = Nip7D.KIND_FORUM_TOPIC,
+            categorySlug = "general-discussion",
+            relayUrl = "wss://talk.scruple.money",
+            mentionedPubkeys = listOf(alice, carol)
+        )
+        // Parent author stays first `p` tag and deduplicated; Carol is appended
+        assertEquals(listOf(alice, carol), Nip7D.getPTagPubkeys(replyTags))
+
+        val replyEv = NostrEvent(
+            id = "b".repeat(64),
+            pubkey = bob,
+            created_at = 1700000200L,
+            kind = Nip7D.KIND_FORUM_REPLY,
+            tags = replyTags,
+            content = "Looping in nostr:$carolNpub",
+            sig = "0".repeat(128)
+        )
+        val parsedReply = Nip7D.parseReply(replyEv)!!
+        assertEquals(alice, parsedReply.parentAuthorPubkey)
+        assertTrue(Nip7D.isReplyMentionForUser(parsedReply, carol, topicAuthorPubkey = alice))
+        assertFalse(Nip7D.isReplyMentionForUser(parsedReply, alice, topicAuthorPubkey = alice))
+        assertFalse(Nip7D.isReplyMentionForUser(parsedReply, bob, topicAuthorPubkey = alice))
+    }
+
+    @Test
     fun parseAppConfigAndAdmissionStatus_enforceMainnetOnlyEcash() {
         val api = ForumApiClient()
         val configJson = json.parseToJsonElement(
