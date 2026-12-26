@@ -3,6 +3,7 @@ package com.scroop.app.nostr
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -213,18 +214,24 @@ object Nip47 {
         )
     }
 
-    fun parseResponse(connection: NwcConnection, event: NostrEvent): NwcResponse {
-        val decrypted = decryptContent(connection, event.content)
+    fun parseResponse(connection: NwcConnection, event: NostrEvent): NwcResponse =
+        parseResponseJson(decryptContent(connection, event.content))
 
+    /**
+     * Wallets may send an explicit JSON null for a field they don't set. JsonNull is a
+     * JsonPrimitive whose `content` is the text "null", so optional strings are read
+     * with `contentOrNull`.
+     */
+    internal fun parseResponseJson(decrypted: String): NwcResponse {
         val obj = json.parseToJsonElement(decrypted).jsonObject
 
-        val resultType = obj["result_type"]?.jsonPrimitive?.content
+        val resultType = obj["result_type"]?.jsonPrimitive?.contentOrNull
         val errorElement = obj["error"]
         if (errorElement != null && errorElement !is JsonNull) {
             val error = errorElement.jsonObject
             return NwcResponse.Error(
-                code = error["code"]?.jsonPrimitive?.content ?: "UNKNOWN",
-                message = error["message"]?.jsonPrimitive?.content ?: "Unknown error"
+                code = error["code"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN",
+                message = error["message"]?.jsonPrimitive?.contentOrNull ?: "Unknown error"
             )
         }
 
@@ -237,30 +244,30 @@ object Nip47 {
                 balanceMsats = result["balance"]?.jsonPrimitive?.long ?: 0
             )
             "get_info" -> NwcResponse.NodeInfo(
-                alias = result["alias"]?.jsonPrimitive?.content,
-                color = result["color"]?.jsonPrimitive?.content,
-                pubkey = result["pubkey"]?.jsonPrimitive?.content,
-                network = result["network"]?.jsonPrimitive?.content,
+                alias = result["alias"]?.jsonPrimitive?.contentOrNull,
+                color = result["color"]?.jsonPrimitive?.contentOrNull,
+                pubkey = result["pubkey"]?.jsonPrimitive?.contentOrNull,
+                network = result["network"]?.jsonPrimitive?.contentOrNull,
                 blockHeight = result["block_height"]?.jsonPrimitive?.longOrNull,
                 methods = result["methods"]?.jsonArray?.mapNotNull {
-                    it.jsonPrimitive.content
+                    it.jsonPrimitive.contentOrNull
                 } ?: emptyList()
             )
             "pay_invoice" -> NwcResponse.PayInvoiceResult(
-                preimage = result["preimage"]?.jsonPrimitive?.content ?: ""
+                preimage = result["preimage"]?.jsonPrimitive?.contentOrNull ?: ""
             )
             "make_invoice" -> NwcResponse.MakeInvoiceResult(
-                invoice = result["invoice"]?.jsonPrimitive?.content ?: "",
-                paymentHash = result["payment_hash"]?.jsonPrimitive?.content ?: ""
+                invoice = result["invoice"]?.jsonPrimitive?.contentOrNull ?: "",
+                paymentHash = result["payment_hash"]?.jsonPrimitive?.contentOrNull ?: ""
             )
             "list_transactions" -> {
                 val txArray = result["transactions"]?.jsonArray ?: return NwcResponse.ListTransactionsResult(emptyList())
                 val transactions = txArray.map { elem ->
                     val tx = elem.jsonObject
                     Transaction(
-                        type = tx["type"]?.jsonPrimitive?.content ?: "outgoing",
-                        description = tx["description"]?.jsonPrimitive?.content,
-                        paymentHash = tx["payment_hash"]?.jsonPrimitive?.content ?: "",
+                        type = tx["type"]?.jsonPrimitive?.contentOrNull ?: "outgoing",
+                        description = tx["description"]?.jsonPrimitive?.contentOrNull,
+                        paymentHash = tx["payment_hash"]?.jsonPrimitive?.contentOrNull ?: "",
                         amount = tx["amount"]?.jsonPrimitive?.longOrNull ?: 0,
                         feesPaid = tx["fees_paid"]?.jsonPrimitive?.longOrNull ?: 0,
                         createdAt = tx["created_at"]?.jsonPrimitive?.longOrNull ?: 0,
