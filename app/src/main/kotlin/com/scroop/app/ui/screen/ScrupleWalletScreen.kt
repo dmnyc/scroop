@@ -130,6 +130,7 @@ import money.scruple.ecash.MintQuoteState
 fun ScrupleWalletScreen(
     viewModel: WalletViewModel,
     onBack: () -> Unit,
+    onProfileClick: (String) -> Unit = {},
     switcherBar: @Composable () -> Unit = {}
 ) {
     val repo = viewModel.scrupleRepo ?: return
@@ -337,6 +338,7 @@ fun ScrupleWalletScreen(
                     federationCount = snapshot?.federations?.size ?: 0,
                     history = history,
                     eventRepo = viewModel.eventRepo,
+                    onProfileClick = onProfileClick,
                     restoreReport = restoreReport,
                     onDismissRestoreReport = { viewModel.dismissScrupleRestoreReport() },
                     onSend = { page = "send" },
@@ -439,7 +441,7 @@ fun ScrupleWalletScreen(
                 "deposit" -> ScrupleDepositContent(repo)
                 "withdraw" -> ScrupleWithdrawContent(repo)
                 "federations" -> ScrupleFederationsContent(repo, onFederationJoined = { viewModel.republishScrupleProfile() })
-                "history" -> ScrupleHistoryContent(history, viewModel.eventRepo, balanceUnit)
+                "history" -> ScrupleHistoryContent(history, viewModel.eventRepo, balanceUnit, onProfileClick)
                 "showbackup" -> ScrupleShowBackupContent(repo)
             }
             Spacer(Modifier.height(32.dp))
@@ -693,6 +695,7 @@ private fun ScrupleHomeContent(
     federationCount: Int,
     history: List<ScrupleTx>,
     eventRepo: EventRepository?,
+    onProfileClick: (String) -> Unit,
     restoreReport: ScrupleRestoreReport?,
     onDismissRestoreReport: () -> Unit,
     onSend: () -> Unit,
@@ -850,7 +853,7 @@ private fun ScrupleHomeContent(
         )
     } else {
         history.take(5).forEach { tx ->
-            ScrupleTxRow(tx, eventRepo, balanceUnit, horizontalPadding = 16.dp)
+            ScrupleTxRow(tx, eventRepo, balanceUnit, onProfileClick, horizontalPadding = 16.dp)
         }
     }
 }
@@ -1118,6 +1121,7 @@ private fun ScrupleTxRow(
     tx: ScrupleTx,
     eventRepo: EventRepository?,
     unit: ScrupleBalanceUnit,
+    onProfileClick: (String) -> Unit,
     horizontalPadding: Dp = 0.dp
 ) {
     val incoming = tx.kind.incoming
@@ -1125,9 +1129,13 @@ private fun ScrupleTxRow(
     // Tips carry the other party's Nostr pubkey; resolve their profile (fetched
     // on demand, recomposed when it arrives) so history reads like a conversation.
     val profile = rememberProfile(eventRepo, tx.counterpartyPubkey)
+    val profileTap = tx.counterpartyPubkey?.takeIf { it.isNotBlank() }
+        ?.let { pubkey -> Modifier.clickable { onProfileClick(pubkey) } }
+        ?: Modifier
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(profileTap)
             .padding(horizontal = horizontalPadding, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1195,7 +1203,8 @@ private fun ScrupleTxRow(
 private fun ScrupleHistoryContent(
     history: List<ScrupleTx>,
     eventRepo: EventRepository?,
-    unit: ScrupleBalanceUnit
+    unit: ScrupleBalanceUnit,
+    onProfileClick: (String) -> Unit
 ) {
     Spacer(Modifier.height(8.dp))
     if (history.isEmpty()) {
@@ -1211,7 +1220,7 @@ private fun ScrupleHistoryContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         history.forEach { tx ->
-            ScrupleTxRow(tx, eventRepo, unit)
+            ScrupleTxRow(tx, eventRepo, unit, onProfileClick)
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
     }
