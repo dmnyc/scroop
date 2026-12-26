@@ -5,7 +5,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import android.content.Intent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -459,37 +458,25 @@ fun PostCard(
                             text = { Text(stringResource(R.string.btn_share)) },
                         onClick = {
                             menuExpanded = false
-                            try {
+                            runCatching {
                                 val nevent = Nip19.neventEncode(event.id.hexToByteArray())
-                                val url = "https://njump.me/$nevent"
-                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, url)
-                                }
-                                context.startActivity(Intent.createChooser(intent, null))
-                            } catch (_: Exception) {}
+                                EventCopyActions.shareText(context, "https://njump.me/$nevent")
+                            }
                         }
                     )
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.btn_copy_note_id)) },
                         onClick = {
                             menuExpanded = false
-                            try {
-                                val relays = eventRepo?.getEventRelays(event.id)?.take(3)?.toList() ?: emptyList()
-                                val neventId = Nip19.neventEncode(
-                                    eventId = event.id.hexToByteArray(),
-                                    relays = relays,
-                                    author = event.pubkey.hexToByteArray()
-                                )
-                                clipboardManager.setText(AnnotatedString(neventId))
-                            } catch (_: Exception) {}
+                            val relays = eventRepo?.getEventRelays(event.id)?.take(3)?.toList() ?: emptyList()
+                            EventCopyActions.copyEventNevent(context, clipboardManager, event, relays)
                         }
                     )
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.btn_copy_note_json)) },
                         onClick = {
                             menuExpanded = false
-                            clipboardManager.setText(AnnotatedString(event.toJson()))
+                            EventCopyActions.copyEventJson(context, clipboardManager, event)
                         }
                     )
                     val translating = translationState.status == TranslationStatus.IDENTIFYING_LANGUAGE ||

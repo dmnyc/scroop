@@ -26,6 +26,7 @@ import com.scroop.app.repo.MetadataFetcher
 import com.scroop.app.repo.scruple.ScrupleRepository
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import money.scruple.ecash.Grains
@@ -62,6 +64,7 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         private const val TAG = "ForumVM"
         private const val PREFS_NAME = "scroop_forum_prefs"
         private const val KEY_SERVER_URL = "forum_server_url"
+        private const val MAX_EXTRA_TIP_RELAYS = 8
     }
 
     private val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -79,10 +82,14 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
     private var activePubkeyHex: String? = null
 
     private var indexUnsub: (() -> Unit)? = null
+    private val topicSubLock = Any()
+    private val topicSubSeq = AtomicLong(0L)
+    @Volatile private var activeTopicToken: Long = 0L
     private var activeTopicUnsub: (() -> Unit)? = null
-    private var activeTopicId: String? = null
+    @Volatile private var activeTopicId: String? = null
     private val activePublicTipSubIds = ConcurrentHashMap.newKeySet<String>()
     private var publicTipCollectorJob: Job? = null
+    private var publicTipFetchJob: Job? = null
     private var invoicePollJob: Job? = null
 
     // On-demand preview fetching for forum event cards (nevent1/note1 & /t/* links)
@@ -208,9 +215,12 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         closePublicTipSubscription()
         indexUnsub?.invoke()
         indexUnsub = null
-        activeTopicUnsub?.invoke()
-        activeTopicUnsub = null
-        activeTopicId = null
+        val prevTopicUnsub = synchronized(topicSubLock) {
+            activeTopicToken = 0L
+            activeTopicId = null
+            activeTopicUnsub.also { activeTopicUnsub = null }
+        }
+        prevTopicUnsub?.invoke()
         clearPreviewState()
         relayClient.disconnect()
         accountScope.stop()
@@ -321,13 +331,17 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    fun subscribeToTopic(topicId: String) {
-        activeTopicUnsub?.invoke()
+    fun subscribeToTopic(topicId: String): Long {
+        val token = topicSubSeq.incrementAndGet()
+        val prevUnsub = synchronized(topicSubLock) {
+            activeTopicToken = token
+            activeTopicId = topicId
+            activeTopicUnsub.also { activeTopicUnsub = null }
+        }
+        prevUnsub?.invoke()
         closePublicTipSubscription()
-        activeTopicId = topicId
-        fetchedPublicTipTargetIds.clear()
 
-        activeTopicUnsub = relayClient.subscribe(
+        val newUnsub = relayClient.subscribe(
             subId = "thread-${topicId.take(16)}",
             filters = listOf(
                 Filter(ids = listOf(topicId), kinds = listOf(Nip7D.KIND_FORUM_TOPIC, Nip7D.KIND_FORUM_REPLY)),
@@ -340,18 +354,36 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
             onEvent = { ev -> ingestEvent(ev) }
         )
 
+        val stillOwner = synchronized(topicSubLock) {
+            if (activeTopicToken == token) {
+                activeTopicUnsub = newUnsub
+                true
+            } else {
+                false
+            }
+        }
+        if (!stillOwner) {
+            newUnsub()
+            return token
+        }
+
         // Fetch public-relay kind:9322 Scruple tips targeting the topic and any already-known replies.
         val initialIds = buildList {
             add(topicId)
             _repliesByTopicId.value[topicId]?.forEach { add(it.id) }
         }
-        fetchPublicScrupleTipsForTargets(initialIds)
+        fetchPublicScrupleTipsForTargets(initialIds, expectedToken = token)
+        return token
     }
 
-    fun unsubscribeFromTopic() {
-        activeTopicUnsub?.invoke()
-        activeTopicUnsub = null
-        activeTopicId = null
+    fun unsubscribeFromTopic(token: Long) {
+        val toClose = synchronized(topicSubLock) {
+            if (activeTopicToken != token) return
+            activeTopicToken = 0L
+            activeTopicId = null
+            activeTopicUnsub.also { activeTopicUnsub = null }
+        }
+        toClose?.invoke()
         closePublicTipSubscription()
     }
 
@@ -437,10 +469,9 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun markPreviewSettled(ids: List<String>) {
         if (ids.isEmpty()) return
-        val current = _settledPreviewIds.value
-        val next = current + ids
-        if (next.size != current.size) {
-            _settledPreviewIds.value = next
+        _settledPreviewIds.update { current ->
+            val next = current + ids
+            if (next.size != current.size) next else current
         }
     }
 
@@ -463,6 +494,8 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun closePublicTipSubscription() {
+        publicTipFetchJob?.cancel()
+        publicTipFetchJob = null
         publicTipCollectorJob?.cancel()
         publicTipCollectorJob = null
         val ids = activePublicTipSubIds.toList()
@@ -473,7 +506,8 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         fetchedPublicTipTargetIds.clear()
     }
 
-    private fun fetchPublicScrupleTipsForTargets(targetIds: List<String>) {
+    private fun fetchPublicScrupleTipsForTargets(targetIds: List<String>, expectedToken: Long) {
+        if (expectedToken == 0L || activeTopicToken != expectedToken) return
         val pool = relayPool ?: return
         val repo = eventRepo ?: return
         val fresh = targetIds
@@ -482,22 +516,29 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         if (fresh.isEmpty()) return
 
         val batchId = "forum-tips-${publicTipSubSeq.incrementAndGet()}"
-        val previousSubIds = activePublicTipSubIds.toList()
-        activePublicTipSubIds.clear()
 
         if (publicTipCollectorJob == null || publicTipCollectorJob?.isActive != true) {
             publicTipCollectorJob = accountScope.launch(Dispatchers.Default) {
-                pool.relayEvents.collect { (ev, _, sId) ->
+                pool.relayEvents.collect { (ev, relayUrl, sId) ->
                     if (!sId.startsWith("forum-tips-")) return@collect
                     if (ev.kind != NipScrupleTips.KIND) return@collect
                     repo.addEvent(ev)
+                    repo.addEventRelay(ev.id, relayUrl)
                     metadataFetcher?.queueProfileFetch(ev.pubkey)
+                    scrupleTipReceiver?.let { receiver ->
+                        accountScope.launch(Dispatchers.IO) {
+                            receiver.handleTipEvent(ev)
+                        }
+                    }
                 }
             }
         }
 
         // Send cumulative target set on the latest subId(s) and close previous batch subs.
         val allTargets = fetchedPublicTipTargetIds.toList()
+        val defaultIndexers = RelayConfig.DEFAULT_INDEXER_RELAYS
+            .map { Nip7D.normalizeRelayUrl(it) }
+            .toSet()
         val extraTipRelays = buildSet {
             val tid = activeTopicId
             if (tid != null) {
@@ -509,13 +550,36 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        accountScope.launch(Dispatchers.IO) {
+            .mapNotNull { raw ->
+                val trimmed = raw.trim()
+                if (!trimmed.startsWith("wss://", ignoreCase = true) &&
+                    !trimmed.startsWith("ws://", ignoreCase = true)
+                ) return@mapNotNull null
+                val host = runCatching { java.net.URI(trimmed).host }.getOrNull()
+                if (host.isNullOrBlank()) return@mapNotNull null
+                Nip7D.normalizeRelayUrl(trimmed)
+            }
+            .distinct()
+            .filter { it !in defaultIndexers }
+            .take(MAX_EXTRA_TIP_RELAYS)
+
+        publicTipFetchJob?.cancel()
+        publicTipFetchJob = accountScope.launch(Dispatchers.IO) {
+            if (!isActive || activeTopicToken != expectedToken) return@launch
+            val previousSubIds = activePublicTipSubIds.toList()
+            activePublicTipSubIds.removeAll(previousSubIds.toSet())
             for (oldSubId in previousSubIds) {
                 pool.closeOnAllRelays(oldSubId)
             }
             allTargets.chunked(80).forEachIndexed { idx, chunk ->
+                if (!isActive || activeTopicToken != expectedToken) return@launch
                 val chunkSubId = if (idx == 0) batchId else "$batchId-$idx"
                 activePublicTipSubIds.add(chunkSubId)
+                if (!isActive || activeTopicToken != expectedToken) {
+                    activePublicTipSubIds.remove(chunkSubId)
+                    pool.closeOnAllRelays(chunkSubId)
+                    return@launch
+                }
                 val filter = Filter(
                     kinds = listOf(NipScrupleTips.KIND),
                     eTags = chunk,
@@ -643,15 +707,32 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
 
-                // Prefer a mainnet federation accepted by the forum if we have a match
+                // Require a mainnet federation accepted by this forum server
                 val mainnetMints = cfg.ecash.mints.filter { it.network.equals("mainnet", ignoreCase = true) }
-                val acceptedFedIds = mainnetMints.mapNotNull { it.federationId?.lowercase() }.toSet()
+                val walletUrlByFedId = scruple.advertisedMints.associate {
+                    it.fedId.lowercase() to ForumApiClient.normalizeMintUrl(it.url)
+                }
                 val snapshot = scruple.snapshot.value
                 val matchingFedId = snapshot?.balances
                     ?.firstOrNull { fed ->
-                        fed.unspent.value >= requiredGrains &&
-                            (acceptedFedIds.isEmpty() || fed.federationId.lowercase() in acceptedFedIds)
+                        val fedIdLower = fed.federationId.lowercase()
+                        val matchesMint = mainnetMints.any { mint ->
+                            val mintFed = mint.federationId?.lowercase()?.takeIf { it.length == 64 }
+                            if (mintFed != null) {
+                                fedIdLower == mintFed
+                            } else {
+                                val mintUrl = ForumApiClient.normalizeMintUrl(mint.url)
+                                mintUrl != null && walletUrlByFedId[fedIdLower] == mintUrl
+                            }
+                        }
+                        matchesMint && fed.unspent.value >= requiredGrains
                     }?.federationId
+
+                if (matchingFedId == null) {
+                    _admissionError.value =
+                        "No funded mainnet eCash federation matching this forum's accepted mints."
+                    return@launch
+                }
 
                 val sendReceipt = scruple.send(
                     amount = Grains.of(requiredGrains),
@@ -705,26 +786,40 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
             _admissionError.value = "Paste a mainnet scashA... eCash token."
             return
         }
+        val scruple = scrupleRepo ?: run {
+            _admissionError.value = "Scruple eCash validator is unavailable."
+            return
+        }
         val base = _serverUrl.value
 
         accountScope.launch(Dispatchers.IO) {
             _admissionBusy.value = true
             _admissionError.value = null
             try {
-                // Offline pre-check to reject testnet or locked tokens before hitting the server
-                val inspected = scrupleRepo?.inspectToken(cleaned)
-                if (inspected != null) {
-                    val gwLower = inspected.gatewayUrl.lowercase()
-                    if ("testmint" in gwLower || "testnet" in gwLower) {
-                        _admissionError.value =
-                            "Testnet eCash tokens are not accepted. Please use mainnet Scruple eCash."
-                        return@launch
-                    }
-                    if (inspected.hasP2pk || inspected.hasHtlc) {
-                        _admissionError.value =
-                            "Locked eCash tokens cannot be used for admission. Paste an unconditional mainnet bearer token."
-                        return@launch
-                    }
+                // Offline pre-check: fail closed if token cannot be decoded or does not match
+                // a configured mainnet federation/mint on this forum server.
+                val inspected = scruple.inspectToken(cleaned)
+                if (inspected == null) {
+                    _admissionError.value =
+                        "Invalid eCash token. Paste a valid mainnet scashA... bearer token."
+                    return@launch
+                }
+                val walletFedIdByUrl = scruple.advertisedMints.mapNotNull { entry ->
+                    val norm = ForumApiClient.normalizeMintUrl(entry.url) ?: return@mapNotNull null
+                    norm to entry.fedId.lowercase()
+                }.toMap()
+                val validationError = ForumApiClient.validateMainnetAdmissionToken(
+                    config = cfg,
+                    tokenFedId = inspected.federationId,
+                    tokenGatewayUrl = inspected.gatewayUrl,
+                    tokenAmountGrains = inspected.totalAmount.value,
+                    hasP2pk = inspected.hasP2pk,
+                    hasHtlc = inspected.hasHtlc,
+                    walletFedIdByUrl = walletFedIdByUrl
+                )
+                if (validationError != null) {
+                    _admissionError.value = validationError
+                    return@launch
                 }
 
                 val status = apiClient.payWithEcash(base, pubkey, cleaned)
@@ -910,8 +1005,9 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
                     if (!repliesMap.containsKey(parsed.id)) {
                         repliesMap[parsed.id] = parsed
                         changed = true
-                        if (activeTopicId == parsed.topicId) {
-                            fetchPublicScrupleTipsForTargets(listOf(parsed.id))
+                        val token = activeTopicToken
+                        if (activeTopicId == parsed.topicId && token != 0L) {
+                            fetchPublicScrupleTipsForTargets(listOf(parsed.id), expectedToken = token)
                         }
                     }
                 }
@@ -1044,7 +1140,12 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
         closePublicTipSubscription()
         clearPreviewState()
         indexUnsub?.invoke()
-        activeTopicUnsub?.invoke()
+        val prevTopicUnsub = synchronized(topicSubLock) {
+            activeTopicToken = 0L
+            activeTopicId = null
+            activeTopicUnsub.also { activeTopicUnsub = null }
+        }
+        prevTopicUnsub?.invoke()
         relayClient.disconnect()
     }
 }

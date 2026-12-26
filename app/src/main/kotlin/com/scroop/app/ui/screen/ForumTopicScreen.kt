@@ -167,8 +167,8 @@ fun ForumTopicScreen(
     val resolvedTargetPostId = targetPostId ?: matchedReply?.id
 
     DisposableEffect(resolvedTopicId) {
-        forumViewModel.subscribeToTopic(resolvedTopicId)
-        onDispose { forumViewModel.unsubscribeFromTopic() }
+        val subToken = forumViewModel.subscribeToTopic(resolvedTopicId)
+        onDispose { forumViewModel.unsubscribeFromTopic(subToken) }
     }
 
     val topic = topicsById[resolvedTopicId]
@@ -286,7 +286,7 @@ fun ForumTopicScreen(
     // Override LocalForumUi inside this topic so links pointing to a post in the SAME
     // thread smoothly scroll & highlight instead of pushing a duplicate screen.
     val parentForumUi = LocalForumUi.current
-    val localForumUi = remember(parentForumUi, resolvedTopicId, postLookup) {
+    val localForumUi = remember(parentForumUi, resolvedTopicId, topic, postLookup, displayReplies, threadedMode) {
         parentForumUi?.let { base ->
             ForumLinkUi(
                 forumViewModel = base.forumViewModel,

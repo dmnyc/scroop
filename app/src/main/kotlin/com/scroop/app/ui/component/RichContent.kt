@@ -1399,14 +1399,15 @@ private fun ForumAwareNoteReference(
     }
     val publicEvent = rememberObservedEvent(eventRepo, normalizedId)
 
-    LaunchedEffect(normalizedId, isForumEvent, isForumHinted, preferForumLookup, forumConnected) {
-        if (!isForumEvent && (isForumHinted || preferForumLookup) && forumConnected) {
+    val shouldTryForum = isForumHinted || preferForumLookup
+    LaunchedEffect(normalizedId, isForumEvent, shouldTryForum, forumConnected) {
+        if (!isForumEvent && shouldTryForum && forumConnected) {
             forumUi.forumViewModel.requestPreviewEvent(normalizedId)
         }
     }
 
     when {
-        isForumEvent || isForumHinted -> {
+        isForumEvent -> {
             ForumPostPreviewCard(
                 topicId = normalizedId,
                 targetPostId = null,
@@ -1425,10 +1426,19 @@ private fun ForumAwareNoteReference(
                 quoteDepth = quoteDepth
             )
         }
-        preferForumLookup && eventRepo != null -> {
-            // Query public relays in parallel so kind:1 notes shared in the forum still render,
-            // while switching immediately to ForumPostPreviewCard if the forum relay answers.
-            if (normalizedId in settledForumIds || !forumConnected) {
+        shouldTryForum && eventRepo != null -> {
+            // Query public relays in parallel so public kind:1 notes (even when carrying a forum
+            // relay hint) still resolve and render if the forum relay doesn't have the event.
+            if (normalizedId in settledForumIds) {
+                QuotedNote(
+                    eventId = normalizedId,
+                    eventRepo = eventRepo,
+                    relayHints = relayHints,
+                    onNoteClick = onNoteClick ?: forumUi.onOpenNote,
+                    noteActions = noteActions,
+                    quoteDepth = quoteDepth
+                )
+            } else if (!forumConnected && !isForumHinted) {
                 QuotedNote(
                     eventId = normalizedId,
                     eventRepo = eventRepo,
@@ -1449,6 +1459,15 @@ private fun ForumAwareNoteReference(
                     onOpenTopic = forumUi.onOpenForumTopic
                 )
             }
+        }
+        isForumHinted -> {
+            ForumPostPreviewCard(
+                topicId = normalizedId,
+                targetPostId = null,
+                forumViewModel = forumUi.forumViewModel,
+                eventRepo = eventRepo,
+                onOpenTopic = forumUi.onOpenForumTopic
+            )
         }
         eventRepo != null -> {
             QuotedNote(

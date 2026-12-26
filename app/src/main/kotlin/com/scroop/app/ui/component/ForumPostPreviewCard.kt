@@ -74,6 +74,53 @@ class ForumLinkUi(
 val LocalForumUi = compositionLocalOf<ForumLinkUi?> { null }
 
 /**
+ * Shared Nostr event copy/share helpers reused by both `PostCard` and `ForumEventMoreMenu`.
+ */
+internal object EventCopyActions {
+    fun shareText(context: android.content.Context, text: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            context.startActivity(Intent.createChooser(intent, null))
+        }
+    }
+
+    fun copyEventNevent(
+        context: android.content.Context,
+        clipboard: androidx.compose.ui.platform.ClipboardManager,
+        event: NostrEvent,
+        relays: List<String>,
+        toastMessage: String? = null
+    ) {
+        runCatching {
+            val nevent = Nip19.neventEncode(
+                eventId = event.id.hexToByteArray(),
+                relays = relays,
+                author = event.pubkey.hexToByteArray()
+            )
+            clipboard.setText(AnnotatedString(nevent))
+            if (toastMessage != null) {
+                Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun copyEventJson(
+        context: android.content.Context,
+        clipboard: androidx.compose.ui.platform.ClipboardManager,
+        event: NostrEvent,
+        toastMessage: String? = null
+    ) {
+        clipboard.setText(AnnotatedString(event.toJson()))
+        if (toastMessage != null) {
+            Toast.makeText(context, toastMessage, Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+
+/**
  * 3-dot overflow menu for forum threads (`kind:11`) and replies (`kind:1111`),
  * mirroring regular `PostCard` actions (Share, Copy Link, Copy Event ID, Copy Event JSON,
  * Copy Author npub, and optional Delete).
@@ -120,13 +167,7 @@ fun ForumEventMoreMenu(
                 text = { Text(stringResource(R.string.btn_share)) },
                 onClick = {
                     expanded = false
-                    runCatching {
-                        val intent = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_TEXT, shareUrl)
-                        }
-                        context.startActivity(Intent.createChooser(intent, null))
-                    }
+                    EventCopyActions.shareText(context, shareUrl)
                 }
             )
             DropdownMenuItem(
@@ -141,24 +182,26 @@ fun ForumEventMoreMenu(
                 text = { Text("Copy Event ID") },
                 onClick = {
                     expanded = false
-                    runCatching {
-                        val normalizedRelay = Nip7D.normalizeRelayUrl(relayUrl)
-                        val nevent = Nip19.neventEncode(
-                            eventId = event.id.hexToByteArray(),
-                            relays = if (normalizedRelay.isNotBlank()) listOf(normalizedRelay) else emptyList(),
-                            author = event.pubkey.hexToByteArray()
-                        )
-                        clipboard.setText(AnnotatedString(nevent))
-                        Toast.makeText(context, "Event ID copied", Toast.LENGTH_SHORT).show()
-                    }
+                    val normalizedRelay = Nip7D.normalizeRelayUrl(relayUrl)
+                    EventCopyActions.copyEventNevent(
+                        context = context,
+                        clipboard = clipboard,
+                        event = event,
+                        relays = if (normalizedRelay.isNotBlank()) listOf(normalizedRelay) else emptyList(),
+                        toastMessage = "Event ID copied"
+                    )
                 }
             )
             DropdownMenuItem(
                 text = { Text("Copy Event JSON") },
                 onClick = {
                     expanded = false
-                    clipboard.setText(AnnotatedString(event.toJson()))
-                    Toast.makeText(context, "Event JSON copied", Toast.LENGTH_SHORT).show()
+                    EventCopyActions.copyEventJson(
+                        context = context,
+                        clipboard = clipboard,
+                        event = event,
+                        toastMessage = "Event JSON copied"
+                    )
                 }
             )
             DropdownMenuItem(

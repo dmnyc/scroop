@@ -167,6 +167,166 @@ class Nip7DTest {
         assertTrue(testnetOnlyCfg.ecash.acceptedNetworks.isEmpty())
         assertTrue(testnetOnlyCfg.ecash.mints.isEmpty())
 
+        // Non-mainnet network variants (testnet4/signet/chipnet) must be stripped by strict allowlist
+        val mixedVariantsJson = json.parseToJsonElement(
+            """
+            {
+              "relayUrl": "wss://talk.scruple.money",
+              "requiredGrains": 5000,
+              "ecash": {
+                "enabled": true,
+                "acceptedNetworks": ["mainnet", "testnet4", "signet"],
+                "mints": [
+                  {"network": "mainnet", "url": "https://scruple.grownostr.org", "federationId": "927995125a1100a2e1ee6d56d048632008d18a52911047bec85b2f7ffbf0f9f5"},
+                  {"network": "testnet4", "url": "https://t4.example", "federationId": "${"2".repeat(64)}"},
+                  {"network": "signet", "url": "https://signet.example", "federationId": "${"3".repeat(64)}"}
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val mixedCfg = api.parseAppConfig(mixedVariantsJson, "https://talk.scruple.money")
+        assertTrue(mixedCfg.isMainnetEcashEnabled)
+        assertEquals(listOf("mainnet"), mixedCfg.ecash.acceptedNetworks)
+        assertEquals(1, mixedCfg.ecash.mints.size)
+
+        // Only testnet4/signet -> disabled
+        val onlyTestnet4Json = json.parseToJsonElement(
+            """
+            {
+              "relayUrl": "wss://talk.scruple.money",
+              "requiredGrains": 5000,
+              "ecash": {
+                "enabled": true,
+                "acceptedNetworks": ["testnet4", "chipnet"],
+                "mints": [
+                  {"network": "testnet4", "url": "https://t4.example", "federationId": null}
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val onlyTestnet4Cfg = api.parseAppConfig(onlyTestnet4Json, "https://talk.scruple.money")
+        assertFalse(onlyTestnet4Cfg.ecash.enabled)
+        assertFalse(onlyTestnet4Cfg.isMainnetEcashEnabled)
+
+        // Empty mints with acceptedNetworks=["mainnet"] -> disabled (cannot verify federation)
+        val emptyMintsJson = json.parseToJsonElement(
+            """
+            {
+              "relayUrl": "wss://talk.scruple.money",
+              "requiredGrains": 5000,
+              "ecash": {
+                "enabled": true,
+                "acceptedNetworks": ["mainnet"],
+                "mints": []
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val emptyMintsCfg = api.parseAppConfig(emptyMintsJson, "https://talk.scruple.money")
+        assertFalse(emptyMintsCfg.ecash.enabled)
+        assertFalse(emptyMintsCfg.isMainnetEcashEnabled)
+
+        // Legacy server with empty acceptedNetworks but configured mainnet mint -> enabled
+        val legacyMainnetJson = json.parseToJsonElement(
+            """
+            {
+              "relayUrl": "wss://talk.scruple.money",
+              "requiredGrains": 5000,
+              "ecash": {
+                "enabled": true,
+                "acceptedNetworks": [],
+                "mints": [
+                  {"network": "mainnet", "url": "https://scruple.grownostr.org", "federationId": null}
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val legacyCfg = api.parseAppConfig(legacyMainnetJson, "https://talk.scruple.money")
+        assertTrue(legacyCfg.ecash.enabled)
+        assertTrue(legacyCfg.isMainnetEcashEnabled)
+        assertEquals(listOf("mainnet"), legacyCfg.ecash.acceptedNetworks)
+
+        // Direct construction with mixed acceptedNetworks must not pass isMainnetEcashEnabled
+        val manualMixedCfg = com.scroop.app.repo.ForumAppConfig(
+            ecash = com.scroop.app.repo.ForumEcashConfig(
+                enabled = true,
+                acceptedNetworks = listOf("mainnet", "testnet4"),
+                mints = listOf(com.scroop.app.repo.ForumEcashMintInfo("mainnet", "https://scruple.grownostr.org", null))
+            )
+        )
+        assertFalse(manualMixedCfg.isMainnetEcashEnabled)
+
+        // Admission token validator enforces configured mainnet federation, bearer-only, and amount
+        val mainnetFed = "927995125a1100a2e1ee6d56d048632008d18a52911047bec85b2f7ffbf0f9f5"
+        val untrustedFed = "fb6ad303".padEnd(64, '0')
+        assertNull(
+            ForumApiClient.validateMainnetAdmissionToken(
+                config = cfg,
+                tokenFedId = mainnetFed,
+                tokenGatewayUrl = "https://scruple.grownostr.org",
+                tokenAmountGrains = 5_000L,
+                hasP2pk = false,
+                hasHtlc = false
+            )
+        )
+        // Untrusted/testnet federation rejected even if gateway URL has no "testnet" substring
+        assertNotNull(
+            ForumApiClient.validateMainnetAdmissionToken(
+                config = cfg,
+                tokenFedId = untrustedFed,
+                tokenGatewayUrl = "https://scruple.grownostr.org",
+                tokenAmountGrains = 5_000L,
+                hasP2pk = false,
+                hasHtlc = false
+            )
+        )
+        // Cold-start server (federationId == null): matches normalized URL, and wallet federation cross-check rejects mismatch
+        assertNull(
+            ForumApiClient.validateMainnetAdmissionToken(
+                config = legacyCfg,
+                tokenFedId = mainnetFed,
+                tokenGatewayUrl = "https://scruple.grownostr.org:443/",
+                tokenAmountGrains = 5_000L,
+                hasP2pk = false,
+                hasHtlc = false
+            )
+        )
+        assertNotNull(
+            ForumApiClient.validateMainnetAdmissionToken(
+                config = legacyCfg,
+                tokenFedId = untrustedFed,
+                tokenGatewayUrl = "https://scruple.grownostr.org",
+                tokenAmountGrains = 5_000L,
+                hasP2pk = false,
+                hasHtlc = false,
+                walletFedIdByUrl = mapOf("https://scruple.grownostr.org" to mainnetFed)
+            )
+        )
+        // Locked & underpaid tokens rejected
+        assertNotNull(
+            ForumApiClient.validateMainnetAdmissionToken(
+                config = cfg,
+                tokenFedId = mainnetFed,
+                tokenGatewayUrl = "https://scruple.grownostr.org",
+                tokenAmountGrains = 5_000L,
+                hasP2pk = true,
+                hasHtlc = false
+            )
+        )
+        assertNotNull(
+            ForumApiClient.validateMainnetAdmissionToken(
+                config = cfg,
+                tokenFedId = mainnetFed,
+                tokenGatewayUrl = "https://scruple.grownostr.org",
+                tokenAmountGrains = 4_999L,
+                hasP2pk = false,
+                hasHtlc = false
+            )
+        )
+
         val statusJson = json.parseToJsonElement(
             """
             {

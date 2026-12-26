@@ -94,6 +94,7 @@ fun ScrupleTipSheet(
     var customAmount by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
     var isAnonymous by remember { mutableStateOf(false) }
+    var submitted by remember { mutableStateOf(false) }
 
     val amountGrains = if (isCustom) customAmount.toLongOrNull() ?: 0L else selectedPreset
 
@@ -208,12 +209,13 @@ fun ScrupleTipSheet(
             if (isWalletConnected) {
                 Button(
                     onClick = {
-                        if (amountGrains > 0L) {
+                        if (!submitted && amountGrains > 0L) {
+                            submitted = true
                             onSend(amountGrains, message, isAnonymous)
                             onDismiss()
                         }
                     },
-                    enabled = amountGrains > 0L,
+                    enabled = !submitted && amountGrains > 0L,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(52.dp),

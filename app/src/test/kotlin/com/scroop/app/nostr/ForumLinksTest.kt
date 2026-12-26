@@ -65,12 +65,34 @@ class ForumLinksTest {
             ForumLinkTarget.Profile(pubkeyHex, "https://talk.scruple.money/u/$npub"),
             profile
         )
+        assertEquals(
+            ForumLinkTarget.Profile(pubkeyHex, "https://talk.scruple.money/p/$npub"),
+            ForumLinks.parseUrl("https://talk.scruple.money/p/$npub")
+        )
+        assertEquals(
+            ForumLinkTarget.Profile(pubkeyHex, "https://talk.scruple.money/people/$pubkeyHex"),
+            ForumLinks.parseUrl("https://talk.scruple.money/people/$pubkeyHex")
+        )
 
         val home = ForumLinks.parseUrl("https://talk.scruple.money/")
         assertEquals(ForumLinkTarget.Home(latest = false, rawUrl = "https://talk.scruple.money/"), home)
+        assertEquals(
+            ForumLinkTarget.Home(latest = false, rawUrl = "https://talk.scruple.money"),
+            ForumLinks.parseUrl("https://talk.scruple.money")
+        )
+        assertEquals(
+            ForumLinkTarget.Home(latest = false, rawUrl = "https://talk.scruple.money/forums"),
+            ForumLinks.parseUrl("https://talk.scruple.money/forums")
+        )
 
         val latest = ForumLinks.parseUrl("https://talk.scruple.money/latest")
         assertEquals(ForumLinkTarget.Home(latest = true, rawUrl = "https://talk.scruple.money/latest"), latest)
+
+        // Extra / malformed subpaths must not match
+        assertNull(ForumLinks.parseUrl("https://talk.scruple.money/t/$topicId/$replyId/extra"))
+        assertNull(ForumLinks.parseUrl("https://talk.scruple.money/t/not-an-event-id"))
+        assertNull(ForumLinks.parseUrl("https://talk.scruple.money/c/general/extra"))
+        assertNull(ForumLinks.parseUrl("https://talk.scruple.money/u/$npub/extra"))
     }
 
     @Test

@@ -493,12 +493,14 @@ fun WispNavHost(
     }
 
     // Resolve deep link URI (nostr: or talk.scruple.money forum link) to a navigation route
-    val deepLinkForumTarget = remember(deepLinkUri) {
+    val forumServerUrl by forumViewModel.serverUrl.collectAsState()
+    val forumConfig by forumViewModel.config.collectAsState()
+    val deepLinkForumTarget = remember(deepLinkUri, forumServerUrl, forumConfig.relayUrl) {
         val uri = deepLinkUri ?: return@remember null
         com.scroop.app.nostr.ForumLinks.parseUrl(
             rawUrl = uri,
-            configuredServerUrl = forumViewModel.serverUrl.value,
-            relayUrl = forumViewModel.config.value.relayUrl
+            configuredServerUrl = forumServerUrl,
+            relayUrl = forumConfig.relayUrl
         )
     }
     val deepLinkRoute = remember(deepLinkUri, deepLinkForumTarget) {
@@ -515,9 +517,20 @@ fun WispNavHost(
         }
     }
 
-    // Handle deep links when app is already past loading (onNewIntent)
-    LaunchedEffect(deepLinkUri) {
-        val route = deepLinkRoute ?: return@LaunchedEffect
+    // Handle deep links when app is already past loading (onNewIntent), or fall back
+    // to an external browser when an https:// URI cannot be routed in-app.
+    LaunchedEffect(deepLinkUri, deepLinkRoute) {
+        val rawUri = deepLinkUri ?: return@LaunchedEffect
+        val route = deepLinkRoute
+        if (route == null) {
+            if (rawUri.startsWith("https://", ignoreCase = true) ||
+                rawUri.startsWith("http://", ignoreCase = true)
+            ) {
+                onDeepLinkConsumed()
+                openUrlInExternalBrowser(activity, rawUri)
+            }
+            return@LaunchedEffect
+        }
         if (!authViewModel.isLoggedIn) return@LaunchedEffect
         val currentDest = navController.currentDestination?.route
         // Only navigate directly if we're past the loading/auth screens
@@ -963,6 +976,9 @@ fun WispNavHost(
                 onReady = {
                     val target = deepLinkRoute
                     if (target != null) {
+                        if (deepLinkForumTarget is com.scroop.app.nostr.ForumLinkTarget.Home) {
+                            dmListRequestedTab = 2
+                        }
                         onDeepLinkConsumed()
                         // Navigate to Feed first (as backstack root), then to the deep link target
                         navController.navigate(Routes.FEED) {
@@ -3909,4 +3925,41 @@ fun WispNavHost(
     } // Box
 
     } // Scaffold
+}
+
+/**
+ * Opens an unroutable `http://` or `https://` deep link in an external browser without
+ * looping back into Scroop's own intent filter.
+ */
+private fun openUrlInExternalBrowser(context: android.content.Context, rawUrl: String) {
+    val uri = android.net.Uri.parse(rawUrl)
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "http" && scheme != "https") return
+    val viewIntent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri).apply {
+        addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+    }
+    val selfPackage = context.packageName
+    val pm = context.packageManager
+    val candidates = pm.queryIntentActivities(viewIntent, 0)
+        .filter { it.activityInfo?.packageName != selfPackage }
+    val targetIntent = if (candidates.isNotEmpty()) {
+        val browserProbe = android.content.Intent(
+            android.content.Intent.ACTION_VIEW,
+            android.net.Uri.parse("https://")
+        ).addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+        val defaultBrowserPkg = pm.resolveActivity(
+            browserProbe,
+            android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
+        )?.activityInfo?.packageName?.takeIf { it != selfPackage && it != "android" }
+        val chosenPkg = defaultBrowserPkg
+            ?.takeIf { pkg -> candidates.any { it.activityInfo?.packageName == pkg } }
+            ?: candidates.first().activityInfo.packageName
+        android.content.Intent(viewIntent).setPackage(chosenPkg)
+    } else {
+        val selector = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+            addCategory(android.content.Intent.CATEGORY_APP_BROWSER)
+        }
+        android.content.Intent(viewIntent).apply { this.selector = selector }
+    }
+    runCatching { context.startActivity(targetIntent) }
 }
