@@ -158,7 +158,7 @@ private fun DraftItem(
                     )
                 }
             }
-            if (isReply) {
+            if (isReply && draft.isEditable) {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(4.dp)
@@ -189,6 +189,11 @@ private fun DraftItem(
 
         Spacer(Modifier.height(6.dp))
 
+        if (draft.isArticle) {
+            ArticleDraftContent(draft)
+            return@Column
+        }
+
         // Note content — full RichContent
         RichContent(
             content = draft.content.ifBlank { stringResource(R.string.empty_content) },
@@ -201,6 +206,45 @@ private fun DraftItem(
 
         Spacer(Modifier.height(4.dp))
     }
+}
+
+/** Label, title and a short excerpt, matching how articles look in the feed. */
+@Composable
+private fun ArticleDraftContent(draft: Nip37.Draft) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Surface(
+            shape = RoundedCornerShape(4.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.padding(end = 8.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.draft_article_label),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
+        Text(
+            text = draft.tagValue("title") ?: stringResource(R.string.draft_article_untitled),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+    }
+    val excerpt = draft.tagValue("summary") ?: draft.content.trim()
+    if (excerpt.isNotEmpty()) {
+        Text(
+            text = excerpt,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+    }
+    Spacer(Modifier.height(4.dp))
 }
 
 @Composable
