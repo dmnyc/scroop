@@ -89,7 +89,10 @@ import com.scroop.app.repo.scruple.ScrupleTxKind
 import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.repo.scruple.formatMintErrorForUser
 import com.scroop.app.repo.scruple.formatRestoreSummaryMessage
+import com.scroop.app.repo.scruple.guardianHosts
 import com.scroop.app.repo.scruple.isPendingForUi
+import com.scroop.app.repo.scruple.joinResultMessage
+import com.scroop.app.repo.scruple.normalizeGuardianUrl
 import com.scroop.app.repo.scruple.normalizeMnemonicWords
 import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.ScrupleGreen
@@ -1736,6 +1739,7 @@ private fun ScrupleFederationsContent(
     var busy by remember { mutableStateOf(false) }
     var scanningFedId by remember { mutableStateOf<String?>(null) }
     var scanStatus by remember { mutableStateOf<String?>(null) }
+    var joinStatus by remember { mutableStateOf<String?>(null) }
 
     Spacer(Modifier.height(16.dp))
     val balances = snapshot?.balances ?: emptyList()
@@ -1763,6 +1767,7 @@ private fun ScrupleFederationsContent(
         }
     }
     balances.forEach { fed ->
+        val hosts = guardianHosts(fed.guardianUrls)
         val isScanning = scanningFedId == fed.federationId
         Surface(
             shape = RoundedCornerShape(12.dp),
@@ -1793,7 +1798,7 @@ private fun ScrupleFederationsContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        fed.guardianUrls.firstOrNull().orEmpty(),
+                        if (hosts.size == 1) "1 guardian" else "${hosts.size} guardians",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f)
@@ -1833,6 +1838,14 @@ private fun ScrupleFederationsContent(
                         }
                     }
                 }
+                hosts.forEach { host ->
+                    Text(
+                        host,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    )
+                }
             }
         }
     }
@@ -1840,7 +1853,10 @@ private fun ScrupleFederationsContent(
     Spacer(Modifier.height(16.dp))
     OutlinedTextField(
         value = url,
-        onValueChange = { url = it.trim() },
+        onValueChange = {
+            url = it.trim()
+            joinStatus = null
+        },
         label = { Text("Guardian gateway URL") },
         placeholder = { Text(ScrupleRepository.DEFAULT_FEDERATION_URL) },
         singleLine = true,
@@ -1850,14 +1866,23 @@ private fun ScrupleFederationsContent(
         Spacer(Modifier.height(8.dp))
         Text(error.orEmpty(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     }
+    joinStatus?.let {
+        Spacer(Modifier.height(8.dp))
+        Text(it, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodySmall)
+    }
     Spacer(Modifier.height(12.dp))
     Button(
         onClick = {
             busy = true
             error = null
+            joinStatus = null
             scope.launch {
                 try {
-                    repo.joinFederation(url)
+                    val target = normalizeGuardianUrl(url)
+                    val joinedIds = balances.map { it.federationId.lowercase() }
+                    val info = repo.joinFederation(target)
+                    val alreadyJoined = info.federationId.lowercase() in joinedIds
+                    joinStatus = joinResultMessage(target, info.guardians, alreadyJoined)
                     repo.refresh()
                     onFederationJoined()
                     url = ""
