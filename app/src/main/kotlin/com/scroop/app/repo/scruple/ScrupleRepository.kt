@@ -322,7 +322,7 @@ class ScrupleRepository(
         val isSameWallet = existingMnemonic != null && normalizeMnemonicPhrase(existingMnemonic) == normalized
 
         if (isSameWallet) {
-            onProgress("Opening existing wallet & scanning mint…")
+            onProgress("Opening your wallet…")
             val openedHere = wallet == null
             val w = wallet ?: ScrupleAndroidWallet.open(context, NETWORK, wName, autoRecover = false)
             try {
@@ -334,7 +334,7 @@ class ScrupleRepository(
                 // Scan all target URLs plus any already-joined federations.
                 for (url in fedUrls) {
                     val host = formatFederationHost(url) ?: url
-                    onProgress("Scanning $host…")
+                    onProgress("Restoring your balance from $host…")
                     try {
                         val info = w.joinFederation(url)
                         if (scannedFedIds.add(info.federationId.lowercase())) {
@@ -350,7 +350,7 @@ class ScrupleRepository(
                     val fedLower = fed.federationId.lowercase()
                     if (scannedFedIds.add(fedLower)) {
                         val host = formatFederationHost(fed.guardianUrls.firstOrNull()) ?: fed.federationId.take(12)
-                        onProgress("Scanning $host…")
+                        onProgress("Restoring your balance from $host…")
                         try {
                             summaries.add(w.restoreFederation(fed.federationId))
                         } catch (e: Exception) {
@@ -422,7 +422,7 @@ class ScrupleRepository(
         try {
             for (url in fedUrls) {
                 val host = formatFederationHost(url) ?: url
-                onProgress("Scanning $host…")
+                onProgress("Restoring your balance from $host…")
                 val current = restoredWallet
                 if (current == null) {
                     try {
