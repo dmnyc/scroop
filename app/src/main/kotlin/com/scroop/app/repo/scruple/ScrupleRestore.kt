@@ -213,7 +213,7 @@ internal fun buildRestoredTipTransactions(
             // The mint keeps a fee when a tip is claimed, so less arrived than was sent. The fee
             // charged at the time isn't recorded anywhere; the current one is the best estimate.
             val sent = valid.totalAmount.value
-            val received = (sent - swapFeeGrains(fedLower)).takeIf { it > 0L } ?: sent
+            val received = (sent - swapFeeGrains(fedLower).coerceAtLeast(0L)).takeIf { it > 0L } ?: sent
             out.add(
                 ScrupleTx(
                     id = txId,
@@ -276,7 +276,7 @@ internal fun mergeRestoredTransactions(
     val corrected = existing.map { prev ->
         val rebuilt = restoredById[prev.id]
         if (rebuilt != null && prev.kind == ScrupleTxKind.TIP_RECEIVED && rebuilt.federationId != null &&
-            prev.amountGrains == rebuilt.amountGrains + swapFeeGrains(rebuilt.federationId)
+            prev.amountGrains == rebuilt.amountGrains + swapFeeGrains(rebuilt.federationId).coerceAtLeast(0L)
         ) prev.copy(amountGrains = rebuilt.amountGrains) else prev
     }
     val added = ArrayList<ScrupleTx>()
@@ -347,13 +347,21 @@ private fun hideNotesAlreadyListed(
 
 /**
  * Progress of the last part of a restore, which runs after the wallet is ready to use: asking the
- * mint about each past tip. [total] is 0 while relays are still being searched.
+ * mint about each past tip. [total] is 0 while relays are still being searched. Before that,
+ * [publishingTipSettings] is set while the restored wallet's key is being advertised.
  */
-data class TipRestoreProgress(val checked: Int = 0, val total: Int = 0)
+data class TipRestoreProgress(
+    val checked: Int = 0,
+    val total: Int = 0,
+    val publishingTipSettings: Boolean = false,
+)
 
 internal fun formatTipRestoreProgress(progress: TipRestoreProgress): String =
-    if (progress.total == 0) "Looking for past tips on your relays…"
-    else "Checking past tips with the mint: ${progress.checked} of ${progress.total}"
+    when {
+        progress.publishingTipSettings -> "Updating your tip settings on your relays…"
+        progress.total == 0 -> "Looking for past tips on your relays…"
+        else -> "Checking past tips with the mint: ${progress.checked} of ${progress.total}"
+    }
 
 /** Human-readable summary line for the post-restore banner on the Scruple home screen. */
 internal fun formatRestoreSummaryMessage(report: ScrupleRestoreReport): String {

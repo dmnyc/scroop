@@ -46,6 +46,9 @@ import com.scroop.app.repo.ZapSender
 import com.scroop.app.relay.RelayPool
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -397,6 +400,9 @@ class WalletViewModel(
     private var syncPollJob: Job? = null
     private var scrupleConnectJob: Job? = null
     private var scrupleRestoreJob: Job? = null
+
+    /** Checks an entered recovery phrase. Doesn't touch the wallet or a restore that is running. */
+    private var scruplePhraseCheckJob: Job? = null
 
     /** Closing or deleting the wallet, once whatever was using it has stopped. */
     private var scrupleCleanupJob: Job? = null
@@ -1041,29 +1047,39 @@ class WalletViewModel(
             _scrupleRestoreState.value = ScrupleRestoreState.Error("Scruple wallet unavailable")
             return
         }
+        val words = normalizeMnemonicWords(mnemonic)
+        if (words.size != 24) {
+            _scrupleRestoreState.value = ScrupleRestoreState.Error(
+                "Recovery phrase must be 24 words (entered ${words.size})."
+            )
+            return
+        }
+        _scrupleRestoreState.value = ScrupleRestoreState.Restoring("Checking your recovery phrase…")
+        scruplePhraseCheckJob?.cancel()
+        scruplePhraseCheckJob = accountScope.launch {
+            val normalizedPhrase = normalizeMnemonicPhrase(mnemonic)
+            if (repo.validateMnemonic(normalizedPhrase)) {
+                startScrupleRestore(repo, normalizedPhrase, customFederationUrls)
+            } else {
+                _scrupleRestoreState.value = ScrupleRestoreState.Error(
+                    "Invalid 24-word BIP-39 recovery phrase. Check spelling and word order."
+                )
+            }
+        }
+    }
+
+    private fun startScrupleRestore(
+        repo: com.scroop.app.repo.scruple.ScrupleRepository,
+        normalizedPhrase: String,
+        customFederationUrls: String,
+    ) {
+        // An earlier restore may still be checking tips.
         val previousRestore = scrupleRestoreJob
         previousRestore?.cancel()
-        _scrupleRestoreState.value = ScrupleRestoreState.Restoring("Checking your recovery phrase…")
-        scrupleRestoreJob = accountScope.launch {
-            // An earlier restore may still be checking tips.
-            previousRestore?.join()
-            scrupleCleanupJob?.join()
+        _scrupleTipRestoreProgress.value = null
+        scrupleRestoreJob = accountScope.launchAfter(previousRestore, scrupleCleanupJob) {
+            val thisJob = coroutineContext[Job]
             try {
-                val words = normalizeMnemonicWords(mnemonic)
-                if (words.size != 24) {
-                    _scrupleRestoreState.value = ScrupleRestoreState.Error(
-                        "Recovery phrase must be 24 words (entered ${words.size})."
-                    )
-                    return@launch
-                }
-                val normalizedPhrase = normalizeMnemonicPhrase(mnemonic)
-                if (!repo.validateMnemonic(normalizedPhrase)) {
-                    _scrupleRestoreState.value = ScrupleRestoreState.Error(
-                        "Invalid 24-word BIP-39 recovery phrase. Check spelling and word order."
-                    )
-                    return@launch
-                }
-
                 // Discover any previously advertised mints from kind:10022 so funds on custom mints are scanned too.
                 val me = keyRepo.getPubkeyHex()
                 val existingConfig = if (me != null) {
@@ -1082,12 +1098,18 @@ class WalletViewModel(
                     extraUrls = existingConfig?.mints?.map { it.url }.orEmpty(),
                 )
 
-                scrupleConnectJob?.cancel()
+                val pendingConnect = scrupleConnectJob
+                scrupleConnectJob = null
+                pendingConnect?.cancel()
+                joinAllNonCancellable(pendingConnect)
+                ensureActive()
                 _scrupleRestoreState.value = ScrupleRestoreState.Restoring("Restoring your balance…")
                 val mintReport = repo.restoreFromMnemonic(
                     mnemonic = normalizedPhrase,
                     federationUrls = targetUrls,
-                    onProgress = { msg -> _scrupleRestoreState.value = ScrupleRestoreState.Restoring(msg) },
+                    onProgress = { msg ->
+                        if (isActive) _scrupleRestoreState.value = ScrupleRestoreState.Restoring(msg)
+                    },
                 )
 
                 walletModeRepo.setScrupleEnabled(true)
@@ -1100,13 +1122,15 @@ class WalletViewModel(
                 _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
 
                 // The balance is back. Tips can take minutes, so they don't hold up the wallet.
-                if (me != null) _scrupleTipRestoreProgress.value = TipRestoreProgress()
+                if (me != null) _scrupleTipRestoreProgress.value = TipRestoreProgress(publishingTipSettings = true)
                 _scrupleRestoreReport.value = mintReport
                 _scrupleRestoreState.value = ScrupleRestoreState.Success(mintReport)
                 publishScrupleProfile(repo, force = true)
 
                 var tipResult = TipHistoryRestoreResult()
                 if (me != null) {
+                    ensureActive()
+                    _scrupleTipRestoreProgress.value = TipRestoreProgress()
                     tipResult = try {
                         restoreScrupleTipHistory(repo, me, existingConfig)
                     } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1139,12 +1163,15 @@ class WalletViewModel(
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
+                // Canceled partway: whatever replaced this job owns the state now.
+                ensureActive()
                 Log.e("WalletScruple", "restoreScrupleWallet failed", e)
                 _scrupleRestoreState.value = ScrupleRestoreState.Error(
                     e.message ?: "Failed to restore Scruple wallet"
                 )
             } finally {
-                _scrupleTipRestoreProgress.value = null
+                // A later restore may be showing its own progress by now.
+                if (scrupleRestoreJob === thisJob) _scrupleTipRestoreProgress.value = null
             }
         }
     }
@@ -1305,6 +1332,7 @@ class WalletViewModel(
 
         for ((index, unchecked) in uncheckedTips.withIndex()) {
             val (tip, claimKeys) = unchecked
+            currentCoroutineContext().ensureActive()
             _scrupleTipRestoreProgress.value = TipRestoreProgress(index + 1, uncheckedTips.size)
             try {
                 val receipt = repo.receive(
@@ -1352,16 +1380,18 @@ class WalletViewModel(
             _scrupleWalletState.value = WalletState.Error("Scruple wallet unavailable")
             return
         }
-        walletModeRepo.setScrupleEnabled(true)
-        _scrupleEnabled.value = true
         walletModeRepo.setActiveTab(WalletTab.SCRUPLE)
         _activeWalletTab.value = WalletTab.SCRUPLE
         skipAutoCreate = false
         walletModeRepo.setAutoCreateSkipped(false)
         _scrupleWalletState.value = WalletState.Connecting
-        scrupleConnectJob?.cancel()
-        scrupleConnectJob = accountScope.launch {
-            scrupleCleanupJob?.join()
+        val previousConnect = scrupleConnectJob
+        previousConnect?.cancel()
+        scrupleConnectJob = accountScope.launchAfter(previousConnect, scrupleCleanupJob) {
+            // Not before the old wallet is gone, or it could be shown again.
+            walletModeRepo.setScrupleEnabled(true)
+            _scrupleEnabled.value = true
+            _scrupleWalletState.value = WalletState.Connecting
             try {
                 val mnemonic = repo.openOrCreate()
                 if (mnemonic != null) _scrupleBackupMnemonic.value = mnemonic
@@ -1370,7 +1400,11 @@ class WalletViewModel(
                 repo.recoverPending()
                 _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
                 publishScrupleProfile(repo)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
+                // Canceled partway: whatever replaced this job owns the state now.
+                ensureActive()
                 _scrupleWalletState.value = WalletState.Error(e.message ?: "Failed to create Scruple wallet")
             }
         }
@@ -1391,14 +1425,15 @@ class WalletViewModel(
 
     fun connectScrupleWallet(silent: Boolean = false) {
         val repo = scrupleRepo ?: return
-        walletModeRepo.setScrupleEnabled(true)
-        _scrupleEnabled.value = true
         if (!silent || _scrupleWalletState.value is WalletState.NotConnected) {
             _scrupleWalletState.value = WalletState.Connecting
         }
-        scrupleConnectJob?.cancel()
-        scrupleConnectJob = accountScope.launch {
-            scrupleCleanupJob?.join()
+        val previousConnect = scrupleConnectJob
+        previousConnect?.cancel()
+        scrupleConnectJob = accountScope.launchAfter(previousConnect, scrupleCleanupJob) {
+            // Not before an old wallet has closed, or it could be shown again.
+            walletModeRepo.setScrupleEnabled(true)
+            _scrupleEnabled.value = true
             try {
                 repo.openOrCreate()
                 _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
@@ -1406,7 +1441,11 @@ class WalletViewModel(
                 repo.recoverPending()
                 _scrupleWalletState.value = WalletState.ConnectedScruple(repo.balance?.value ?: 0L)
                 publishScrupleProfile(repo)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
+                // Canceled partway: whatever replaced this job owns the state now.
+                ensureActive()
                 if (!silent) _scrupleWalletState.value = WalletState.Error(e.message ?: "Scruple wallet failed to connect")
             }
         }
@@ -1566,6 +1605,8 @@ class WalletViewModel(
                     }
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             // Non-fatal: tips still work via the wallet; the next connect retries.
             Log.w("WalletScruple", "publishScrupleProfile failed: ${e.message}")
@@ -1817,58 +1858,41 @@ class WalletViewModel(
     }
 
     /** Close the Scruple wallet without erasing its on-device files. Leaves Bitcoin untouched. */
-    fun disconnectScrupleWallet() {
-        val pendingConnect = scrupleConnectJob
-        val pendingRestore = scrupleRestoreJob
-        val pendingCleanup = scrupleCleanupJob
-        scrupleConnectJob = null
-        scrupleRestoreJob = null
-        pendingConnect?.cancel()
-        pendingRestore?.cancel()
-        walletModeRepo.setScrupleEnabled(false)
-        _scrupleEnabled.value = false
-        _scrupleWalletState.value = WalletState.NotConnected
-        _scrupleRestoreState.value = ScrupleRestoreState.Idle
-        _scrupleRestoreReport.value = null
-        // A canceled job is no longer active, but can still be in the middle of using the wallet.
-        if (listOf(pendingConnect, pendingRestore, pendingCleanup).any { it?.isCompleted == false }) {
-            scrupleCleanupJob = viewModelScope.launch {
-                pendingCleanup?.join()
-                pendingConnect?.join()
-                pendingRestore?.join()
-                scrupleRepo?.disconnectLocked()
-            }
-        } else {
-            scrupleRepo?.disconnect()
-        }
-    }
+    fun disconnectScrupleWallet() = closeScrupleWallet(delete = false)
 
     /** Permanently erase the Scruple wallet from this device. Leaves Bitcoin untouched. */
     fun deleteScrupleWallet() {
-        val pendingConnect = scrupleConnectJob
-        val pendingRestore = scrupleRestoreJob
-        val pendingCleanup = scrupleCleanupJob
-        scrupleConnectJob = null
-        scrupleRestoreJob = null
-        pendingConnect?.cancel()
-        pendingRestore?.cancel()
+        _scrupleBackupMnemonic.value = null
+        closeScrupleWallet(delete = true)
+    }
+
+    private fun closeScrupleWallet(delete: Boolean) {
+        val repo = scrupleRepo
+        // No new tips or payments from here on, even if closing has to wait.
+        repo?.beginClosing(delete)
+        val (pendingConnect, pendingRestore) = cancelScrupleJobs()
         walletModeRepo.setScrupleEnabled(false)
         _scrupleEnabled.value = false
         _scrupleWalletState.value = WalletState.NotConnected
-        _scrupleBackupMnemonic.value = null
         _scrupleRestoreState.value = ScrupleRestoreState.Idle
         _scrupleRestoreReport.value = null
-        // A canceled job is no longer active, but can still be in the middle of using the wallet.
-        if (listOf(pendingConnect, pendingRestore, pendingCleanup).any { it?.isCompleted == false }) {
-            scrupleCleanupJob = viewModelScope.launch {
-                pendingCleanup?.join()
-                pendingConnect?.join()
-                pendingRestore?.join()
-                scrupleRepo?.deleteWalletLocked()
-            }
-        } else {
-            scrupleRepo?.deleteWallet()
+        // A canceled job can still be in the middle of using the wallet.
+        scrupleCleanupJob = viewModelScope.launchCleanupAfter(scrupleCleanupJob, pendingConnect, pendingRestore) {
+            repo?.finishClosing(delete)
         }
+    }
+
+    /** Cancels whatever is using the Scruple wallet and returns the connect and restore jobs to wait for. */
+    private fun cancelScrupleJobs(): Pair<Job?, Job?> {
+        val pending = scrupleConnectJob to scrupleRestoreJob
+        scruplePhraseCheckJob?.cancel()
+        scruplePhraseCheckJob = null
+        scrupleConnectJob = null
+        scrupleRestoreJob = null
+        pending.first?.cancel()
+        pending.second?.cancel()
+        _scrupleTipRestoreProgress.value = null
+        return pending
     }
 
     /**
@@ -1878,12 +1902,7 @@ class WalletViewModel(
      */
     suspend fun suspendForAccountSwitch() {
         accountSuspended = true
-        val pendingConnect = scrupleConnectJob
-        val pendingRestore = scrupleRestoreJob
-        scrupleConnectJob = null
-        scrupleRestoreJob = null
-        pendingConnect?.cancel()
-        pendingRestore?.cancel()
+        val (pendingConnect, pendingRestore) = cancelScrupleJobs()
         navigateHome()
         accountScope.stop()
         pendingConnect?.join()

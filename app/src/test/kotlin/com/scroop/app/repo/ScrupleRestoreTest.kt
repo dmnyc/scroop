@@ -173,7 +173,7 @@ class ScrupleRestoreTest {
         assertEquals("tip-tx:${tipTxMine.eventId}", withSent[1].id)
 
         // Received tips show what arrived after the mint's fee; sent tips show what was sent.
-        val afterFee = buildRestoredTipTransactions(
+        fun amountsWithFee(fee: Long) = buildRestoredTipTransactions(
             tips = listOf(tipRxMine, tipTxMine),
             myNostrPubkey = myNostrPk,
             restoredSqisignPkHex = mySqisignPk,
@@ -182,9 +182,14 @@ class ScrupleRestoreTest {
             inspectToken = { tokenMap[it] },
             contextVerifier = { _, _, _ -> true },
             blake3Fn = { "0".repeat(64) },
-            swapFeeGrains = { if (it == fedA) 1L else 0L },
-        )
-        assertEquals(listOf(499L, 250L), afterFee.map { it.amountGrains })
+            swapFeeGrains = { if (it == fedA) fee else 0L },
+        ).map { it.amountGrains }
+        assertEquals(listOf(499L, 250L), amountsWithFee(1L))
+        assertEquals(listOf(500L, 250L), amountsWithFee(0L))
+        // A fee that can't be right leaves the amount as sent.
+        assertEquals(listOf(500L, 250L), amountsWithFee(500L))
+        assertEquals(listOf(500L, 250L), amountsWithFee(501L))
+        assertEquals(listOf(500L, 250L), amountsWithFee(-1L))
 
         // When restoring an unrelated wallet seed (includeSentTips = false), outgoing tips are excluded.
         val withoutSent = buildRestoredTipTransactions(
@@ -377,6 +382,10 @@ class ScrupleRestoreTest {
 
     @Test
     fun `tip progress says what is happening`() {
+        assertEquals(
+            "Updating your tip settings on your relays…",
+            formatTipRestoreProgress(TipRestoreProgress(publishingTipSettings = true)),
+        )
         assertEquals("Looking for past tips on your relays…", formatTipRestoreProgress(TipRestoreProgress()))
         assertEquals("Checking past tips with the mint: 3 of 10", formatTipRestoreProgress(TipRestoreProgress(3, 10)))
     }

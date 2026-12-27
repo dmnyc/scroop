@@ -141,6 +141,7 @@ fun ScrupleWalletScreen(
     val snapshot by repo.snapshot.collectAsState()
     val isCheckingPending by repo.isCheckingPending.collectAsState()
     val blockedMintQuotes by repo.blockedMintQuotes.collectAsState()
+    val walletExists by repo.walletExists.collectAsState()
     val history by repo.transactions.collectAsState()
     val backupMnemonic by viewModel.scrupleBackupMnemonic.collectAsState()
     val restoreState by viewModel.scrupleRestoreState.collectAsState()
@@ -178,7 +179,7 @@ fun ScrupleWalletScreen(
         val isRestoring = restoreState is ScrupleRestoreState.Restoring
         // As it was on arrival: a restore creates the wallet partway through, and warning about
         // that one would look like something went wrong.
-        val hasExistingWallet = remember { repo.hasWallet() }
+        val hasExistingWallet = rememberSaveable(pubkey) { walletExists }
         val restoreScroll = rememberScrollState()
         LaunchedEffect(isRestoring) { if (isRestoring) restoreScroll.animateScrollTo(0) }
         Scaffold(
@@ -241,7 +242,9 @@ fun ScrupleWalletScreen(
         }
     }
 
-    if (!scrupleEnabled || scrupleState is WalletState.NotConnected) {
+    // Opening can wait for an old wallet to close, and isn't enabled until then.
+    val isOpening = scrupleState is WalletState.Connecting
+    if ((!scrupleEnabled && !isOpening) || scrupleState is WalletState.NotConnected) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -250,7 +253,7 @@ fun ScrupleWalletScreen(
         ) {
             switcherBar()
             ScrupleSetupContent(
-                hasExistingWallet = repo.hasWallet(),
+                hasExistingWallet = walletExists,
                 onCreateOrOpen = { viewModel.createScrupleWallet() },
                 onRestore = {
                     viewModel.clearScrupleRestoreState()
