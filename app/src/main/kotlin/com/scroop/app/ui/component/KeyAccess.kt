@@ -111,8 +111,24 @@ internal fun copyKeyToClipboard(context: Context, key: String, toastMessage: Str
 }
 
 /**
- * Runs [onAuthenticated] once the device credential is confirmed. Without a device lock there
- * is nothing to check against, so the action runs directly.
+ * Biometrics or the device PIN, pattern, or password. The credential on its own can't be asked for
+ * before Android 11, where checking for it always reports "unsupported".
+ */
+private const val KEY_ACCESS_AUTHENTICATORS =
+    BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+/**
+ * Whether [canAuthenticate], a [BiometricManager] result, means the device has no lock to check
+ * against. Any other failure must not be taken as permission to show a key.
+ */
+internal fun hasNoDeviceLock(canAuthenticate: Int): Boolean =
+    canAuthenticate == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ||
+        canAuthenticate == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE
+
+/**
+ * Runs [onAuthenticated] once the user unlocks with biometrics or the device credential. Without a
+ * device lock there is nothing to check against, so the action runs directly. If the check can't
+ * be made for any other reason, the prompt reports the error and the action doesn't run.
  */
 internal fun authenticateForKeyAccess(
     context: Context,
@@ -122,9 +138,7 @@ internal fun authenticateForKeyAccess(
 ) {
     val activity = context.findFragmentActivity() ?: return
 
-    val canAuth = BiometricManager.from(context)
-        .canAuthenticate(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-    if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+    if (hasNoDeviceLock(BiometricManager.from(context).canAuthenticate(KEY_ACCESS_AUTHENTICATORS))) {
         onAuthenticated()
         return
     }
@@ -146,7 +160,7 @@ internal fun authenticateForKeyAccess(
     val promptInfo = BiometricPrompt.PromptInfo.Builder()
         .setTitle(title)
         .setDescription(description)
-        .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+        .setAllowedAuthenticators(KEY_ACCESS_AUTHENTICATORS)
         .build()
 
     BiometricPrompt(activity, ContextCompat.getMainExecutor(context), callback).authenticate(promptInfo)

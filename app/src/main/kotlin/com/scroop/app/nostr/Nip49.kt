@@ -178,8 +178,9 @@ object Nip49 {
         }
 
         val logN = payload[1].toInt() and 0xFF
+        if (logN == 0) throw Nip49Error.Malformed("log_n must be at least 1")
         // The work factor comes from whoever made the key, so check it before allocating.
-        if (logN !in 1..MAX_LOG_N || scryptMemory(logN) > Runtime.getRuntime().maxMemory()) {
+        if (logN > MAX_LOG_N || scryptMemory(logN) > Runtime.getRuntime().maxMemory()) {
             throw Nip49Error.TooExpensive(logN)
         }
 
@@ -301,6 +302,7 @@ object Nip49 {
         val out = ByteArray(32)
         for (i in 0 until 4) putLeInt(out, i * 4, state[i])
         for (i in 0 until 4) putLeInt(out, 16 + i * 4, state[12 + i])
+        state.fill(0)
         return out
     }
 

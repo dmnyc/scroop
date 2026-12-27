@@ -468,11 +468,8 @@ private fun EncryptedKeyExportDialog(
 }
 
 /** `scroop-encrypted-key-YYYY-MM-DD.txt`. */
-private fun suggestedEncryptedBackupFileName(): String {
-    val now = java.time.LocalDate.now()
-    val date = "%04d-%02d-%02d".format(now.year, now.monthValue, now.dayOfMonth)
-    return "scroop-encrypted-key-$date.txt"
-}
+private fun suggestedEncryptedBackupFileName(): String =
+    "scroop-encrypted-key-${java.time.LocalDate.now()}.txt"
 
 private fun buildEncryptedBackupFileContent(npub: String?, ncryptsec: String): String = buildString {
     appendLine("Scroop Nostr Backup (encrypted)")

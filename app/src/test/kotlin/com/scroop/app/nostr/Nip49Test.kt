@@ -181,6 +181,15 @@ class Nip49Test {
     }
 
     @Test
+    fun decrypt_rejectsZeroLogN() {
+        val payload = Nip19.bech32Decode(Nip49.encrypt(randomPrivkey(), "pw", logN = FAST_LOG_N)).second
+        payload[1] = 0
+        assertThrows(Nip49.Nip49Error.Malformed::class.java) {
+            Nip49.decrypt(Nip19.bech32Encode("ncryptsec", payload), "pw")
+        }
+    }
+
+    @Test
     fun decrypt_rejectsUnaffordableLogN() {
         val ncryptsec = Nip49.encrypt(randomPrivkey(), "pw", logN = FAST_LOG_N)
         val payload = Nip19.bech32Decode(ncryptsec).second

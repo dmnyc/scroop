@@ -132,7 +132,7 @@ fun AuthScreen(
         }
     }
 
-    SecureScreenEffect(enabled = nsecVisible && nsecInput.isNotEmpty())
+    SecureScreenEffect(enabled = scanning || (nsecVisible && nsecInput.isNotEmpty()))
 
     val logIn: () -> Unit = {
         if (viewModel.logIn()) {

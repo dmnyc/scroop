@@ -153,8 +153,12 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
         _error.value = null
         switchedToExistingAccount = false
         unlockJob = viewModelScope.launch {
+            // Held out here because withContext discards its result when canceled, and the key
+            // has to be wiped then too.
+            var privkey: ByteArray? = null
             try {
-                loginWithPrivkey(withContext(Dispatchers.Default) { Nip49.decrypt(ncryptsec, password) })
+                withContext(Dispatchers.Default) { privkey = Nip49.decrypt(ncryptsec, password) }
+                loginWithPrivkey(checkNotNull(privkey))
                 _pendingNcryptsec.value = null
                 onUnlocked()
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -168,6 +172,7 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 _error.value = "Couldn't use this key: ${e.message}"
             } finally {
+                privkey?.wipe()
                 _unlockingNcryptsec.value = false
             }
         }
