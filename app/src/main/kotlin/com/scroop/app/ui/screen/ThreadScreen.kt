@@ -133,6 +133,13 @@ fun ThreadScreen(
     // Muted replies the reader chose to view, per reply (iOS ThreadView parity) —
     // an id here renders that reply's card; every other muted reply stays collapsed.
     var revealedMutedIds by remember { mutableStateOf(emptySet<String>()) }
+    // Forget the choice once the author is unmuted, so muting them again collapses the reply.
+    LaunchedEffect(flatThread) {
+        if (revealedMutedIds.isNotEmpty()) {
+            revealedMutedIds -= flatThread.filterIsInstance<ThreadItem.Post>()
+                .filter { !it.isMuted }.map { it.event.id }.toSet()
+        }
+    }
     // When expanding a folded branch, hold the viewport steady on the note above the button:
     // capture the top visible item + its scroll offset, then snap back to it once the subtree is
     // inserted so the screen keeps its exact position.

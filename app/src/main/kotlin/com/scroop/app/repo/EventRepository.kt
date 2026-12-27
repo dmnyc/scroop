@@ -319,7 +319,7 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     fun observeEvent(id: String): Flow<NostrEvent?> = eventObservations.observe(id)
 
     /** Whether the cached event [id] is hidden because its author is muted. */
-    private fun isFromMutedAuthor(id: String): Boolean =
+    internal fun isFromMutedAuthor(id: String): Boolean =
         eventCache[id]?.let { muteRepo?.isBlocked(it.pubkey) } == true
 
     /**
@@ -431,6 +431,10 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     private val onlineDirty = Channel<Unit>(Channel.CONFLATED)
 
     init {
+        // Muting or unmuting anyone changes which cached events are visible.
+        muteRepo?.let { repo ->
+            scope.launch { repo.blockedPubkeys.collect { republishAvailability() } }
+        }
         // Emit feed updates when new events are inserted. Uses a conflated channel so
         // rapid-fire inserts from multiple relays coalesce into a single emission after
         // a brief 50ms settle window — 5x faster than the previous 250ms polling loop
@@ -1201,7 +1205,12 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
     }
 
     fun getEvent(id: String): NostrEvent? {
-        val event = eventCache[id] ?: eventPersistence?.getEvent(id)?.also { eventCache[id] = it }
+        val event = eventCache[id] ?: eventPersistence?.getEvent(id)?.also {
+            eventCache[id] = it
+            // Wakes anyone waiting for it. If its author is muted this returns null, and a copy
+            // arriving from a relay later is ignored as a duplicate.
+            trackIncoming(it)
+        }
         if (event != null && muteRepo?.isBlocked(event.pubkey) == true) return null
         return event
     }

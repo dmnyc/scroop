@@ -1078,7 +1078,9 @@ fun RichContent(
                     }
                     is ContentSegment.NostrAddressableSegment -> {
                         val kind = segment.kind
+                        val mutedPubkeys = eventRepo?.muteRepo?.blockedPubkeys?.collectAsState()?.value.orEmpty()
                         when {
+                            segment.author in mutedPubkeys -> MutedQuotePlaceholder()
                             kind == 1 || kind == 0 -> {
                                 if (eventRepo != null && segment.author != null) {
                                     QuotedAddressableNote(
@@ -1210,11 +1212,6 @@ fun QuotedNote(
     val event = rememberObservedEvent(eventRepo, eventId)
     val profile = rememberProfile(eventRepo, event?.pubkey)
 
-    // Trigger on-demand fetch if the quoted event isn't cached
-    LaunchedEffect(eventRepo, eventId, relayHints) {
-        eventRepo.requestQuotedEvent(eventId, relayHints)
-    }
-
     val fromMutedAuthor by remember(eventRepo, eventId) {
         eventRepo.observeMutedAuthor(eventId)
     }.collectAsState(initial = false)
@@ -1222,7 +1219,15 @@ fun QuotedNote(
     val mutedPubkeys = eventRepo.muteRepo?.blockedPubkeys?.collectAsState()?.value.orEmpty()
     var shownAuthor by remember(eventId) { mutableStateOf<String?>(null) }
     if (event != null) shownAuthor = event.pubkey
-    if (event == null && (fromMutedAuthor || shownAuthor in mutedPubkeys)) {
+    val shownAuthorMuted = shownAuthor in mutedPubkeys
+
+    // Trigger on-demand fetch if the quoted event isn't cached, again after an unmute since
+    // muting evicted it
+    LaunchedEffect(eventRepo, eventId, relayHints, shownAuthorMuted) {
+        if (!shownAuthorMuted) eventRepo.requestQuotedEvent(eventId, relayHints)
+    }
+
+    if (event == null && (fromMutedAuthor || shownAuthorMuted)) {
         MutedQuotePlaceholder()
         return
     }
@@ -1517,12 +1522,6 @@ private fun QuotedAddressableNote(
     quoteDepth: Int = 0,
     style: TextStyle
 ) {
-    val mutedPubkeys = eventRepo.muteRepo?.blockedPubkeys?.collectAsState()?.value.orEmpty()
-    if (author in mutedPubkeys) {
-        MutedQuotePlaceholder()
-        return
-    }
-
     val event = rememberAddressableEvent(eventRepo, kind, author, dTag)
 
     LaunchedEffect(eventRepo, kind, author, dTag, relayHints) {

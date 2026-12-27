@@ -475,12 +475,11 @@ class ThreadViewModel : ViewModel() {
         for (event in threadEvents.values) {
             if (event.id == rootId) continue
             if (deletedRepo?.isDeleted(event.id) == true) continue
+            if (Nip10.isStandaloneQuote(event)) continue
             // Muted replies stay in the tree, flagged for the UI's per-row placeholder, so their
             // own replies still hang off them. The placeholder wins over the filters below.
             val isMuted = muteRepo?.isBlocked(event.pubkey) == true
             if (!isMuted) {
-                if (Nip10.isStandaloneQuote(event)) continue
-
                 if (spamEnabled && spamClassifier != null &&
                     event.pubkey != currentUserPubkey &&
                     contactRepo?.isFollowing(event.pubkey) != true &&
