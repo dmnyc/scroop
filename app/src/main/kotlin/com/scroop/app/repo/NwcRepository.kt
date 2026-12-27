@@ -288,7 +288,8 @@ class NwcRepository(private val context: Context, private val relayPool: RelayPo
         }
     }
 
-    override suspend fun fetchBalance(): Result<Long> {
+    // The wallet service answers this itself, so its zero is a real zero.
+    override suspend fun fetchBalance(): Result<Long?> {
         emitStatus("Fetching balance...")
         val result = sendRequest(Nip47.NwcRequest.GetBalance)
         return result.map { response ->

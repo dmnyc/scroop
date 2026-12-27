@@ -43,7 +43,11 @@ interface WalletProvider {
     fun hasConnection(): Boolean
     fun connect()
     fun disconnect()
-    suspend fun fetchBalance(): Result<Long>
+    /**
+     * Current balance in msats, or null while it isn't known yet. Null is not zero: show it as
+     * still syncing, never as an empty wallet.
+     */
+    suspend fun fetchBalance(): Result<Long?>
     /**
      * Pay a BOLT11 invoice. A returned [Result.success] means the wallet
      * accepted it — check [WalletPayment.settlement] before telling the user

@@ -1,5 +1,6 @@
 package com.scroop.app.ui.component
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -23,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import com.scroop.app.repo.StablecoinBalance
 import com.scroop.app.repo.WithdrawOnchainQuote
 import com.scroop.app.repo.WithdrawOnchainSpeed
 import com.scroop.app.repo.normalizeBitcoinAddress
@@ -40,7 +42,9 @@ import com.scroop.app.repo.normalizeBitcoinAddress
 fun WithdrawOnchainSheet(
     onQuote: suspend (String, WithdrawOnchainSpeed) -> Result<WithdrawOnchainQuote>,
     onConfirm: suspend (WithdrawOnchainQuote) -> Result<String>,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /** Balances in other assets, which stay in the wallet. */
+    stablecoins: List<StablecoinBalance> = emptyList()
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
@@ -55,6 +59,16 @@ fun WithdrawOnchainSheet(
     var sentPaymentId by remember { mutableStateOf<String?>(null) }
     var showScanner by remember { mutableStateOf(false) }
     var showConfirm by remember { mutableStateOf(false) }
+    var quoteRequestId by remember { mutableStateOf(0) }
+
+    // Bumped on every input change. A quote request still in flight when the
+    // address or speed changes must not apply afterward: it priced terms the
+    // user has already moved on from, and the Withdraw button would confirm
+    // the stale destination rather than the one now in the field.
+    val invalidateQuote = {
+        quote = null
+        quoteRequestId++
+    }
 
     if (showScanner) {
         // Full height, as every other sheet in the app does. The default
@@ -72,7 +86,7 @@ fun WithdrawOnchainSheet(
                         // BIP-21 QRs encode "bitcoin:addr?amount=..."; the SDK
                         // parser wants the bare address.
                         address = normalizeBitcoinAddress(raw)
-                        quote = null
+                        invalidateQuote()
                         error = null
                         showScanner = false
                     },
@@ -81,6 +95,10 @@ fun WithdrawOnchainSheet(
             }
         }
     }
+
+    // Back press does nothing while a broadcast is in flight. A swipe can still
+    // dismiss, but the send doesn't belong to this sheet and completes regardless.
+    BackHandler(enabled = sending) {}
 
     // Without this the sheet opens partially expanded, leaving the amount
     // field, fee-speed chips and the Withdraw button below the fold.
@@ -149,6 +167,15 @@ fun WithdrawOnchainSheet(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (stablecoins.isNotEmpty()) {
+                    Text(
+                        "Only bitcoin is sent. ${stablecoins.joinToString { it.label }} stays in this " +
+                            "wallet. To move it, import your recovery phrase into Glow by Breez.",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
 
             // Address
@@ -159,7 +186,7 @@ fun WithdrawOnchainSheet(
                     address = it
                     // Any edit invalidates the quote - it was priced for a
                     // different destination.
-                    quote = null
+                    invalidateQuote()
                     error = null
                 },
                 placeholder = { Text("bc1...") },
@@ -170,7 +197,7 @@ fun WithdrawOnchainSheet(
                     Row {
                         IconButton(onClick = {
                             clipboard.getText()?.text?.let { address = normalizeBitcoinAddress(it) }
-                            quote = null
+                            invalidateQuote()
                         }) { Icon(Icons.Default.ContentPaste, "Paste") }
                         // Scanning beats pasting for an irreversible send: no
                         // truncation, no clipboard hijack, no transcription.
@@ -188,11 +215,11 @@ fun WithdrawOnchainSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { speed = option; quote = null }
+                        .clickable { speed = option; invalidateQuote() }
                         .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    RadioButton(selected = speed == option, onClick = { speed = option; quote = null })
+                    RadioButton(selected = speed == option, onClick = { speed = option; invalidateQuote() })
                     Column {
                         Text(option.label, style = MaterialTheme.typography.bodyMedium)
                         Text(
@@ -255,9 +282,16 @@ fun WithdrawOnchainSheet(
                     if (q == null) {
                         scope.launch {
                             quoting = true; error = null
+                            // Only surface the result if the inputs it was
+                            // priced for are still the current ones.
+                            val requestId = ++quoteRequestId
                             onQuote(address.trim(), speed)
-                                .onSuccess { quote = it }
-                                .onFailure { error = it.message ?: "Something went wrong." }
+                                .onSuccess { if (quoteRequestId == requestId) quote = it }
+                                .onFailure {
+                                    if (quoteRequestId == requestId) {
+                                        error = it.message ?: "Something went wrong."
+                                    }
+                                }
                             quoting = false
                         }
                     } else {

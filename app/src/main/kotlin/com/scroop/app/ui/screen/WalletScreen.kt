@@ -176,6 +176,8 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.scroop.app.BuildConfig
 import com.scroop.app.R
 import com.scroop.app.nostr.NipA3
+import com.scroop.app.repo.StablecoinBalance
+import com.scroop.app.repo.PendingDeposit
 import com.scroop.app.repo.BalanceUnit
 import com.scroop.app.repo.WalletBalanceDisplayMode
 import com.scroop.app.repo.FiatPreferences
@@ -185,6 +187,8 @@ import com.scroop.app.repo.WalletTransaction
 import com.scroop.app.ui.component.scrupleAccentColor
 import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.SatsNumpad
+import com.scroop.app.ui.component.SyncingBalance
+import com.scroop.app.ui.component.syncPulse
 import com.scroop.app.ui.util.AmountFormatter
 import com.scroop.app.viewmodel.AutoCheckState
 import com.scroop.app.viewmodel.NwcRestoreState
@@ -369,13 +373,8 @@ fun WalletScreen(
     if (showWithdrawOnchain) {
         WithdrawOnchainSheet(
             onQuote = { address, speed -> viewModel.sparkRepo.prepareWithdrawOnchain(address, speed) },
-            onConfirm = { quote ->
-                val result = viewModel.sparkRepo.executeWithdrawOnchain(quote)
-                // Reflect the emptied balance and the new row without waiting
-                // for the next poll — the user just moved everything.
-                if (result.isSuccess) viewModel.refreshState()
-                result
-            },
+            onConfirm = { quote -> viewModel.withdrawOnchain(quote).await() },
+            stablecoins = viewModel.stablecoins.collectAsState().value,
             onDismiss = { showWithdrawOnchain = false }
         )
     }
@@ -554,6 +553,7 @@ fun WalletScreen(
             }
             is WalletState.Connected -> {
                 val balanceMsats = (walletState as WalletState.Connected).balanceMsats
+                val balanceSyncing = (walletState as WalletState.Connected).syncing
                 when (currentPage) {
                     is WalletPage.SparkBackup -> {
                         val page = currentPage as WalletPage.SparkBackup
@@ -578,6 +578,10 @@ fun WalletScreen(
                         val profileKey = viewModel.profileRefreshKey.collectAsState().value
                         WalletHomeContent(
                             balanceMsats = balanceMsats,
+                            balanceSyncing = balanceSyncing,
+                            stablecoins = viewModel.stablecoins.collectAsState().value,
+                            pendingDeposits = viewModel.pendingDeposits.collectAsState().value,
+                            onRetryDeposits = { viewModel.retryPendingDeposits() },
                             walletMode = viewModel.walletMode.collectAsState().value,
                             balanceUnit = viewModel.balanceUnit.collectAsState().value,
                             showSettingsAlert = viewModel.walletMode.collectAsState().value == WalletMode.SPARK
@@ -628,6 +632,10 @@ fun WalletScreen(
                         val profileKey = viewModel.profileRefreshKey.collectAsState().value
                         WalletHomeContent(
                             balanceMsats = balanceMsats,
+                            balanceSyncing = balanceSyncing,
+                            stablecoins = viewModel.stablecoins.collectAsState().value,
+                            pendingDeposits = viewModel.pendingDeposits.collectAsState().value,
+                            onRetryDeposits = { viewModel.retryPendingDeposits() },
                             walletMode = viewModel.walletMode.collectAsState().value,
                             balanceUnit = viewModel.balanceUnit.collectAsState().value,
                             showSettingsAlert = viewModel.walletMode.collectAsState().value == WalletMode.SPARK
@@ -667,6 +675,10 @@ fun WalletScreen(
                         val profileKey = viewModel.profileRefreshKey.collectAsState().value
                         WalletHomeContent(
                             balanceMsats = balanceMsats,
+                            balanceSyncing = balanceSyncing,
+                            stablecoins = viewModel.stablecoins.collectAsState().value,
+                            pendingDeposits = viewModel.pendingDeposits.collectAsState().value,
+                            onRetryDeposits = { viewModel.retryPendingDeposits() },
                             walletMode = viewModel.walletMode.collectAsState().value,
                             balanceUnit = viewModel.balanceUnit.collectAsState().value,
                             showSettingsAlert = viewModel.walletMode.collectAsState().value == WalletMode.SPARK
@@ -704,6 +716,10 @@ fun WalletScreen(
                         val profileKey = viewModel.profileRefreshKey.collectAsState().value
                         WalletHomeContent(
                             balanceMsats = balanceMsats,
+                            balanceSyncing = balanceSyncing,
+                            stablecoins = viewModel.stablecoins.collectAsState().value,
+                            pendingDeposits = viewModel.pendingDeposits.collectAsState().value,
+                            onRetryDeposits = { viewModel.retryPendingDeposits() },
                             walletMode = viewModel.walletMode.collectAsState().value,
                             balanceUnit = viewModel.balanceUnit.collectAsState().value,
                             showSettingsAlert = viewModel.walletMode.collectAsState().value == WalletMode.SPARK
@@ -804,6 +820,9 @@ fun WalletScreen(
                             },
                             onCancel = { viewModel.navigateBack() },
                             walletMode = walletMode,
+                            note = viewModel.stablecoins.collectAsState().value
+                                .takeIf { it.isNotEmpty() && walletMode == WalletMode.SPARK }
+                                ?.let { held -> "It also holds ${held.joinToString { it.label }}." },
                             modifier = Modifier.padding(padding)
                         )
                     }
@@ -832,6 +851,10 @@ fun WalletScreen(
                         val profileKey = viewModel.profileRefreshKey.collectAsState().value
                         WalletHomeContent(
                             balanceMsats = balanceMsats,
+                            balanceSyncing = balanceSyncing,
+                            stablecoins = viewModel.stablecoins.collectAsState().value,
+                            pendingDeposits = viewModel.pendingDeposits.collectAsState().value,
+                            onRetryDeposits = { viewModel.retryPendingDeposits() },
                             walletMode = viewModel.walletMode.collectAsState().value,
                             balanceUnit = viewModel.balanceUnit.collectAsState().value,
                             showSettingsAlert = viewModel.walletMode.collectAsState().value == WalletMode.SPARK
@@ -1421,7 +1444,12 @@ private fun WalletConnectionContent(
 
 @Composable
 private fun WalletHomeContent(
-    balanceMsats: Long,
+    /** Null while it isn't known yet. */
+    balanceMsats: Long?,
+    balanceSyncing: Boolean = false,
+    stablecoins: List<StablecoinBalance> = emptyList(),
+    pendingDeposits: List<PendingDeposit> = emptyList(),
+    onRetryDeposits: () -> Unit = {},
     walletMode: WalletMode = WalletMode.NWC,
     balanceUnit: BalanceUnit = BalanceUnit.BITCOIN,
     showSettingsAlert: Boolean = false,
@@ -1443,7 +1471,8 @@ private fun WalletHomeContent(
     switcherBar: @Composable () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val balanceSats = balanceMsats / 1000
+    // Only a number once the balance is known; until then the balance area says it's syncing.
+    val balanceSats = (balanceMsats ?: 0L) / 1000
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("wisp_settings", android.content.Context.MODE_PRIVATE) }
     // Tri-state balance display (sats / fiat / hidden) — tap the
@@ -1640,6 +1669,7 @@ private fun WalletHomeContent(
             verticalArrangement = Arrangement.Center,
             modifier = Modifier
                 .heightIn(min = 96.dp)
+                .syncPulse(balanceSyncing && balanceMsats != null && !balanceHidden)
                 // No ripple: it would draw a rectangle behind the number.
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -1649,7 +1679,8 @@ private fun WalletHomeContent(
                     WalletBalanceDisplayMode.write(prefs, pubkey, balanceDisplay)
                 }
         ) {
-            when (balanceDisplay) {
+            if (balanceMsats == null && !balanceHidden) SyncingBalance()
+            else when (balanceDisplay) {
                 WalletBalanceDisplayMode.HIDDEN -> {
                     Text(
                         "* * * * *",
@@ -1745,6 +1776,23 @@ private fun WalletHomeContent(
                     }
                 }
             }
+        }
+
+        // Held next to the sats and never added to them. View only: Scroop
+        // doesn't convert to or from stablecoins.
+        if (!balanceHidden) {
+            stablecoins.forEach {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "+ ${it.label}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        if (pendingDeposits.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            PendingDepositsNotice(pendingDeposits, balanceHidden, onRetryDeposits)
         }
 
         // ── Lightning address pill ─────────────────────────────────
@@ -3592,6 +3640,27 @@ private fun TransactionDetailPanel(
     }
 }
 
+/** On-chain deposits that aren't in the balance yet, and why. */
+@Composable
+private fun PendingDepositsNotice(deposits: List<PendingDeposit>, hideAmount: Boolean, onRetry: () -> Unit) {
+    val problem = deposits.firstNotNullOfOrNull { it.problem }
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            if (hideAmount) "On-chain deposit waiting"
+            else "%,d sats on-chain deposit waiting".format(deposits.sumOf { it.amountSats }),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            problem ?: "It joins your balance once it has enough confirmations.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        if (problem != null) TextButton(onClick = onRetry) { Text("Try again") }
+    }
+}
+
 @Composable
 private fun TxDetailRow(
     label: String,
@@ -4557,6 +4626,8 @@ private fun WalletSettingsContent(
             }
         )
 
+        if (walletMode == WalletMode.SPARK) StablecoinNote()
+
         // Display section — only relevant when showing sats
         if (!fiatMode) {
             Spacer(Modifier.height(24.dp))
@@ -4719,8 +4790,25 @@ private fun WalletSettingsContent(
                     )
                 }
             }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                stringResource(R.string.wallet_switch_wallet_caption),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 4.dp)
+            )
+
+            // Delete the saved NWC connection backup from relays. Scoped to the
+            // nwc-wallet-backup d-tag so it won't touch a Spark mnemonic backup.
+            Spacer(Modifier.height(16.dp))
+            DeleteRelayBackupControl(
+                label = "Delete Connection Backup from Relays",
+                deleteBackupStatus = deleteBackupStatus,
+                onDelete = onDeleteNwcRelayBackup,
+                onResetStatus = onResetDeleteBackupStatus
+            )
+        } else {
             if (onWithdrawOnchain != null) {
-                Spacer(Modifier.height(8.dp))
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4756,25 +4844,8 @@ private fun WalletSettingsContent(
                         }
                     }
                 }
+                Spacer(Modifier.height(12.dp))
             }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                stringResource(R.string.wallet_switch_wallet_caption),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp)
-            )
-
-            // Delete the saved NWC connection backup from relays. Scoped to the
-            // nwc-wallet-backup d-tag so it won't touch a Spark mnemonic backup.
-            Spacer(Modifier.height(16.dp))
-            DeleteRelayBackupControl(
-                label = "Delete Connection Backup from Relays",
-                deleteBackupStatus = deleteBackupStatus,
-                onDelete = onDeleteNwcRelayBackup,
-                onResetStatus = onResetDeleteBackupStatus
-            )
-        } else {
             Button(
                 onClick = onDeleteWallet,
                 modifier = Modifier.fillMaxWidth(),
@@ -4850,6 +4921,52 @@ private fun WalletSettingsContent(
         Spacer(Modifier.height(32.dp))
     }
 }
+
+/** Where to use stablecoins held by this wallet, since Scroop only shows them. */
+@Composable
+private fun StablecoinNote() {
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+    Spacer(Modifier.height(24.dp))
+    Text(
+        "Stablecoins",
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.onSurface
+    )
+    Spacer(Modifier.height(12.dp))
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
+        )
+    ) {
+        Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)) {
+            Text(
+                "Scroop shows a stablecoin balance but doesn't support sending, receiving or " +
+                    "converting stablecoins. To use those features, import your recovery phrase " +
+                    "into Glow by Breez.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Glow may offer to switch to USD mode. If you accept, your balance is held in USD " +
+                    "and bitcoin you receive is converted to USD automatically.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            TextButton(
+                onClick = { runCatching { uriHandler.openUri(GLOW_URL) } },
+                contentPadding = PaddingValues(0.dp)
+            ) {
+                Text("Learn about Glow")
+                Spacer(Modifier.width(6.dp))
+                Icon(Icons.Default.ArrowOutward, contentDescription = null, modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+private const val GLOW_URL = "https://breez.technology/glow/"
 
 /**
  * Outlined button that deletes the user's wallet backup from Nostr relays

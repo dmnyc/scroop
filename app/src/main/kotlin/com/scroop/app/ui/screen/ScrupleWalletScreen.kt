@@ -113,6 +113,7 @@ import com.scroop.app.ui.component.ScrupleGreenBright
 import com.scroop.app.ui.component.ScrupleSeedQrExport
 import com.scroop.app.ui.component.ScrupleSeedQrScanDialog
 import com.scroop.app.ui.component.SecureWindowEffect
+import com.scroop.app.ui.component.SyncingBalance
 import com.scroop.app.ui.component.rememberProfile
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.viewmodel.WalletState
@@ -345,7 +346,7 @@ fun ScrupleWalletScreen(
                     repo = repo,
                     balanceUnit = balanceUnit,
                     onToggleUnit = toggleUnit,
-                    balanceGrains = snapshot?.totalUnspent?.value ?: 0L,
+                    balanceGrains = snapshot?.totalUnspent?.value,
                     pendingSendGrains = snapshot?.totalPendingSend?.value ?: 0L,
                     pendingMeltGrains = snapshot?.totalPendingMelt?.value ?: 0L,
                     pendingMints = pendingMints,
@@ -703,7 +704,8 @@ private fun ScrupleHomeContent(
     repo: ScrupleRepository,
     balanceUnit: ScrupleBalanceUnit,
     onToggleUnit: () -> Unit,
-    balanceGrains: Long,
+    /** Null until the wallet has loaded. */
+    balanceGrains: Long?,
     pendingSendGrains: Long,
     pendingMeltGrains: Long,
     pendingMints: List<MintQuote>,
@@ -736,30 +738,34 @@ private fun ScrupleHomeContent(
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        ScrupleBalance(balanceGrains, balanceUnit, onToggleUnit)
-        val onChainGrains = onChainGrains(pendingMints)
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "${balanceUnit.formatAmount(onChainGrains)} ${balanceUnit.label(onChainGrains)} on-chain",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        if (pendingSendGrains > 0 || pendingMeltGrains > 0) {
+        if (balanceGrains == null) {
+            SyncingBalance()
+        } else {
+            ScrupleBalance(balanceGrains, balanceUnit, onToggleUnit)
+            val onChainGrains = onChainGrains(pendingMints)
             Spacer(Modifier.height(4.dp))
-            val pendingGrains = pendingSendGrains + pendingMeltGrains
             Text(
-                "${balanceUnit.formatAmount(pendingGrains)} ${balanceUnit.label(pendingGrains)} pending",
+                "${balanceUnit.formatAmount(onChainGrains)} ${balanceUnit.label(onChainGrains)} on-chain",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (pendingSendGrains > 0 || pendingMeltGrains > 0) {
+                Spacer(Modifier.height(4.dp))
+                val pendingGrains = pendingSendGrains + pendingMeltGrains
+                Text(
+                    "${balanceUnit.formatAmount(pendingGrains)} ${balanceUnit.label(pendingGrains)} pending",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                if (federationCount == 0) "No federation joined"
+                else "$federationCount federation${if (federationCount == 1) "" else "s"}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Spacer(Modifier.height(4.dp))
-        Text(
-            if (federationCount == 0) "No federation joined"
-            else "$federationCount federation${if (federationCount == 1) "" else "s"}",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 
     if (tipRestoreProgress != null) {

@@ -4,14 +4,17 @@ import android.content.Context
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import breez_sdk_spark.Bolt11InvoiceDescription
 import breez_sdk_spark.CheckLightningAddressRequest
 import breez_sdk_spark.ClaimDepositRequest
 import breez_sdk_spark.ConnectRequest
+import breez_sdk_spark.DepositClaimError
 import breez_sdk_spark.DepositInfo
 import breez_sdk_spark.EventListener
 import breez_sdk_spark.GetInfoRequest
 import breez_sdk_spark.ListPaymentsRequest
 import breez_sdk_spark.MaxFee
+import breez_sdk_spark.MaxOnchainFee
 import breez_sdk_spark.Network
 import breez_sdk_spark.PaymentDetails
 import breez_sdk_spark.PaymentMethod
@@ -96,6 +99,9 @@ class SparkRepository(
         encPrefs = createEncPrefs(pubkeyHex)
         ownerPubkey = pubkeyHex
         _balance.value = null
+        _synced.value = false
+        _stablecoins.value = emptyList()
+        _pendingDeposits.value = emptyList()
     }
 
     private fun createEncPrefs(pubkeyHex: String?) = EncryptedSharedPreferences.create(
@@ -117,6 +123,10 @@ class SparkRepository(
     private val _balance = MutableStateFlow<Long?>(null)
     override val balance: StateFlow<Long?> = _balance
 
+    /** False until the first sync after connecting finishes. */
+    private val _synced = MutableStateFlow(false)
+    val synced: StateFlow<Boolean> = _synced
+
     private val _isConnected = MutableStateFlow(false)
     override val isConnected: StateFlow<Boolean> = _isConnected
 
@@ -134,6 +144,12 @@ class SparkRepository(
     // after connect.
     private val _identityPubkey = MutableStateFlow<String?>(null)
     val identityPubkey: StateFlow<String?> = _identityPubkey
+
+    private val _stablecoins = MutableStateFlow<List<StablecoinBalance>>(emptyList())
+    val stablecoins: StateFlow<List<StablecoinBalance>> = _stablecoins
+
+    private val _pendingDeposits = MutableStateFlow<List<PendingDeposit>>(emptyList())
+    val pendingDeposits: StateFlow<List<PendingDeposit>> = _pendingDeposits
 
     private fun emitStatus(msg: String) {
         Log.d(TAG, msg)
@@ -242,6 +258,9 @@ class SparkRepository(
             .remove("seed_backup_acked")
             .apply()
         _balance.value = null
+        _synced.value = false
+        _stablecoins.value = emptyList()
+        _pendingDeposits.value = emptyList()
         _isConnected.value = false
     }
 
@@ -301,12 +320,17 @@ class SparkRepository(
                         when (e) {
                             is SdkEvent.Synced -> {
                                 emitStatus("Synced")
+                                _synced.value = true
+                                refreshBalanceInternal()
                             }
                             is SdkEvent.PaymentSucceeded -> {
                                 emitStatus("Payment succeeded")
                                 refreshBalanceInternal()
                                 _transactionsChanged.tryEmit(Unit)
-                                if (e.payment.paymentType == PaymentType.RECEIVE) {
+                                // A token's amount is in its own units, not sats.
+                                val isToken = e.payment.method == PaymentMethod.TOKEN ||
+                                    e.payment.details is PaymentDetails.Token
+                                if (e.payment.paymentType == PaymentType.RECEIVE && !isToken) {
                                     _paymentReceived.tryEmit(e.payment.amount.toLong() * 1000)
                                 }
                             }
@@ -333,6 +357,7 @@ class SparkRepository(
                 emitStatus("Connected to Spark")
 
                 refreshBalanceInternal()
+                newScope.launch { awaitFirstSync(instance) }
                 claimPendingDeposits()
             } catch (e: CancellationException) {
                 throw e
@@ -354,6 +379,9 @@ class SparkRepository(
         scope = null
         _isConnected.value = false
         _balance.value = null
+        _synced.value = false
+        _stablecoins.value = emptyList()
+        _pendingDeposits.value = emptyList()
         _identityPubkey.value = null
         preparedWithdrawal = null
 
@@ -388,6 +416,9 @@ class SparkRepository(
         teardownJob?.join()
         _isConnected.value = false
         _balance.value = null
+        _synced.value = false
+        _stablecoins.value = emptyList()
+        _pendingDeposits.value = emptyList()
         _identityPubkey.value = null
         preparedWithdrawal = null
     }
@@ -400,22 +431,48 @@ class SparkRepository(
             val info = instance.getInfo(GetInfoRequest(ensureSynced = false))
             currentCoroutineContext().ensureActive()
             if (instance !== sdk) return
-            _balance.value = info.balanceSats.toLong() * 1000 // convert sats to msats
+            _balance.value = knownBalance(info.balanceSats.toLong() * 1000, _synced.value)
             _identityPubkey.value = info.identityPubkey
+            _stablecoins.value = stablecoinsIn(info)
         } catch (e: Exception) {
             Log.e(TAG, "Failed to refresh balance", e)
         }
     }
 
-    override suspend fun fetchBalance(): Result<Long> = withContext(Dispatchers.IO) {
+    /** Doesn't rely on [SdkEvent.Synced] alone, which can fire before the listener is added. */
+    private suspend fun awaitFirstSync(instance: breez_sdk_spark.BreezSdk) {
+        try {
+            instance.getInfo(GetInfoRequest(ensureSynced = true))
+            currentCoroutineContext().ensureActive()
+            if (instance !== sdk) return
+            _synced.value = true
+            refreshBalanceInternal()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG, "Waiting for the first sync failed: ${e.message}")
+        }
+    }
+
+    private fun stablecoinsIn(info: breez_sdk_spark.GetInfoResponse): List<StablecoinBalance> =
+        info.tokenBalances.values.mapNotNull {
+            StablecoinBalance.of(
+                it.tokenMetadata.identifier,
+                it.balance.toString(),
+                it.tokenMetadata.decimals.toInt()
+            )
+        }
+
+    override suspend fun fetchBalance(): Result<Long?> = withContext(Dispatchers.IO) {
         try {
             val instance = sdk ?: return@withContext Result.failure(Exception("Not connected"))
             val info = instance.getInfo(GetInfoRequest(ensureSynced = false))
             currentCoroutineContext().ensureActive()
             if (instance !== sdk) return@withContext Result.failure(Exception("Wallet changed"))
-            val balanceMsats = info.balanceSats.toLong() * 1000
+            val balanceMsats = knownBalance(info.balanceSats.toLong() * 1000, _synced.value)
             _balance.value = balanceMsats
             _identityPubkey.value = info.identityPubkey
+            _stablecoins.value = stablecoinsIn(info)
             Result.success(balanceMsats)
         } catch (e: Exception) {
             Result.failure(e)
@@ -703,11 +760,12 @@ class SparkRepository(
 
                 val amountSats = (amountMsats / 1000).toULong()
                 val method = ReceivePaymentMethod.Bolt11Invoice(
-                    description = description.ifEmpty { "Scroop wallet" },
+                    description = Bolt11InvoiceDescription.Memo(description.ifEmpty { "Scroop wallet" }),
                     amountSats = amountSats,
                     expirySecs = expirySecs.toUInt(),
                     paymentHash = null,
-                    receiverIdentityPublicKey = null
+                    receiverIdentityPublicKey = null,
+                    preimage = null
                 )
                 val response = instance.receivePayment(ReceivePaymentRequest(method))
                 emitStatus("Invoice created")
@@ -743,26 +801,48 @@ class SparkRepository(
     private suspend fun claimDeposits(deposits: List<DepositInfo>) {
         val instance = sdk ?: return
         var claimedAny = false
+        val waiting = mutableListOf<PendingDeposit>()
         for (deposit in deposits) {
+            val pending = PendingDeposit(deposit.txid, deposit.amountSats.toLong(), deposit.isMature)
+            if (!deposit.isMature) {
+                waiting += pending
+                continue
+            }
             try {
                 instance.claimDeposit(
                     ClaimDepositRequest(
                         txid = deposit.txid,
                         vout = deposit.vout,
-                        maxFee = MaxFee.NetworkRecommended(leewaySatPerVbyte = 5UL)
+                        maxFee = MaxFee(
+                            onchain = MaxOnchainFee.NetworkRecommended(leewaySatPerVbyte = 5UL),
+                            // The provider's part grows with the deposit; 0.1% is the SDK's default.
+                            proportionalPpm = 1_000u
+                        )
                     )
                 )
                 claimedAny = true
                 emitStatus("Claimed on-chain deposit")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 emitStatus("Failed to claim deposit: ${e.message}")
                 Log.e(TAG, "claimDeposit failed for ${deposit.txid}", e)
+                waiting += pending.copy(problem = claimProblem(deposit.claimError))
             }
         }
+        currentCoroutineContext().ensureActive()
+        if (instance !== sdk) return
+        _pendingDeposits.value = waiting
         if (claimedAny) {
             refreshBalanceInternal()
             _transactionsChanged.tryEmit(Unit)
         }
+    }
+
+    private fun claimProblem(error: DepositClaimError?): String = when (error) {
+        is DepositClaimError.DepositTooSmall -> "It's too small to cover the network fee."
+        is DepositClaimError.MaxDepositClaimFeeExceeded -> "Network fees are high right now."
+        else -> "It couldn't be added to your balance yet."
     }
 
     /** Claim any deposits that became claimable while the app was closed. */
@@ -770,10 +850,9 @@ class SparkRepository(
         withContext(Dispatchers.IO) {
             try {
                 val instance = sdk ?: return@withContext
-                val response = instance.listUnclaimedDeposits(breez_sdk_spark.ListUnclaimedDepositsRequest)
-                if (response.deposits.isNotEmpty()) {
-                    claimDeposits(response.deposits)
-                }
+                claimDeposits(instance.listUnclaimedDeposits(breez_sdk_spark.ListUnclaimedDepositsRequest).deposits)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.d(TAG, "listUnclaimedDeposits failed: ${e.message}")
             }
@@ -850,6 +929,15 @@ class SparkRepository(
                     val satsAmount = if (isToken) 0L else payment.amount.toLong()
                     val satsFees = if (isToken) 0L else payment.fees.toLong()
 
+                    val reported = when (payment.status) {
+                        PaymentStatus.COMPLETED -> TransactionStatus.COMPLETED
+                        PaymentStatus.PENDING -> TransactionStatus.PENDING
+                        else -> TransactionStatus.FAILED
+                    }
+                    val status = if (onchain) {
+                        onchainStatus(reported, payment.timestamp.toLong(), System.currentTimeMillis() / 1000)
+                    } else reported
+
                     WalletTransaction(
                         type = when (payment.paymentType) {
                             PaymentType.SEND -> "outgoing"
@@ -862,19 +950,8 @@ class SparkRepository(
                         createdAt = payment.timestamp.toLong(),
                         // Unsettled payments have no settle time yet — stamping
                         // one made a failed payment look like it had landed.
-                        settledAt = if (onchain || payment.status == breez_sdk_spark.PaymentStatus.COMPLETED)
-                            payment.timestamp.toLong() else null,
-                        // On-chain payments made outside this app instance (another
-                        // wallet on the same seed) aren't tracked by this SDK session,
-                        // so PaymentStatus can stay stuck at PENDING long after the
-                        // underlying transaction is confirmed. Since Scroop doesn't
-                        // initiate on-chain send/receive itself, don't trust that flag
-                        // for on-chain rows — the mempool.space link lets users verify.
-                        status = if (onchain) TransactionStatus.COMPLETED else when (payment.status) {
-                            breez_sdk_spark.PaymentStatus.COMPLETED -> TransactionStatus.COMPLETED
-                            breez_sdk_spark.PaymentStatus.PENDING -> TransactionStatus.PENDING
-                            else -> TransactionStatus.FAILED
-                        },
+                        settledAt = if (status == TransactionStatus.COMPLETED) payment.timestamp.toLong() else null,
+                        status = status,
                         isOnchain = onchain,
                         assetTicker = assetTicker,
                         assetAmount = assetAmount,
