@@ -4941,7 +4941,7 @@ private fun StablecoinNote() {
     ) {
         Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)) {
             Text(
-                "Scroop shows a stablecoin balance but doesn't support sending, receiving or " +
+                "Scroop can display a stablecoin balance, but doesn't support sending, receiving or " +
                     "converting stablecoins. To use those features, import your recovery phrase " +
                     "into Glow by Breez.",
                 style = MaterialTheme.typography.bodyMedium,
