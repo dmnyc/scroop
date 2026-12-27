@@ -1088,6 +1088,10 @@ class EventRepository(val profileRepo: ProfileRepository? = null, val muteRepo: 
             .toList()
     }
 
+    /** This device's copies of [pubkey]'s profile, in memory and on disk. Reads the disk. */
+    fun getStoredProfileEvents(pubkey: String): List<NostrEvent> =
+        getCachedEventsByAuthor(pubkey, 0, 1) + eventPersistence?.getEventsByAuthorAndKind(pubkey, 0, 1).orEmpty()
+
     fun getLatestEventTimestamp(pubkey: String, kind: Int): Long? {
         return eventCache.values
             .asSequence()
