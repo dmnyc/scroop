@@ -1183,7 +1183,9 @@ fun RichContent(
                     }
                     is ContentSegment.NostrAddressableSegment -> {
                         val kind = segment.kind
+                        val mutedPubkeys = eventRepo?.muteRepo?.blockedPubkeys?.collectAsState()?.value.orEmpty()
                         when {
+                            segment.author in mutedPubkeys -> MutedQuotePlaceholder()
                             kind == 1 || kind == 0 -> {
                                 if (eventRepo != null && segment.author != null) {
                                     QuotedAddressableNote(
@@ -1501,9 +1503,24 @@ fun QuotedNote(
     val event = rememberObservedEvent(eventRepo, eventId)
     val profile = rememberProfile(eventRepo, event?.pubkey)
 
-    // Trigger on-demand fetch if the quoted event isn't cached
-    LaunchedEffect(eventRepo, eventId, relayHints) {
-        eventRepo.requestQuotedEvent(eventId, relayHints)
+    val fromMutedAuthor by remember(eventRepo, eventId) {
+        eventRepo.observeMutedAuthor(eventId)
+    }.collectAsState(initial = false)
+    // Muting an account evicts its notes, so remember who wrote one that was already showing.
+    val mutedPubkeys = eventRepo.muteRepo?.blockedPubkeys?.collectAsState()?.value.orEmpty()
+    var shownAuthor by remember(eventId) { mutableStateOf<String?>(null) }
+    if (event != null) shownAuthor = event.pubkey
+    val shownAuthorMuted = shownAuthor in mutedPubkeys
+
+    // Trigger on-demand fetch if the quoted event isn't cached, again after an unmute since
+    // muting evicted it
+    LaunchedEffect(eventRepo, eventId, relayHints, shownAuthorMuted) {
+        if (!shownAuthorMuted) eventRepo.requestQuotedEvent(eventId, relayHints)
+    }
+
+    if (event == null && (fromMutedAuthor || shownAuthorMuted)) {
+        MutedQuotePlaceholder()
+        return
     }
 
     // Cap nesting: depth >= 1 means we're already inside a quoted note,
@@ -1841,6 +1858,26 @@ private fun QuotedAddressableNote(
                 )
             }
         }
+    }
+}
+
+/** Shown in place of a quoted note whose author is muted, instead of loading forever. */
+@Composable
+private fun MutedQuotePlaceholder() {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.quote_muted_user),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(14.dp)
+        )
     }
 }
 

@@ -188,6 +188,8 @@ class MetadataFetcher(
     fun requestQuotedEvent(eventId: String, relayHints: List<String> = emptyList()) {
         synchronized(pendingOnDemandQuotes) {
             if (eventRepo.getEvent(eventId) != null) return
+            // Already here, just hidden.
+            if (eventRepo.isFromMutedAuthor(eventId)) return
             if (eventId in inFlightQuotes) return
             val failedAt = failedQuoteFetches[eventId]
             if (failedAt != null && System.currentTimeMillis() - failedAt < QUOTE_RETRY_MS) return
