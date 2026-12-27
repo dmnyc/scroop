@@ -107,6 +107,7 @@ import com.scroop.app.repo.InterfacePreferences
 import com.scroop.app.repo.Nip05Repository
 import com.scroop.app.repo.TranslationRepository
 import com.scroop.app.ui.component.GalleryCard
+import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.isGalleryEvent
 import com.scroop.app.ui.component.PostCard
 import android.net.Uri
@@ -122,6 +123,7 @@ import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.then
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -2092,7 +2094,8 @@ private fun InlineReplyComposer(
         )
         val inlineEmoji = rememberInlineEmojiFieldState(replyTextStyle)
         val replyInputTransformation = remember(resolvedEmojis, inlineEmoji) {
-            rawTextInputTransformation(resolvedEmojis, inlineEmoji.blanks)
+            NsecPasteGuard.inputTransformation
+                .then(rawTextInputTransformation(resolvedEmojis, inlineEmoji.blanks))
         }
         val replyOutputTransformation = remember(resolvedEmojis, inlineEmoji) {
             com.scroop.app.ui.component.MentionOutputTransformation(resolvedEmojis, inlineEmoji.blanks)

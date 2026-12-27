@@ -70,6 +70,10 @@ fun rememberInlineEmojiFieldState(textStyle: TextStyle): InlineEmojiFieldState {
     return remember(blanks, scrollState) { InlineEmojiFieldState(blanks, scrollState) }
 }
 
+/** The longest part of [start, end) on a single line. A long run of emojis can wrap inside one. */
+internal fun longestOnOneLine(start: Int, end: Int, lineOf: (Int) -> Int): IntRange =
+    (start until end).groupBy(lineOf).values.maxBy { it.size }.let { it.first()..it.last() }
+
 /** Place next to the inner text field, in a Box that shares its top-start corner. */
 @Composable
 fun BoxScope.InlineEmojiOverlay(
@@ -90,8 +94,9 @@ fun BoxScope.InlineEmojiOverlay(
             // Skip a frame rather than misplace an image if the layout hasn't caught up.
             if (!shown.startsWith(emoji.display, emoji.start)) return@forEachIndexed
             val url = resolvedEmojis[emoji.shortcode] ?: return@forEachIndexed
-            val first = layout.getBoundingBox(emoji.start)
-            val last = layout.getBoundingBox(emoji.start + emoji.visible.length - 1)
+            val gap = longestOnOneLine(emoji.start, emoji.start + emoji.visible.length, layout::getLineForOffset)
+            val first = layout.getBoundingBox(gap.first)
+            val last = layout.getBoundingBox(gap.last)
             val left = minOf(first.left, last.left)
             val right = maxOf(first.right, last.right)
             key(index, url) {
