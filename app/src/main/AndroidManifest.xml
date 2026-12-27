@@ -18,6 +18,11 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="nostrsigner" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
     </queries>
 
     <application
@@ -46,6 +51,35 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="nostr" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="talk.scruple.money" />
+                <data android:path="/" />
+                <data android:path="/forums" />
+                <data android:path="/forums/" />
+                <data android:path="/latest" />
+                <data android:path="/latest/" />
+                <data android:pathAdvancedPattern="/t/[^/]+" />
+                <data android:pathAdvancedPattern="/t/[^/]+/" />
+                <data android:pathAdvancedPattern="/t/[^/]+/[^/]+" />
+                <data android:pathAdvancedPattern="/t/[^/]+/[^/]+/" />
+                <data android:pathAdvancedPattern="/topic/[^/]+" />
+                <data android:pathAdvancedPattern="/topic/[^/]+/" />
+                <data android:pathAdvancedPattern="/topic/[^/]+/[^/]+" />
+                <data android:pathAdvancedPattern="/topic/[^/]+/[^/]+/" />
+                <data android:pathAdvancedPattern="/c/[^/]+" />
+                <data android:pathAdvancedPattern="/c/[^/]+/" />
+                <data android:pathAdvancedPattern="/forum/[^/]+" />
+                <data android:pathAdvancedPattern="/forum/[^/]+/" />
+                <data android:pathAdvancedPattern="/u/[^/]+" />
+                <data android:pathAdvancedPattern="/u/[^/]+/" />
+                <data android:pathAdvancedPattern="/p/[^/]+" />
+                <data android:pathAdvancedPattern="/p/[^/]+/" />
+                <data android:pathAdvancedPattern="/people/[^/]+" />
+                <data android:pathAdvancedPattern="/people/[^/]+/" />
             </intent-filter>
         </activity>
         <service

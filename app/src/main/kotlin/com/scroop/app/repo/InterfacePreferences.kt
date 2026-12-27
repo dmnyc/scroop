@@ -1,6 +1,8 @@
 package com.scroop.app.repo
 
 import android.content.Context
+import androidx.compose.ui.graphics.toArgb
+import com.scroop.app.ui.theme.Themes
 
 class InterfacePreferences(context: Context) {
     enum class MediaLayoutStyle(val key: String) {
@@ -32,7 +34,7 @@ class InterfacePreferences(context: Context) {
 
     private val prefs = context.getSharedPreferences("wisp_settings", Context.MODE_PRIVATE)
 
-    fun getAccentColor(): Int = prefs.getInt("accent_color", 0xFFFF9800.toInt())
+    fun getAccentColor(): Int = prefs.getInt("accent_color", Themes.DefaultAccent.toArgb())
     fun setAccentColor(colorInt: Int) = prefs.edit().putInt("accent_color", colorInt).apply()
 
     fun isLargeText(): Boolean = prefs.getBoolean("large_text", false)
@@ -41,7 +43,8 @@ class InterfacePreferences(context: Context) {
     fun isNewNotesButtonHidden(): Boolean = prefs.getBoolean("new_notes_button_hidden", false)
     fun setNewNotesButtonHidden(hidden: Boolean) = prefs.edit().putBoolean("new_notes_button_hidden", hidden).apply()
 
-    fun getTheme(): String = prefs.getString("theme", "custom") ?: "custom"
+    fun getTheme(): String =
+        Themes.resolveName(prefs.getString("theme", null), hasCustomAccent = prefs.contains("accent_color"))
     fun setTheme(theme: String) = prefs.edit().putString("theme", theme).apply()
 
     fun isClientTagEnabled(): Boolean = prefs.getBoolean("client_tag_enabled", true)
@@ -71,9 +74,6 @@ class InterfacePreferences(context: Context) {
 
     fun getLanguage(): String = prefs.getString("language", "system") ?: "system"
     fun setLanguage(language: String) = prefs.edit().putString("language", language).apply()
-
-    fun isZapBoltIcon(): Boolean = prefs.getBoolean("zap_bolt_icon", false)
-    fun setZapBoltIcon(enabled: Boolean) = prefs.edit().putBoolean("zap_bolt_icon", enabled).apply()
 
     fun isLiveStreamsHidden(): Boolean = prefs.getBoolean("live_streams_hidden", false)
     fun setLiveStreamsHidden(hidden: Boolean) = prefs.edit().putBoolean("live_streams_hidden", hidden).apply()

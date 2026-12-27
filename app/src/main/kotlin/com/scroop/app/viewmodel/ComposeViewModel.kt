@@ -3,6 +3,7 @@ package com.scroop.app.viewmodel
 import android.app.Application
 import android.content.ContentResolver
 import android.net.Uri
+import android.os.SystemClock
 import android.webkit.MimeTypeMap
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -148,6 +149,13 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     private val _countdownSeconds = MutableStateFlow<Int?>(null)
     val countdownSeconds: StateFlow<Int?> = _countdownSeconds
+
+    private val _countdownTotalSeconds = MutableStateFlow(0)
+    val countdownTotalSeconds: StateFlow<Int> = _countdownTotalSeconds
+
+    /** When the undo countdown began, in [SystemClock.elapsedRealtime] time. */
+    private val _countdownStartedAt = MutableStateFlow(0L)
+    val countdownStartedAt: StateFlow<Long> = _countdownStartedAt
 
     private val _mentionQuery = MutableStateFlow<String?>(null)
     val mentionQuery: StateFlow<String?> = _mentionQuery
@@ -299,6 +307,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     var currentDraftId: String? = null
         private set
+
+    /** Called once a post that came from a saved draft is out, to delete that draft. */
+    var onDraftPublished: ((dTag: String, relayPool: RelayPool, signer: NostrSigner) -> Unit)? = null
 
     fun init(
         profileRepo: ProfileRepository,
@@ -696,6 +707,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 }
             }
         }
+        _countdownTotalSeconds.value = seconds
+        _countdownStartedAt.value = SystemClock.elapsedRealtime()
         _countdownSeconds.value = seconds
         countdownJob = viewModelScope.launch {
             for (i in (seconds - 1) downTo 1) {
@@ -850,6 +863,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
         // Hand off to PowManager for background mining if PoW enabled
         if (_powEnabled.value && powManager != null) {
+            val draftId = takeDraftId()
             powManager.submitNote(
                 signer = signer,
                 content = finalContent,
@@ -857,6 +871,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 kind = eventKind,
                 inboxPubkeys = inboxPubkeys,
                 onPublished = {
+                    // Only now: mining can fail or be canceled, and the draft is the only copy left.
+                    deleteDraftOnPublish(relayPool, signer, draftId)
                     if (replyTo != null) {
                         eventRepo?.addReplyCount(replyTo.id, "pow-pending")
                         val rootId = Nip10.getRootId(replyTo)
@@ -866,7 +882,6 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     }
                 }
             )
-            deleteDraftOnPublish(relayPool, signer)
             _content.value = TextFieldValue()
             _mentions.value = emptyList()
             savedStateHandle.remove<String>("draft_content")
@@ -1077,7 +1092,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     fun saveDraft(
         relayPool: RelayPool,
         replyTo: NostrEvent?,
-        signer: NostrSigner?
+        signer: NostrSigner?,
+        resolvedEmojis: Map<String, String> = emptyMap()
     ) {
         // Materialize @mentions into nostr:nprofile URIs so the draft is restorable as a standalone text.
         val (materialized, _) = materializeMentions(_content.value.text, _mentions.value)
@@ -1099,6 +1115,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 }
                 innerTags.addAll(draftMediaTags(media))
                 quote?.let { innerTags.add(listOf("q", it.id)) }
+                innerTags.addAll(Nip30.buildEmojiTagsForContent(text, resolvedEmojis))
                 val innerJson = Nip37.serializeDraftContent(
                     pubkeyHex = signer.pubkeyHex,
                     innerKind = 1,
@@ -1119,25 +1136,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
     }
 
-    fun deleteDraftOnPublish(relayPool: RelayPool, signer: NostrSigner?) {
-        val dTag = currentDraftId ?: return
-        if (signer == null) return
-        currentDraftId = null
+    /** Hands off the draft being edited, so later edits start a new one. */
+    private fun takeDraftId(): String? = currentDraftId.also { currentDraftId = null }
 
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
-            try {
-                val tags = Nip37.buildDraftTags(dTag, 1)
-                val encrypted = signer.nip44Encrypt("", signer.pubkeyHex)
-                val event = signer.signEvent(
-                    kind = Nip37.KIND_DRAFT,
-                    content = encrypted,
-                    tags = tags
-                )
-                relayPool.sendToWriteRelays(ClientMessage.event(event))
-            } catch (_: Exception) {
-                // Best effort
-            }
-        }
+    private fun deleteDraftOnPublish(relayPool: RelayPool, signer: NostrSigner, dTag: String? = takeDraftId()) {
+        if (dTag != null) onDraftPublished?.invoke(dTag, relayPool, signer)
     }
 
     fun clear() {

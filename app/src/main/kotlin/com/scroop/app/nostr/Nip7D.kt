@@ -16,6 +16,77 @@ object Nip7D {
     const val KIND_AUTH = 22242
 
     val PROTECTED_TAG: List<String> = listOf("-")
+    private val HEX_64_RE = Regex("^[0-9a-f]{64}$", RegexOption.IGNORE_CASE)
+    private val FENCED_CODE_RE = Regex("```[\\s\\S]*?```")
+    private val INLINE_CODE_RE = Regex("`[^`\\n]+`")
+    private val NOSTR_MENTION_RE = Regex(
+        "nostr:(?:npub1|nprofile1)[023456789acdefghjklmnpqrstuvwxyz]+",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Extract unique lowercase 64-hex pubkeys referenced via NIP-27 `nostr:npub1...`
+     * or `nostr:nprofile1...` URIs in [content] (skipping fenced code blocks and inline code).
+     */
+    fun extractMentionedPubkeys(content: String): List<String> {
+        if (content.isBlank()) return emptyList()
+        val stripped = content
+            .replace(FENCED_CODE_RE, " ")
+            .replace(INLINE_CODE_RE, " ")
+        val out = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (match in NOSTR_MENTION_RE.findAll(stripped)) {
+            val decoded = Nip19.decodeNostrUri(match.value)
+            val pk = (decoded as? NostrUriData.ProfileRef)?.pubkey?.lowercase()
+            if (pk != null && HEX_64_RE.matches(pk) && seen.add(pk)) {
+                out.add(pk)
+            }
+        }
+        return out
+    }
+
+    /** Extract unique lowercase 64-hex pubkeys from `["p", pubkey]` tags. */
+    fun getPTagPubkeys(tags: List<List<String>>): List<String> {
+        val out = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (tag in tags) {
+            if (tag.size >= 2 && tag[0] == "p" && HEX_64_RE.matches(tag[1])) {
+                val pk = tag[1].lowercase()
+                if (seen.add(pk)) out.add(pk)
+            }
+        }
+        return out
+    }
+
+    /** Pubkeys mentioned in a `kind:11` forum topic (union of `p` tags and inline NIP-27 mentions). */
+    fun getTopicMentionedPubkeys(event: NostrEvent): Set<String> {
+        val set = LinkedHashSet<String>()
+        set.addAll(getPTagPubkeys(event.tags))
+        set.addAll(extractMentionedPubkeys(event.content))
+        return set
+    }
+
+    /**
+     * True when [reply] (`kind:1111`) mentions [myPubkey]: either via an explicit inline
+     * `nostr:npub1...`/`nostr:nprofile1...` URI in content, or via an additional `p` tag
+     * when [myPubkey] is neither the thread author nor the direct parent author.
+     */
+    fun isReplyMentionForUser(
+        reply: ForumReply,
+        myPubkey: String,
+        topicAuthorPubkey: String? = null,
+        parentAuthorPubkey: String? = null
+    ): Boolean {
+        val me = myPubkey.lowercase()
+        if (reply.pubkey.equals(me, ignoreCase = true)) return false
+        if (me in extractMentionedPubkeys(reply.content)) return true
+        val isThreadOrParentAuthor =
+            reply.topicAuthorPubkey.equals(me, ignoreCase = true) ||
+                topicAuthorPubkey.equals(me, ignoreCase = true) ||
+                reply.parentAuthorPubkey.equals(me, ignoreCase = true) ||
+                parentAuthorPubkey.equals(me, ignoreCase = true)
+        return !isThreadOrParentAuthor && me in getPTagPubkeys(reply.event.tags)
+    }
 
     @Immutable
     data class ForumCategory(
@@ -147,6 +218,7 @@ object Nip7D {
     fun buildTopicTags(
         title: String,
         categorySlug: String,
+        mentionedPubkeys: List<String> = emptyList(),
         extraTags: List<List<String>> = emptyList()
     ): List<List<String>> {
         val tags = mutableListOf(
@@ -155,8 +227,19 @@ object Nip7D {
             listOf("t", categorySlug.trim().lowercase()),
             listOf("client", "scroop")
         )
+        val seenPTags = HashSet<String>()
         for (tag in extraTags) {
-            if (!(tag.size == 1 && tag[0] == "-")) tags.add(tag)
+            if (tag.size == 1 && tag[0] == "-") continue
+            if (tag.size >= 2 && tag[0] == "p" && HEX_64_RE.matches(tag[1])) {
+                if (!seenPTags.add(tag[1].lowercase())) continue
+            }
+            tags.add(tag)
+        }
+        for (rawPk in mentionedPubkeys) {
+            val pk = rawPk.trim().lowercase()
+            if (HEX_64_RE.matches(pk) && seenPTags.add(pk)) {
+                tags.add(listOf("p", pk))
+            }
         }
         return tags
     }
@@ -169,6 +252,7 @@ object Nip7D {
         parentKind: Int,
         categorySlug: String,
         relayUrl: String,
+        mentionedPubkeys: List<String> = emptyList(),
         extraTags: List<List<String>> = emptyList()
     ): List<List<String>> {
         val normalizedRelay = normalizeRelayUrl(relayUrl)
@@ -183,8 +267,19 @@ object Nip7D {
             listOf("t", categorySlug.trim().lowercase()),
             listOf("client", "scroop")
         )
+        val seenPTags = hashSetOf(parentAuthorPubkey.lowercase())
         for (tag in extraTags) {
-            if (!(tag.size == 1 && tag[0] == "-")) tags.add(tag)
+            if (tag.size == 1 && tag[0] == "-") continue
+            if (tag.size >= 2 && tag[0] == "p" && HEX_64_RE.matches(tag[1])) {
+                if (!seenPTags.add(tag[1].lowercase())) continue
+            }
+            tags.add(tag)
+        }
+        for (rawPk in mentionedPubkeys) {
+            val pk = rawPk.trim().lowercase()
+            if (HEX_64_RE.matches(pk) && seenPTags.add(pk)) {
+                tags.add(listOf("p", pk))
+            }
         }
         return tags
     }

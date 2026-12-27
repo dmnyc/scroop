@@ -108,6 +108,8 @@ import androidx.compose.material3.TextButton
 import com.scroop.app.R
 import com.scroop.app.nostr.Bolt11
 import com.scroop.app.nostr.BlossomUri
+import com.scroop.app.nostr.ForumLinkTarget
+import com.scroop.app.nostr.ForumLinks
 import com.scroop.app.nostr.Noffer
 import com.scroop.app.nostr.NofferData
 import com.scroop.app.nostr.Nip19
@@ -748,6 +750,7 @@ fun RichContent(
     noteActions: NoteActions? = null,
     authorPubkey: String? = null,
     quoteDepth: Int = 0,
+    preferForumLookup: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val segments = remember(content, emojiMap, imetaMap, plainLinks) { parseContent(content.trimEnd('\n', '\r'), emojiMap, imetaMap, trimBlankLines = !plainLinks) }
@@ -756,6 +759,29 @@ fun RichContent(
     val curHashtagClick = rememberUpdatedState(onHashtagClick ?: noteActions?.onHashtagClick)
     val curProfileClick = rememberUpdatedState(onProfileClick)
     val curRelayClick = rememberUpdatedState(noteActions?.onRelayClick)
+    val forumUi = LocalForumUi.current
+    val forumServerUrl = forumUi?.forumViewModel?.serverUrl?.collectAsState()?.value
+    val forumRelayUrl = forumUi?.forumViewModel?.config?.collectAsState()?.value?.relayUrl
+    val curForumUi = rememberUpdatedState(forumUi)
+    val curForumServerUrl = rememberUpdatedState(forumServerUrl)
+    val curForumRelayUrl = rememberUpdatedState(forumRelayUrl)
+
+    fun openForumOrBrowser(url: String, uriHandler: androidx.compose.ui.platform.UriHandler) {
+        val ui = curForumUi.value
+        val target = ui?.let {
+            ForumLinks.parseUrl(url, curForumServerUrl.value, curForumRelayUrl.value)
+        }
+        if (ui != null && target != null) {
+            when (target) {
+                is ForumLinkTarget.TopicPost -> ui.onOpenForumTopic(target.topicId, target.targetPostId)
+                is ForumLinkTarget.Category -> ui.onOpenForumCategory(target.slug)
+                is ForumLinkTarget.Profile -> ui.onOpenProfile(target.pubkeyHex)
+                is ForumLinkTarget.Home -> ui.onOpenForumHome()
+            }
+        } else {
+            uriHandler.openUri(url)
+        }
+    }
     var fullScreenPager by remember { mutableStateOf<Pair<List<MediaPagerItem>, Int>?>(null) }
     val mediaLayoutStyle = LocalMediaSettings.current.mediaLayoutStyle
     val galleryMode = mediaLayoutStyle == com.scroop.app.repo.InterfacePreferences.MediaLayoutStyle.GALLERY
@@ -887,6 +913,32 @@ fun RichContent(
                 @Suppress("UNCHECKED_CAST")
                 val inlineSegments = group as List<ContentSegment>
 
+                // If a bare/inline forum URL sits alone on its own line (e.g. `talk.scruple.money/t/...`),
+                // render the rich in-app forum preview card directly instead of raw link text.
+                val standaloneForumTarget = if (!plainLinks && forumUi != null) {
+                    val nonWs = inlineSegments.filterNot {
+                        it is ContentSegment.TextSegment && it.text.isBlank()
+                    }
+                    if (nonWs.size == 1) {
+                        val onlyUrl = when (val s = nonWs[0]) {
+                            is ContentSegment.InlineLinkSegment -> s.url
+                            is ContentSegment.LinkSegment -> s.url
+                            else -> null
+                        }
+                        onlyUrl?.let { ForumLinks.parseUrl(it, forumServerUrl, forumRelayUrl) }
+                    } else null
+                } else null
+
+                if (standaloneForumTarget != null && forumUi != null) {
+                    ForumLinkTargetCard(
+                        target = standaloneForumTarget,
+                        forumUi = forumUi,
+                        eventRepo = eventRepo,
+                        style = style
+                    )
+                    continue
+                }
+
                 // Build profile display names for this run
                 val profileMentions = remember(inlineSegments) {
                     inlineSegments.filterIsInstance<ContentSegment.NostrProfileSegment>()
@@ -987,7 +1039,7 @@ fun RichContent(
                                 val displayUrl = linkUrl.removePrefix("https://").removePrefix("http://")
                                 withLink(
                                     LinkAnnotation.Clickable("url") {
-                                        uriHandler.openUri(linkUrl)
+                                        openForumOrBrowser(linkUrl, uriHandler)
                                     }
                                 ) {
                                     withStyle(SpanStyle(color = effectiveLinkColor, textDecoration = linkDecoration)) {
@@ -1006,7 +1058,7 @@ fun RichContent(
                                         if (isRelay) {
                                             curRelayClick.value?.invoke(linkUrl)
                                         } else {
-                                            uriHandler.openUri(linkUrl)
+                                            openForumOrBrowser(linkUrl, uriHandler)
                                         }
                                     }
                                 ) {
@@ -1022,6 +1074,33 @@ fun RichContent(
                 }
 
                 Text(text = annotated, style = style, inlineContent = emojiInlineContent)
+
+                // Also surface rich preview cards below the paragraph for any inline forum post links.
+                if (!plainLinks && forumUi != null) {
+                    val inlineForumPosts = remember(inlineSegments, forumServerUrl, forumRelayUrl) {
+                        val seen = LinkedHashSet<String>()
+                        inlineSegments.mapNotNull { seg ->
+                            val url = when (seg) {
+                                is ContentSegment.InlineLinkSegment -> seg.url
+                                is ContentSegment.LinkSegment -> seg.url
+                                else -> null
+                            } ?: return@mapNotNull null
+                            val parsed = ForumLinks.parseUrl(url, forumServerUrl, forumRelayUrl)
+                                as? ForumLinkTarget.TopicPost ?: return@mapNotNull null
+                            val dedupKey = "${parsed.topicId}:${parsed.targetPostId.orEmpty()}"
+                            if (seen.add(dedupKey)) parsed else null
+                        }
+                    }
+                    for (postRef in inlineForumPosts) {
+                        ForumPostPreviewCard(
+                            topicId = postRef.topicId,
+                            targetPostId = postRef.targetPostId,
+                            forumViewModel = forumUi.forumViewModel,
+                            eventRepo = eventRepo,
+                            onOpenTopic = forumUi.onOpenForumTopic
+                        )
+                    }
+                }
             } else {
                 val segment = group as ContentSegment
                 when (segment) {
@@ -1056,10 +1135,36 @@ fun RichContent(
                         )
                     }
                     is ContentSegment.LinkSegment -> {
-                        LinkPreview(url = segment.url)
+                        val forumTarget = if (forumUi != null) {
+                            ForumLinks.parseUrl(segment.url, forumServerUrl, forumRelayUrl)
+                        } else null
+                        if (forumTarget != null) {
+                            ForumLinkTargetCard(
+                                target = forumTarget,
+                                forumUi = forumUi!!,
+                                eventRepo = eventRepo,
+                                style = style
+                            )
+                        } else {
+                            LinkPreview(url = segment.url)
+                        }
                     }
                     is ContentSegment.NostrNoteSegment -> {
-                        if (eventRepo != null) {
+                        if (forumUi != null) {
+                            ForumAwareNoteReference(
+                                eventId = segment.eventId,
+                                relayHints = segment.relayHints,
+                                forumUi = forumUi,
+                                forumServerUrl = forumServerUrl,
+                                forumRelayUrl = forumRelayUrl,
+                                preferForumLookup = preferForumLookup,
+                                eventRepo = eventRepo,
+                                onNoteClick = onNoteClick,
+                                noteActions = noteActions,
+                                quoteDepth = quoteDepth,
+                                style = style
+                            )
+                        } else if (eventRepo != null) {
                             QuotedNote(
                                 eventId = segment.eventId,
                                 eventRepo = eventRepo,
@@ -1195,6 +1300,192 @@ fun RichContent(
         }
     }
     }
+    }
+}
+
+@Composable
+private fun ForumLinkTargetCard(
+    target: ForumLinkTarget,
+    forumUi: ForumLinkUi,
+    eventRepo: EventRepository?,
+    style: TextStyle
+) {
+    when (target) {
+        is ForumLinkTarget.TopicPost -> {
+            ForumPostPreviewCard(
+                topicId = target.topicId,
+                targetPostId = target.targetPostId,
+                forumViewModel = forumUi.forumViewModel,
+                eventRepo = eventRepo,
+                onOpenTopic = forumUi.onOpenForumTopic
+            )
+        }
+        is ForumLinkTarget.Category -> {
+            ForumCategoryPreviewCard(
+                slug = target.slug,
+                forumViewModel = forumUi.forumViewModel,
+                onOpenCategory = forumUi.onOpenForumCategory
+            )
+        }
+        is ForumLinkTarget.Home -> {
+            ForumHomePreviewCard(
+                latest = target.latest,
+                forumViewModel = forumUi.forumViewModel,
+                onOpenHome = forumUi.onOpenForumHome
+            )
+        }
+        is ForumLinkTarget.Profile -> {
+            val profile = rememberProfile(eventRepo, target.pubkeyHex)
+            val label = profile?.displayString ?: "${target.pubkeyHex.take(8)}…"
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+                    .clickable { forumUi.onOpenProfile(target.pubkeyHex) }
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(12.dp)
+                ) {
+                    ProfilePicture(url = profile?.picture, size = 32)
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "View profile →",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ForumAwareNoteReference(
+    eventId: String,
+    relayHints: List<String>,
+    forumUi: ForumLinkUi,
+    forumServerUrl: String?,
+    forumRelayUrl: String?,
+    preferForumLookup: Boolean,
+    eventRepo: EventRepository?,
+    onNoteClick: ((String) -> Unit)?,
+    noteActions: NoteActions?,
+    quoteDepth: Int,
+    style: TextStyle
+) {
+    val normalizedId = eventId.trim().lowercase()
+    val forumTopics by forumUi.forumViewModel.topicsById.collectAsState()
+    val forumReplies by forumUi.forumViewModel.repliesById.collectAsState()
+    val settledForumIds by forumUi.forumViewModel.settledPreviewIds.collectAsState()
+    val forumConnected = forumUi.forumViewModel.connectionState.collectAsState().value is
+        com.scroop.app.repo.ForumConnectionState.Connected
+
+    val isForumEvent = forumTopics.containsKey(normalizedId) || forumReplies.containsKey(normalizedId)
+    val isForumHinted = remember(relayHints, forumServerUrl, forumRelayUrl) {
+        ForumLinks.isForumRelayHint(relayHints, forumServerUrl, forumRelayUrl)
+    }
+    val publicEvent = rememberObservedEvent(eventRepo, normalizedId)
+
+    val shouldTryForum = isForumHinted || preferForumLookup
+    LaunchedEffect(normalizedId, isForumEvent, shouldTryForum, forumConnected) {
+        if (!isForumEvent && shouldTryForum && forumConnected) {
+            forumUi.forumViewModel.requestPreviewEvent(normalizedId)
+        }
+    }
+
+    when {
+        isForumEvent -> {
+            ForumPostPreviewCard(
+                topicId = normalizedId,
+                targetPostId = null,
+                forumViewModel = forumUi.forumViewModel,
+                eventRepo = eventRepo,
+                onOpenTopic = forumUi.onOpenForumTopic
+            )
+        }
+        publicEvent != null && eventRepo != null -> {
+            QuotedNote(
+                eventId = normalizedId,
+                eventRepo = eventRepo,
+                relayHints = relayHints,
+                onNoteClick = onNoteClick ?: forumUi.onOpenNote,
+                noteActions = noteActions,
+                quoteDepth = quoteDepth
+            )
+        }
+        shouldTryForum && eventRepo != null -> {
+            // Query public relays in parallel so public kind:1 notes (even when carrying a forum
+            // relay hint) still resolve and render if the forum relay doesn't have the event.
+            if (normalizedId in settledForumIds) {
+                QuotedNote(
+                    eventId = normalizedId,
+                    eventRepo = eventRepo,
+                    relayHints = relayHints,
+                    onNoteClick = onNoteClick ?: forumUi.onOpenNote,
+                    noteActions = noteActions,
+                    quoteDepth = quoteDepth
+                )
+            } else if (!forumConnected && !isForumHinted) {
+                QuotedNote(
+                    eventId = normalizedId,
+                    eventRepo = eventRepo,
+                    relayHints = relayHints,
+                    onNoteClick = onNoteClick ?: forumUi.onOpenNote,
+                    noteActions = noteActions,
+                    quoteDepth = quoteDepth
+                )
+            } else {
+                LaunchedEffect(eventRepo, normalizedId, relayHints) {
+                    eventRepo.requestQuotedEvent(normalizedId, relayHints)
+                }
+                ForumPostPreviewCard(
+                    topicId = normalizedId,
+                    targetPostId = null,
+                    forumViewModel = forumUi.forumViewModel,
+                    eventRepo = eventRepo,
+                    onOpenTopic = forumUi.onOpenForumTopic
+                )
+            }
+        }
+        isForumHinted -> {
+            ForumPostPreviewCard(
+                topicId = normalizedId,
+                targetPostId = null,
+                forumViewModel = forumUi.forumViewModel,
+                eventRepo = eventRepo,
+                onOpenTopic = forumUi.onOpenForumTopic
+            )
+        }
+        eventRepo != null -> {
+            QuotedNote(
+                eventId = normalizedId,
+                eventRepo = eventRepo,
+                relayHints = relayHints,
+                onNoteClick = onNoteClick,
+                noteActions = noteActions,
+                quoteDepth = quoteDepth
+            )
+        }
+        else -> {
+            Text(
+                text = "nostr:${normalizedId.take(8)}...",
+                style = style,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
     }
 }
 

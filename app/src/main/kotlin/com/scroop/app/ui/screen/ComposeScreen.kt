@@ -22,12 +22,12 @@ import androidx.compose.foundation.content.TransferableContent
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -71,7 +71,6 @@ import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
@@ -83,7 +82,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -98,6 +96,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -135,6 +134,8 @@ import com.scroop.app.ui.component.ComposerMedia
 import com.scroop.app.ui.component.EmojiShortcodePopup
 import com.scroop.app.ui.component.EmojiVisualTransformation
 import com.scroop.app.ui.component.MentionOutputTransformation
+import com.scroop.app.ui.component.PostBarHeight
+import com.scroop.app.ui.component.PostCountdownBar
 import com.scroop.app.ui.component.ProfilePicture
 import com.scroop.app.ui.component.QuotedNoteCard
 import com.scroop.app.ui.component.RichContent
@@ -153,6 +154,9 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlinx.coroutines.delay
+
+private const val PREVIEW_DEBOUNCE_MS = 300L
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -182,6 +186,8 @@ fun ComposeScreen(
     val quotedNote = quoteTo ?: pastedQuote
     val uploadProgress by viewModel.uploadProgress.collectAsState()
     val countdownSeconds by viewModel.countdownSeconds.collectAsState()
+    val countdownTotalSeconds by viewModel.countdownTotalSeconds.collectAsState()
+    val countdownStartedAt by viewModel.countdownStartedAt.collectAsState()
     val mentionCandidates by viewModel.mentionCandidates.collectAsState()
     val mentionQuery by viewModel.mentionQuery.collectAsState()
     val explicit by viewModel.explicit.collectAsState()
@@ -597,15 +603,23 @@ fun ComposeScreen(
 
                     // Text field with GIF keyboard support via BasicTextField(TextFieldState)
                     val textFieldState = remember { TextFieldState(content.text) }
-                    val interactionSource = remember { MutableInteractionSource() }
                     val enabled = !publishing && countdownSeconds == null
+
+                    // The last text both sides agreed on. While the ViewModel still holds it, any
+                    // difference means the field is ahead (typing not collected yet), so writing
+                    // the ViewModel's copy back would drop characters.
+                    val syncedText = remember { arrayOf(content.text) }
 
                     // Sync ViewModel -> TextFieldState (for programmatic updates: upload URL, mention select, etc.)
                     LaunchedEffect(content) {
-                        if (textFieldState.text.toString() != content.text) {
-                            textFieldState.edit {
-                                replace(0, length, content.text)
-                                selection = content.selection
+                        val latest = viewModel.content.value
+                        if (latest.text != syncedText[0]) {
+                            syncedText[0] = latest.text
+                            if (textFieldState.text.toString() != latest.text) {
+                                textFieldState.edit {
+                                    replace(0, length, latest.text)
+                                    selection = latest.selection
+                                }
                             }
                         }
                     }
@@ -615,7 +629,8 @@ fun ComposeScreen(
                         snapshotFlow {
                             textFieldState.text.toString() to textFieldState.selection
                         }.collect { (text, selection) ->
-                            if (text != content.text) {
+                            if (text != viewModel.content.value.text) {
+                                syncedText[0] = text
                                 viewModel.updateContent(TextFieldValue(text, selection))
                             }
                         }
@@ -652,15 +667,17 @@ fun ComposeScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         ),
                         decorator = { innerTextField ->
-                            OutlinedTextFieldDefaults.DecorationBox(
-                                value = textFieldState.text.toString(),
-                                innerTextField = innerTextField,
-                                enabled = enabled,
-                                singleLine = false,
-                                visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
-                                interactionSource = interactionSource,
-                                label = { Text(stringResource(R.string.compose_placeholder)) }
-                            )
+                            // Borderless: just the placeholder, flush with the rest of the composer.
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                if (textFieldState.text.isEmpty()) {
+                                    Text(
+                                        stringResource(R.string.compose_placeholder),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                innerTextField()
+                            }
                         }
                     )
 
@@ -1011,9 +1028,9 @@ fun ComposeScreen(
                         }
                     }
 
-                    // Live preview
+                    // Live preview. Stays up while typing, to show the post as it will publish.
                     AnimatedVisibility(
-                        visible = !imeVisible && (content.text.isNotBlank() || media.isNotEmpty() || (pollEnabled && pollOptions.any { it.isNotBlank() })) && eventRepo != null
+                        visible = (content.text.isNotBlank() || media.isNotEmpty() || (pollEnabled && pollOptions.any { it.isNotBlank() })) && eventRepo != null
                     ) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -1049,10 +1066,18 @@ fun ComposeScreen(
                                         )
                                     }
                                 }
+                                // Wait for a pause in typing before re-rendering, and hold off on
+                                // link cards until the keyboard closes so that half-typed URLs are
+                                // never fetched.
+                                val previewText by produceState(content.text, content.text) {
+                                    delay(PREVIEW_DEBOUNCE_MS)
+                                    value = content.text
+                                }
                                 RichContent(
-                                    content = composeNoteContent(content.text, media),
+                                    content = composeNoteContent(previewText, media),
                                     emojiMap = resolvedEmojis,
                                     imetaMap = remember(media) { parseImetaTags(imetaTags(media)) },
+                                    plainLinks = imeVisible,
                                     eventRepo = eventRepo
                                 )
                                 // Poll preview
@@ -1111,28 +1136,16 @@ fun ComposeScreen(
             }
 
             // Bottom bar — always visible above keyboard (shared by both modes)
-            Column(modifier = Modifier.padding(horizontal = 16.dp).padding(top = 4.dp)) {
-                    if (countdownSeconds != null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(
-                            onClick = { viewModel.cancelPublish() },
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error
-                            )
-                        ) {
-                            Text(stringResource(R.string.btn_undo))
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Button(
-                            onClick = { viewModel.publishNow() },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(stringResource(R.string.compose_post_now, countdownSeconds!!))
-                        }
-                    }
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                val secondsLeft = countdownSeconds
+                if (secondsLeft != null) {
+                    PostCountdownBar(
+                        secondsLeft = secondsLeft,
+                        totalSeconds = countdownTotalSeconds,
+                        startedAt = countdownStartedAt,
+                        onCancel = { viewModel.cancelPublish() },
+                        onPostNow = { viewModel.publishNow() }
+                    )
                 } else {
                     Button(
                         onClick = {
@@ -1150,7 +1163,8 @@ fun ComposeScreen(
                             )
                         },
                         enabled = !publishing && !isMiningBusy && (content.text.isNotBlank() || media.isNotEmpty() || pastedQuote != null),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().height(PostBarHeight),
+                        contentPadding = PaddingValues(0.dp)
                     ) {
                         Text(
                             when {

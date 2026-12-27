@@ -56,7 +56,8 @@ fun DraftsScreen(
     onBack: () -> Unit,
     onDraftClick: (Nip37.Draft) -> Unit,
     onDeleteDraft: (String) -> Unit,
-    userProfile: ProfileData? = null
+    userProfile: ProfileData? = null,
+    resolvedEmojis: Map<String, String> = emptyMap()
 ) {
     val drafts by viewModel.drafts.collectAsState()
 
@@ -84,6 +85,7 @@ fun DraftsScreen(
             DraftsTab(
                 drafts = drafts,
                 userProfile = userProfile,
+                resolvedEmojis = resolvedEmojis,
                 onDraftClick = onDraftClick,
                 onDeleteDraft = onDeleteDraft
             )
@@ -95,6 +97,7 @@ fun DraftsScreen(
 private fun DraftsTab(
     drafts: List<Nip37.Draft>,
     userProfile: ProfileData?,
+    resolvedEmojis: Map<String, String>,
     onDraftClick: (Nip37.Draft) -> Unit,
     onDeleteDraft: (String) -> Unit
 ) {
@@ -109,6 +112,7 @@ private fun DraftsTab(
                 DraftItem(
                     draft = draft,
                     userProfile = userProfile,
+                    resolvedEmojis = resolvedEmojis,
                     onClick = { onDraftClick(draft) },
                     onDelete = { onDeleteDraft(draft.dTag) }
                 )
@@ -122,12 +126,14 @@ private fun DraftsTab(
 private fun DraftItem(
     draft: Nip37.Draft,
     userProfile: ProfileData?,
+    resolvedEmojis: Map<String, String>,
     onClick: () -> Unit,
     onDelete: () -> Unit
 ) {
     val isReply = draft.tags.any { it.size >= 2 && it[0] == "e" }
     val displayName = userProfile?.displayString ?: stringResource(R.string.draft_label)
-    val emojiMap = remember(draft.dTag) { Nip30.parseEmojiTags(draft.tags) }
+    // Drafts saved without emoji tags fall back to the user's own collection.
+    val emojiMap = remember(draft.tags, resolvedEmojis) { resolvedEmojis + Nip30.parseEmojiTags(draft.tags) }
     val imetaMap = remember(draft.dTag) { parseImetaTags(draft.tags) }
 
     Column(
@@ -158,7 +164,7 @@ private fun DraftItem(
                     )
                 }
             }
-            if (isReply) {
+            if (isReply && draft.isEditable) {
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(4.dp)
@@ -189,6 +195,11 @@ private fun DraftItem(
 
         Spacer(Modifier.height(6.dp))
 
+        if (draft.isArticle) {
+            ArticleDraftContent(draft)
+            return@Column
+        }
+
         // Note content — full RichContent
         RichContent(
             content = draft.content.ifBlank { stringResource(R.string.empty_content) },
@@ -201,6 +212,45 @@ private fun DraftItem(
 
         Spacer(Modifier.height(4.dp))
     }
+}
+
+/** Label, title and a short excerpt, matching how articles look in the feed. */
+@Composable
+private fun ArticleDraftContent(draft: Nip37.Draft) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Surface(
+            shape = RoundedCornerShape(4.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.padding(end = 8.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.draft_article_label),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
+        Text(
+            text = draft.tagValue("title") ?: stringResource(R.string.draft_article_untitled),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+    }
+    val excerpt = draft.tagValue("summary") ?: draft.content.trim()
+    if (excerpt.isNotEmpty()) {
+        Text(
+            text = excerpt,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+    }
+    Spacer(Modifier.height(4.dp))
 }
 
 @Composable

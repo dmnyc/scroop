@@ -271,6 +271,9 @@ class EventRouter(
                    subscriptionId.startsWith("thread-reactions")) {
             // ThreadViewModel handles these via its own RelayPool collector — skip entirely
             return
+        } else if (subscriptionId.startsWith("forum-tips-")) {
+            // ForumViewModel handles forum-tips-* via its own RelayPool collector (addEvent + handleTipEvent)
+            return
         } else if (subscriptionId.startsWith("engage") || subscriptionId.startsWith("user-engage")) {
             when (event.kind) {
                 5 -> eventRepo.addEvent(event)
