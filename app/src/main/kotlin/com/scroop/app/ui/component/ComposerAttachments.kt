@@ -119,9 +119,10 @@ fun pastedNoteReference(old: String, new: String, cursor: Int): String? {
     val after = new.substring(cursor)
     if (before.isNotEmpty() && !before.last().isWhitespace()) return null
     if (old.length < before.length + after.length || !old.startsWith(before) || !old.endsWith(after)) return null
-    // What the paste replaced. If that's the start of the link, the link is being typed.
+    // What the paste replaced. If that's the start of the link, the link is being typed. If it
+    // starts with the link, something after the link was deleted.
     val replaced = old.substring(before.length, old.length - after.length)
-    if (replaced.isNotEmpty() && link.value.startsWith(replaced)) return null
+    if (replaced.isNotEmpty() && (link.value.startsWith(replaced) || replaced.startsWith(link.value))) return null
     return link.groupValues[1]
 }
 

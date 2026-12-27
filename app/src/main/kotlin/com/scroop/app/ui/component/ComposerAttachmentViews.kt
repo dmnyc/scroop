@@ -118,29 +118,40 @@ fun AttachmentStrip(
                         // This cell keeps the gesture as the items move through the slots.
                         val pitch = (ThumbSide + ThumbGap).toPx()
                         var travel = 0f
+                        var holding = false
                         fun drop() {
+                            if (!holding) return
+                            holding = false
                             dragging = -1
                             dragOffset = 0f
                         }
-                        detectDragGesturesAfterLongPress(
-                            onDragStart = {
-                                travel = 0f
-                                dragOffset = 0f
-                                dragging = index
-                            },
-                            onDrag = { change, amount ->
-                                change.consume()
-                                travel += amount.x
-                                val target = (index + (travel / pitch).roundToInt()).coerceIn(0, count - 1)
-                                if (target != dragging) {
-                                    move(dragging, target)
-                                    dragging = target
-                                }
-                                dragOffset = travel - (target - index) * pitch
-                            },
-                            onDragEnd = ::drop,
-                            onDragCancel = ::drop
-                        )
+                        // Posting or removing this cell mid-drag cancels the gesture without
+                        // calling onDragCancel.
+                        try {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = {
+                                    holding = true
+                                    travel = 0f
+                                    dragOffset = 0f
+                                    dragging = index
+                                },
+                                onDrag = { change, amount ->
+                                    change.consume()
+                                    if (count <= 0) return@detectDragGesturesAfterLongPress
+                                    travel += amount.x
+                                    val target = (index + (travel / pitch).roundToInt()).coerceIn(0, count - 1)
+                                    if (target != dragging) {
+                                        move(dragging, target)
+                                        dragging = target
+                                    }
+                                    dragOffset = travel - (target - index) * pitch
+                                },
+                                onDragEnd = ::drop,
+                                onDragCancel = ::drop
+                            )
+                        } finally {
+                            drop()
+                        }
                     }
             ) {
                 AsyncImage(
@@ -168,6 +179,7 @@ fun AttachmentStrip(
                 } else {
                     AltChip(
                         saved = item.alt != null,
+                        enabled = enabled,
                         onClick = { onEditAlt(item.url) },
                         modifier = Modifier.align(Alignment.TopStart)
                     )
@@ -285,13 +297,13 @@ fun QuotedNoteCard(
 
 /** The composer's per-image alt chip, filled with the accent color once a description is saved. */
 @Composable
-fun AltChip(saved: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+fun AltChip(saved: Boolean, enabled: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val description = stringResource(R.string.cd_add_alt_text)
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
             .background(if (saved) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.6f))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 6.dp, vertical = 3.dp)
             .semantics { contentDescription = description }
     ) {

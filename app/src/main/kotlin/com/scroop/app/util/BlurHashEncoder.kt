@@ -17,7 +17,7 @@ object BlurHashEncoder {
      * blur gains nothing from more. The longer side gets four components and the shorter three.
      */
     fun encode(pixels: IntArray, width: Int, height: Int): String {
-        require(width > 0 && height > 0 && pixels.size == width * height) { "Pixels don't match the size" }
+        require(width > 0 && height > 0 && pixels.size.toLong() == width.toLong() * height) { "Pixels don't match the size" }
         val nx = if (width >= height) 4 else 3
         val ny = if (height > width) 4 else 3
         val factors = Array(nx * ny) { component(pixels, width, height, it % nx, it / nx) }

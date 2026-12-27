@@ -178,6 +178,7 @@ fun ComposeScreen(
     resolvedEmojis: Map<String, String> = emptyMap()
 ) {
     val content by viewModel.content.collectAsState()
+    val contentSyncVersion by viewModel.contentSyncVersion.collectAsState()
     val publishing by viewModel.publishing.collectAsState()
     val error by viewModel.error.collectAsState()
     val media by viewModel.media.collectAsState()
@@ -326,7 +327,7 @@ fun ComposeScreen(
                     GalleryComposeSection(
                         media = media,
                         uploadProgress = uploadProgress,
-                        countdownSeconds = countdownSeconds,
+                        enabled = !publishing && countdownSeconds == null,
                         onEditAlt = { altEditorUrl = it },
                         onPickMedia = {
                             photoPickerLauncher.launch(
@@ -611,7 +612,7 @@ fun ComposeScreen(
                     val syncedText = remember { arrayOf(content.text) }
 
                     // Sync ViewModel -> TextFieldState (for programmatic updates: upload URL, mention select, etc.)
-                    LaunchedEffect(content) {
+                    LaunchedEffect(content, contentSyncVersion) {
                         val latest = viewModel.content.value
                         if (latest.text != syncedText[0]) {
                             syncedText[0] = latest.text
@@ -1231,7 +1232,7 @@ private fun MentionCandidateRow(
 private fun GalleryComposeSection(
     media: List<ComposerMedia>,
     uploadProgress: String?,
-    countdownSeconds: Int?,
+    enabled: Boolean,
     onEditAlt: (String) -> Unit,
     onPickMedia: () -> Unit,
     onRemove: (Int) -> Unit
@@ -1241,6 +1242,7 @@ private fun GalleryComposeSection(
             // Empty state — prominent upload area
             Surface(
                 onClick = onPickMedia,
+                enabled = enabled && uploadProgress == null,
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier
@@ -1305,6 +1307,7 @@ private fun GalleryComposeSection(
                         if (!item.isVideo) {
                             AltChip(
                                 saved = item.alt != null,
+                                enabled = enabled,
                                 onClick = { onEditAlt(item.url) },
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
@@ -1314,6 +1317,7 @@ private fun GalleryComposeSection(
                         // Remove button
                         IconButton(
                             onClick = { onRemove(page) },
+                            enabled = enabled,
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(8.dp)
@@ -1363,7 +1367,7 @@ private fun GalleryComposeSection(
             ) {
                 OutlinedButton(
                     onClick = onPickMedia,
-                    enabled = uploadProgress == null && countdownSeconds == null,
+                    enabled = uploadProgress == null && enabled,
                     modifier = Modifier.height(36.dp)
                 ) {
                     Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(18.dp))

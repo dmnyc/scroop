@@ -110,6 +110,19 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     )
     val content: StateFlow<TextFieldValue> = _content
 
+    /**
+     * Goes up each time the app changes the text, rather than the user. A change that puts back what
+     * was there before leaves [content] equal, so without this the text field wouldn't hear of it.
+     */
+    private val _contentSyncVersion = MutableStateFlow(0)
+    val contentSyncVersion: StateFlow<Int> = _contentSyncVersion
+
+    private fun replaceContent(value: TextFieldValue) {
+        _content.value = value
+        savedStateHandle["draft_content"] = value.text
+        _contentSyncVersion.value++
+    }
+
     private val _publishing = MutableStateFlow(false)
     val publishing: StateFlow<Boolean> = _publishing
 
@@ -139,7 +152,10 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     private fun setPastedQuote(quote: NostrEvent?) {
         _pastedQuote.value = quote
-        savedStateHandle["draft_quote"] = quote?.toJson()
+        // Saved state is limited to about 1 MB for the whole app, so only what the preview needs of a
+        // long note is kept. Publishing uses just its id and author.
+        savedStateHandle["draft_quote"] =
+            quote?.let { it.copy(content = it.content.take(10_000), tags = it.tags.take(100)) }?.toJson()
     }
 
     /** Called when the screen opens, with whether it was opened to quote a note. */
@@ -384,15 +400,18 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     }
 
     fun removeMedia(index: Int) {
+        val url = _media.value.getOrNull(index)?.url ?: return
         setMedia(_media.value.filterIndexed { i, _ -> i != index })
+        // Publishing waits for lookups, so don't leave one running for nothing.
+        if (_media.value.none { it.url == url }) mediaLookups.remove(url)?.cancel()
     }
 
     fun moveMedia(from: Int, to: Int) {
         setMedia(moveItem(_media.value, from, to))
     }
 
-    /** Pasted media still being read for its `imeta` details. */
-    private var mediaLookups = listOf<Job>()
+    /** Pasted media still being read for its `imeta` details, by URL. */
+    private val mediaLookups = mutableMapOf<String, Job>()
 
     /** Turns the first pasted image or video link still in the text into an attachment. */
     fun attachPastedUrl() {
@@ -401,7 +420,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val url = text.substring(range)
         setMedia(_media.value + ComposerMedia(url))
         removeFromText(range)
-        mediaLookups += viewModelScope.launch {
+        if (mediaLookups[url]?.isActive == true) return
+        mediaLookups[url] = viewModelScope.launch {
             val probed = MediaProbe.fetch(url, getApplication<Application>().cacheDir) ?: return@launch
             setMedia(_media.value.map {
                 if (it.url != url || it.mimeType != null) it
@@ -460,8 +480,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             else -> range.first
         }
         val text = value.text.removeRange(range)
-        _content.value = TextFieldValue(text, TextRange(moved(value.selection.start), moved(value.selection.end)))
-        savedStateHandle["draft_content"] = text
+        replaceContent(TextFieldValue(text, TextRange(moved(value.selection.start), moved(value.selection.end))))
         detectHashtags(text)
     }
 
@@ -493,8 +512,12 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             val (start, end, _) = diffRange(value.text, prefixed.text)
             shiftMentions(start, end, prefixed.text.length - value.text.length)
         }
-        _content.value = prefixed
-        savedStateHandle["draft_content"] = prefixed.text
+        if (prefixed.text != value.text) {
+            replaceContent(prefixed)
+        } else {
+            _content.value = prefixed
+            savedStateHandle["draft_content"] = prefixed.text
+        }
         detectMentionQuery(prefixed)
         detectHashtags(prefixed.text)
         pastedNoteReference(prev.text, value.text, value.selection.end)?.let { quotePastedNote(it) }
@@ -607,8 +630,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         _mentions.value = shifted + newMention
         saveMentionsToState()
 
-        _content.value = TextFieldValue(newText, TextRange(newCursor))
-        savedStateHandle["draft_content"] = newText
+        replaceContent(TextFieldValue(newText, TextRange(newCursor)))
         clearMentionState()
     }
 
@@ -751,7 +773,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         resolvedEmojis: Map<String, String> = emptyMap()
     ): Int {
         // Give pasted media a moment to be read, so its details make it into the note.
-        withTimeoutOrNull(MEDIA_LOOKUP_MS) { mediaLookups.joinAll() }
+        withTimeoutOrNull(MEDIA_LOOKUP_MS) { mediaLookups.values.toList().joinAll() }
         val tags = mutableListOf<List<String>>()
         if (_explicit.value) {
             tags.add(listOf("content-warning", ""))
@@ -882,7 +904,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     }
                 }
             )
-            _content.value = TextFieldValue()
+            replaceContent(TextFieldValue())
             _mentions.value = emptyList()
             savedStateHandle.remove<String>("draft_content")
             savedStateHandle.remove<Array<String>>("draft_mentions")
@@ -946,7 +968,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             }
         }
         deleteDraftOnPublish(relayPool, signer)
-        _content.value = TextFieldValue()
+        replaceContent(TextFieldValue())
         savedStateHandle.remove<String>("draft_content")
         clearAttachments()
         _error.value = null
@@ -996,7 +1018,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
 
         deleteDraftOnPublish(relayPool, signer)
-        _content.value = TextFieldValue()
+        replaceContent(TextFieldValue())
         _mentions.value = emptyList()
         savedStateHandle.remove<String>("draft_content")
         savedStateHandle.remove<Array<String>>("draft_mentions")
@@ -1060,16 +1082,21 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         currentDraftId = draft.dTag
         clearAttachments()
         openedToQuote = false
+        // Drafts are plain notes. The screen turns private replies back on if this answers one.
+        _galleryMode.value = false
+        _pollEnabled.value = false
+        _privateReply.value = false
+        _privateReplyLocked.value = false
         val media = parseDraftMedia(draft.tags)
         // A pasted quote is saved as a link on the last line.
         val quoteId = draft.tags.firstOrNull { it.size >= 2 && it[0] == "q" }?.get(1)
         val quoteLink = draft.content.substringAfterLast('\n').removePrefix("nostr:").takeIf {
             quoteId != null && (Nip19.decodeNostrUri("nostr:$it") as? NostrUriData.NoteRef)?.eventId == quoteId
         }
-        val body = if (quoteLink == null) draft.content else draft.content.removeSuffix("nostr:$quoteLink").removeSuffix("\n")
+        val body = if (quoteLink == null) draft.content else draft.content.removeSuffix(quoteLink).removeSuffix("nostr:").removeSuffix("\n")
         val text = listOfNotNull(draftText(body, media).ifEmpty { null }, quoteLink?.let { "nostr:$it" }).joinToString("\n")
-        _content.value = TextFieldValue(text, TextRange(text.length))
-        savedStateHandle["draft_content"] = text
+        replaceContent(TextFieldValue(text, TextRange(text.length)))
+        detectHashtags(text)
         // Any left over belong to the text this replaces. A draft has its mentions spelled out.
         _mentions.value = emptyList()
         saveMentionsToState()
@@ -1079,8 +1106,8 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     private fun clearAttachments() {
         setMedia(emptyList())
-        mediaLookups.forEach { it.cancel() }
-        mediaLookups = emptyList()
+        mediaLookups.values.forEach { it.cancel() }
+        mediaLookups.clear()
         quoteLookup?.cancel()
         setPastedQuote(null)
     }
@@ -1145,7 +1172,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
 
     fun clear() {
         currentDraftId = null
-        _content.value = TextFieldValue()
+        replaceContent(TextFieldValue())
         _mentions.value = emptyList()
         savedStateHandle.remove<String>("draft_content")
         savedStateHandle.remove<Array<String>>("draft_mentions")

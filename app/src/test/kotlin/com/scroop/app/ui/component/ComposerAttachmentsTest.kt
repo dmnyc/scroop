@@ -79,6 +79,8 @@ class ComposerAttachmentsTest {
     fun `other edits aren't a pasted note link`() {
         assertNull(pastedNoteReference(note.dropLast(1), note, note.length))
         assertNull(pastedNoteReference(note, "$note ", note.length + 1))
+        assertNull(pastedNoteReference("$note ", note, note.length))
+        assertNull(pastedNoteReference("a nostr:$note  b", "a nostr:$note b", 8 + note.length))
         assertNull(pastedNoteReference("", "read $note", 5 + note.length))
         assertNull(pastedNoteReference("", "https://njump.me/$note", 17 + note.length))
         assertNull(pastedNoteReference("", "npub1" + "q".repeat(58), 63))
