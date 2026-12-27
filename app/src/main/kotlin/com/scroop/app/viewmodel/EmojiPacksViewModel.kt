@@ -26,6 +26,13 @@ import java.util.concurrent.atomic.AtomicInteger
 
 internal const val EMOJI_PACKS_SUB_PREFIX = "emoji-packs-"
 
+/**
+ * Relays named by someone else, such as in a pasted link. Leaves out local addresses and unencrypted
+ * connections, which are only for relays the user added.
+ */
+internal fun untrustedRelays(urls: List<String>, max: Int): List<String> =
+    urls.map { it.trimEnd('/') }.filter { RelayConfig.isValidUrl(it) }.distinct().take(max)
+
 internal class PackEvents(val events: List<NostrEvent>, val eoseCount: Int)
 
 /**
@@ -159,8 +166,8 @@ class EmojiPacksViewModel : ViewModel() {
             val filter = Filter(
                 kinds = listOf(Nip30.KIND_EMOJI_SET), authors = listOf(author), dTags = listOf(ref.dTag), limit = 1
             )
-            val relays = ref.relays.take(5).map { it.trimEnd('/') } +
-                feed.relayListRepo.getWriteRelays(author).orEmpty().take(5) + browseRelays()
+            val relays = untrustedRelays(ref.relays, max = 5) +
+                untrustedRelays(feed.relayListRepo.getWriteRelays(author).orEmpty(), max = 5) + browseRelays()
             val result = fetchPackEvents(
                 feed.relayPool, "${EMOJI_PACKS_SUB_PREFIX}link-${System.nanoTime()}", listOf(filter), relays.distinct(), 6_000
             )
@@ -188,6 +195,10 @@ class EmojiPacksViewModel : ViewModel() {
 
     private fun save(ref: String, linked: Boolean, pack: EmojiSet?) {
         if (ref in _saving.value) return
+        if (feed.keyRepo.isReadOnly()) {
+            _error.value = "This account is read-only. Log in with your key or a signer to change your packs."
+            return
+        }
         _saving.update { it + ref }
         viewModelScope.launch {
             try {

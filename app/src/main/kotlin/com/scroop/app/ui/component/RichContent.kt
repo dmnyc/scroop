@@ -1898,7 +1898,7 @@ private fun EmojiPackCard(
         }
     }
 
-    val emojiSet = remember(event) { event?.let { Nip30.parseEmojiSet(it) } }
+    val emojiSet = remember(event) { event?.let { Nip30.parseUntrustedPack(it) } }
 
     Surface(
         shape = RoundedCornerShape(12.dp),

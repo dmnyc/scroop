@@ -67,7 +67,8 @@ object Nip30 {
                 "a" -> if (tag[1].startsWith("$KIND_EMOJI_SET:")) setRefs.add(tag[1])
             }
         }
-        return UserEmojiList(emojis, setRefs, event.created_at)
+        // A list edited elsewhere can link the same pack twice, with different relay hints.
+        return UserEmojiList(emojis, setRefs.distinct(), event.created_at)
     }
 
     fun buildEmojiSetTags(dTag: String, title: String, emojis: List<CustomEmoji>): List<List<String>> {
@@ -136,15 +137,24 @@ object Nip30 {
         return list.copy(emojis = emojis, setReferences = kept)
     }
 
-    /** A pack fit for browsing: only emojis we can render and insert, or null if none are left. */
-    fun parseBrowsablePack(event: NostrEvent): EmojiSet? {
-        if (event.tags.any { it.firstOrNull() == "deleted" }) return null
+    /** Only the emojis that are safe to load and possible to insert. */
+    fun usableEmojis(emojis: List<CustomEmoji>): List<CustomEmoji> = emojis
+        .filter { shortcodeRegex.matches(":${it.shortcode}:") && it.url.startsWith("https://") }
+        .distinctBy { it.shortcode }
+
+    /**
+     * Someone else's pack, with only its [usableEmojis]. A deleted pack has none left, and is still
+     * returned so that it replaces the version from before it was deleted.
+     */
+    fun parseUntrustedPack(event: NostrEvent): EmojiSet? {
         val set = parseEmojiSet(event) ?: return null
-        val usable = set.emojis
-            .filter { shortcodeRegex.matches(":${it.shortcode}:") && it.url.startsWith("https://") }
-            .distinctBy { it.shortcode }
-        return if (usable.isEmpty()) null else set.copy(emojis = usable)
+        val deleted = event.tags.any { it.firstOrNull() == "deleted" }
+        return set.copy(emojis = if (deleted) emptyList() else usableEmojis(set.emojis))
     }
+
+    /** A pack worth browsing, or null if it has nothing usable in it. */
+    fun parseBrowsablePack(event: NostrEvent): EmojiSet? =
+        parseUntrustedPack(event)?.takeIf { it.emojis.isNotEmpty() }
 
     private val naddrRegex = Regex("naddr1[02-9ac-hj-np-z]+")
 

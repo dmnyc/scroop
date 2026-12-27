@@ -69,7 +69,9 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
                 saveReferencedSetsToPrefs()
             }
             Nip30.KIND_EMOJI_SET -> {
-                addSet(Nip30.parseEmojiSet(event) ?: return)
+                // Your own packs are kept as they are, so that editing one doesn't drop anything.
+                val set = if (event.pubkey == ownerPubkey) Nip30.parseEmojiSet(event) else Nip30.parseUntrustedPack(event)
+                addSet(set ?: return)
             }
         }
     }
@@ -331,7 +333,7 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
                 }
                 val refs = if (refsJson != null) {
                     val arr = JSONArray(refsJson)
-                    (0 until arr.length()).map { arr.getString(it) }
+                    (0 until arr.length()).map { arr.getString(it) }.distinct()
                 } else emptyList()
                 _userEmojiList.value = UserEmojiList(emojis, refs, updated)
             } catch (_: Exception) {}
@@ -378,7 +380,7 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
                         pubkey = obj.getString("pubkey"),
                         dTag = obj.getString("dTag"),
                         title = obj.getString("title"),
-                        emojis = emojis,
+                        emojis = Nip30.usableEmojis(emojis),
                         createdAt = obj.getLong("createdAt")
                     )
                     emojiSets.putIfAbsent("${set.pubkey}:${set.dTag}", set)

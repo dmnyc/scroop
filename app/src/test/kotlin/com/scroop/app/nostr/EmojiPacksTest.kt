@@ -1,6 +1,7 @@
 package com.scroop.app.nostr
 
 import com.scroop.app.viewmodel.rankPacks
+import com.scroop.app.viewmodel.untrustedRelays
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -77,6 +78,38 @@ class EmojiPacksTest {
         }
         assertNull(Nip30.parsePackLink("scroop"))
         assertNull(Nip30.parsePackLink(naddr.dropLast(4)))
+    }
+
+    @Test
+    fun `a pack linked twice is listed once`() {
+        val pack = "30030:$alice:a"
+        val list = event(alice, "", 1).copy(
+            kind = Nip30.KIND_USER_EMOJI_LIST,
+            tags = listOf(listOf("a", pack), listOf("a", "30030:$bob:b"), listOf("a", pack, "wss://hint"))
+        )
+        assertEquals(listOf(pack, "30030:$bob:b"), Nip30.parseUserEmojiList(list).setReferences)
+    }
+
+    @Test
+    fun `someone else's pack keeps only usable emojis`() {
+        val bad = listOf("http://x/a.png", "file:///a", "content://a", "data:image/png;base64,AA", "javascript:a")
+            .mapIndexed { i, url -> emoji("bad$i", url) }
+        val pack = event(bob, "p", 1, emoji("good"), emoji("bad code"), *bad.toTypedArray())
+        assertEquals(listOf("good"), Nip30.parseUntrustedPack(pack)?.emojis?.map { it.shortcode })
+
+        val deleted = pack.copy(created_at = 2, tags = pack.tags + listOf(listOf("deleted")))
+        assertEquals(emptyList<CustomEmoji>(), Nip30.parseUntrustedPack(deleted)?.emojis)
+        assertNull(Nip30.parseBrowsablePack(deleted))
+    }
+
+    @Test
+    fun `relays from a link can't be local or unencrypted`() {
+        val urls = listOf(
+            "ws://localhost", "ws://127.0.0.1:7777", "ws://192.168.1.2", "ws://evil.example:80", "wss://10.0.0.1",
+            "wss://relay.example/", "wss://relay.example", "wss://other.example"
+        )
+        assertEquals(listOf("wss://relay.example", "wss://other.example"), untrustedRelays(urls, max = 5))
+        assertEquals(listOf("wss://relay.example"), untrustedRelays(urls, max = 1))
     }
 
     @Test
