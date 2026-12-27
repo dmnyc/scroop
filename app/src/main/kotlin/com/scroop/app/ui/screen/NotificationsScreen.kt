@@ -49,6 +49,10 @@ import androidx.compose.material.icons.outlined.UnfoldLess
 import androidx.compose.material.icons.outlined.UnfoldMore
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import com.scroop.app.ui.component.rawTextInputTransformation
+import com.scroop.app.ui.component.rememberInlineEmojiFieldState
+import com.scroop.app.ui.component.CopyRawText
+import com.scroop.app.ui.component.InlineEmojiOverlay
 import com.scroop.app.ui.component.EmojiReactionPopup
 import com.scroop.app.ui.component.EmojiShortcodePopup
 import com.scroop.app.ui.component.detectEmojiAutocomplete
@@ -103,6 +107,7 @@ import com.scroop.app.repo.InterfacePreferences
 import com.scroop.app.repo.Nip05Repository
 import com.scroop.app.repo.TranslationRepository
 import com.scroop.app.ui.component.GalleryCard
+import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.isGalleryEvent
 import com.scroop.app.ui.component.PostCard
 import android.net.Uri
@@ -118,6 +123,7 @@ import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.then
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -2083,37 +2089,46 @@ private fun InlineReplyComposer(
                 }
             })
         }
-        val replyOutputTransformation = remember(resolvedEmojis, resolveDisplayName) {
-            com.scroop.app.ui.component.MentionOutputTransformation(
-                resolveDisplayName = resolveDisplayName ?: { null },
-                resolvedEmojis = resolvedEmojis
+        val replyTextStyle = MaterialTheme.typography.bodyMedium.copy(
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        val inlineEmoji = rememberInlineEmojiFieldState(replyTextStyle)
+        val replyInputTransformation = remember(resolvedEmojis, inlineEmoji) {
+            NsecPasteGuard.inputTransformation
+                .then(rawTextInputTransformation(resolvedEmojis, inlineEmoji.blanks))
+        }
+        val replyOutputTransformation = remember(resolvedEmojis, inlineEmoji) {
+            com.scroop.app.ui.component.MentionOutputTransformation(resolvedEmojis, inlineEmoji.blanks)
+        }
+        CopyRawText(textFieldState) {
+            BasicTextField(
+                state = textFieldState,
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                modifier = fieldModifier,
+                inputTransformation = replyInputTransformation,
+                outputTransformation = replyOutputTransformation,
+                onTextLayout = inlineEmoji.onTextLayout,
+                scrollState = inlineEmoji.scrollState,
+                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences
+                ),
+                textStyle = replyTextStyle,
+                decorator = { innerTextField ->
+                    Box {
+                        if (textFieldState.text.isEmpty()) {
+                            Text(
+                                placeholder,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        innerTextField()
+                        InlineEmojiOverlay(inlineEmoji, textFieldState, resolvedEmojis)
+                    }
+                }
             )
         }
-        BasicTextField(
-            state = textFieldState,
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            modifier = fieldModifier,
-            outputTransformation = replyOutputTransformation,
-            lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
-            keyboardOptions = KeyboardOptions(
-                capitalization = KeyboardCapitalization.Sentences
-            ),
-            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                color = MaterialTheme.colorScheme.onSurface
-            ),
-            decorator = { innerTextField ->
-                Box {
-                    if (textFieldState.text.isEmpty()) {
-                        Text(
-                            placeholder,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    innerTextField()
-                }
-            }
-        )
         Spacer(Modifier.width(6.dp))
         Box(
             modifier = Modifier

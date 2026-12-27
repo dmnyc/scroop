@@ -55,6 +55,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.then
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -117,7 +118,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
-import com.scroop.app.nostr.Nip19
 import com.scroop.app.nostr.Nip88
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.relay.RelayPool
@@ -133,9 +133,14 @@ import com.scroop.app.ui.component.AttachmentStrip
 import com.scroop.app.ui.component.ComposerMedia
 import com.scroop.app.ui.component.EmojiShortcodePopup
 import com.scroop.app.ui.component.EmojiVisualTransformation
+import com.scroop.app.ui.component.CopyRawText
+import com.scroop.app.ui.component.InlineEmojiOverlay
 import com.scroop.app.ui.component.MentionOutputTransformation
 import com.scroop.app.ui.component.PostBarHeight
 import com.scroop.app.ui.component.PostCountdownBar
+import com.scroop.app.ui.component.NsecPasteGuard
+import com.scroop.app.ui.component.rawTextInputTransformation
+import com.scroop.app.ui.component.rememberInlineEmojiFieldState
 import com.scroop.app.ui.component.ProfilePicture
 import com.scroop.app.ui.component.QuotedNoteCard
 import com.scroop.app.ui.component.RichContent
@@ -237,19 +242,16 @@ fun ComposeScreen(
         if (uris.isNotEmpty()) viewModel.uploadMedia(uris, context.contentResolver, signer)
     }
 
-    val outputTransformation = remember(profileRepo, resolvedEmojis) {
-        MentionOutputTransformation(
-            resolveDisplayName = { bech32 ->
-                if (profileRepo == null) return@MentionOutputTransformation null
-                try {
-                    val data = Nip19.decodeNostrUri("nostr:$bech32")
-                    if (data is com.scroop.app.nostr.NostrUriData.ProfileRef) {
-                        profileRepo.get(data.pubkey)?.displayString
-                    } else null
-                } catch (_: Exception) { null }
-            },
-            resolvedEmojis = resolvedEmojis
-        )
+    val editorTextStyle = MaterialTheme.typography.bodyLarge.copy(
+        color = MaterialTheme.colorScheme.onSurface
+    )
+    val inlineEmoji = rememberInlineEmojiFieldState(editorTextStyle)
+    val inputTransformation = remember(resolvedEmojis, inlineEmoji) {
+        NsecPasteGuard.inputTransformation
+            .then(rawTextInputTransformation(resolvedEmojis, inlineEmoji.blanks))
+    }
+    val outputTransformation = remember(resolvedEmojis, inlineEmoji) {
+        MentionOutputTransformation(resolvedEmojis, inlineEmoji.blanks)
     }
 
     Scaffold(
@@ -637,50 +639,53 @@ fun ComposeScreen(
                         }
                     }
 
-                    BasicTextField(
-                        state = textFieldState,
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(160.dp)
-                            .contentReceiver(object : ReceiveContentListener {
-                                override fun onReceive(
-                                    transferableContent: TransferableContent
-                                ): TransferableContent? {
-                                    if (!transferableContent.hasMediaType(MediaType.Image)) {
-                                        return transferableContent
+                    CopyRawText(textFieldState) {
+                        BasicTextField(
+                            state = textFieldState,
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp)
+                                .contentReceiver(object : ReceiveContentListener {
+                                    override fun onReceive(
+                                        transferableContent: TransferableContent
+                                    ): TransferableContent? {
+                                        if (!transferableContent.hasMediaType(MediaType.Image)) {
+                                            return transferableContent
+                                        }
+                                        val clipData = transferableContent.clipEntry.clipData
+                                        val uris = (0 until clipData.itemCount)
+                                            .mapNotNull { i -> clipData.getItemAt(i).uri }
+                                        if (uris.isNotEmpty()) {
+                                            viewModel.uploadMedia(uris, context.contentResolver, signer)
+                                        }
+                                        return transferableContent.consume { item -> item.uri != null }
                                     }
-                                    val clipData = transferableContent.clipEntry.clipData
-                                    val uris = (0 until clipData.itemCount)
-                                        .mapNotNull { i -> clipData.getItemAt(i).uri }
-                                    if (uris.isNotEmpty()) {
-                                        viewModel.uploadMedia(uris, context.contentResolver, signer)
+                                }),
+                            enabled = enabled,
+                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                            inputTransformation = inputTransformation,
+                            lineLimits = TextFieldLineLimits.MultiLine(),
+                            outputTransformation = outputTransformation,
+                            onTextLayout = inlineEmoji.onTextLayout,
+                            scrollState = inlineEmoji.scrollState,
+                            textStyle = editorTextStyle,
+                            decorator = { innerTextField ->
+                                // Borderless: just the placeholder, flush with the rest of the composer.
+                                Box(modifier = Modifier.fillMaxSize()) {
+                                    if (textFieldState.text.isEmpty()) {
+                                        Text(
+                                            stringResource(R.string.compose_placeholder),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
-                                    return transferableContent.consume { item -> item.uri != null }
+                                    innerTextField()
+                                    InlineEmojiOverlay(inlineEmoji, textFieldState, resolvedEmojis)
                                 }
-                            }),
-                        enabled = enabled,
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                        inputTransformation = com.scroop.app.ui.component.NsecPasteGuard.inputTransformation,
-                        lineLimits = TextFieldLineLimits.MultiLine(),
-                        outputTransformation = outputTransformation,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(
-                            color = MaterialTheme.colorScheme.onSurface
-                        ),
-                        decorator = { innerTextField ->
-                            // Borderless: just the placeholder, flush with the rest of the composer.
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                if (textFieldState.text.isEmpty()) {
-                                    Text(
-                                        stringResource(R.string.compose_placeholder),
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                innerTextField()
                             }
-                        }
-                    )
+                        )
+                    }
 
                     // Kept above the icon row so the keyboard can't push them out of view.
                     if (enabled && remember(content.text) { attachableUrls(content.text).isNotEmpty() }) {
