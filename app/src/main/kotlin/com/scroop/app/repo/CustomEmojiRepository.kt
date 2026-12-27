@@ -28,6 +28,10 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
     private val _resolvedEmojis = MutableStateFlow<Map<String, String>>(emptyMap())
     val resolvedEmojis: StateFlow<Map<String, String>> = _resolvedEmojis
 
+    /** Every pack on the user's list, in list order; the set is null until it has been fetched. */
+    private val _linkedSets = MutableStateFlow<List<Pair<String, EmojiSet?>>>(emptyList())
+    val linkedSets: StateFlow<List<Pair<String, EmojiSet?>>> = _linkedSets
+
     private val eventEmojiCache = LruCache<String, Map<String, String>>(2000)
 
     // Unicode emoji shortcuts (no URL needed, just the emoji character)
@@ -62,21 +66,27 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
                 _userEmojiList.value = list
                 resolveEmojis()
                 saveToPrefs()
-            }
-            Nip30.KIND_EMOJI_SET -> {
-                val set = Nip30.parseEmojiSet(event) ?: return
-                val key = "${set.pubkey}:${set.dTag}"
-                val existing = emojiSets[key]
-                if (existing != null && event.created_at <= existing.createdAt) return
-                emojiSets[key] = set
-                if (set.pubkey == ownerPubkey) {
-                    _ownSets.value = emojiSets.values.filter { it.pubkey == ownerPubkey }.sortedBy { it.title }
-                    saveOwnSetsToPrefs()
-                }
-                resolveEmojis()
                 saveReferencedSetsToPrefs()
             }
+            Nip30.KIND_EMOJI_SET -> {
+                // Your own packs are kept as they are, so that editing one doesn't drop anything.
+                val set = if (event.pubkey == ownerPubkey) Nip30.parseEmojiSet(event) else Nip30.parseUntrustedPack(event)
+                addSet(set ?: return)
+            }
         }
+    }
+
+    fun addSet(set: EmojiSet) {
+        val key = "${set.pubkey}:${set.dTag}"
+        val existing = emojiSets[key]
+        if (existing != null && set.createdAt <= existing.createdAt) return
+        emojiSets[key] = set
+        if (set.pubkey == ownerPubkey) {
+            _ownSets.value = emojiSets.values.filter { it.pubkey == ownerPubkey }.sortedBy { it.title }
+            saveOwnSetsToPrefs()
+        }
+        resolveEmojis()
+        saveReferencedSetsToPrefs()
     }
 
     fun resolveEmojis() {
@@ -98,6 +108,9 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
             }
         }
         _resolvedEmojis.value = map
+        _linkedSets.value = getSetReferences().map { ref ->
+            ref to Nip30.parseSetReference(ref)?.let { emojiSets["${it.second}:${it.third}"] }
+        }
         recomputeSortedEmojis()
     }
 
@@ -160,6 +173,7 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
         _userEmojiList.value = null
         _ownSets.value = emptyList()
         emojiSets.clear()
+        _linkedSets.value = emptyList()
         _resolvedEmojis.value = emptyMap()
         eventEmojiCache.evictAll()
         _unicodeEmojis.value = emptyList()
@@ -319,7 +333,7 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
                 }
                 val refs = if (refsJson != null) {
                     val arr = JSONArray(refsJson)
-                    (0 until arr.length()).map { arr.getString(it) }
+                    (0 until arr.length()).map { arr.getString(it) }.distinct()
                 } else emptyList()
                 _userEmojiList.value = UserEmojiList(emojis, refs, updated)
             } catch (_: Exception) {}
@@ -366,7 +380,7 @@ class CustomEmojiRepository(private val context: Context, pubkeyHex: String? = n
                         pubkey = obj.getString("pubkey"),
                         dTag = obj.getString("dTag"),
                         title = obj.getString("title"),
-                        emojis = emojis,
+                        emojis = Nip30.usableEmojis(emojis),
                         createdAt = obj.getLong("createdAt")
                     )
                     emojiSets.putIfAbsent("${set.pubkey}:${set.dTag}", set)
