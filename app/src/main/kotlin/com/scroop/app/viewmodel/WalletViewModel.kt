@@ -21,6 +21,9 @@ import com.scroop.app.nostr.toHex
 import android.content.ContentResolver
 import com.scroop.app.relay.RelayConfig
 import com.scroop.app.relay.RelayEvent
+import com.scroop.app.repo.WithdrawOnchainQuote
+import com.scroop.app.repo.StablecoinBalance
+import com.scroop.app.repo.PendingDeposit
 import com.scroop.app.repo.PaymentTargetRepository
 import com.scroop.app.repo.SigningMode
 import com.scroop.app.repo.EventRepository
@@ -45,11 +48,14 @@ import android.util.Log
 import com.scroop.app.repo.WalletTransaction
 import com.scroop.app.repo.ZapSender
 import com.scroop.app.relay.RelayPool
+import kotlinx.coroutines.async
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -68,7 +74,11 @@ import kotlinx.serialization.json.jsonPrimitive
 sealed class WalletState {
     object NotConnected : WalletState()
     object Connecting : WalletState()
-    data class Connected(val balanceMsats: Long) : WalletState()
+    /**
+     * [balanceMsats] is null while the balance isn't known yet, which must never be shown as zero.
+     * [syncing] is true while a known balance is still being checked against the network.
+     */
+    data class Connected(val balanceMsats: Long?, val syncing: Boolean = false) : WalletState()
 
     /** Scruple eCash wallet connected; balance is in grains (1 XSL = 100,000,000 grains). */
     data class ConnectedScruple(val balanceGrains: Long) : WalletState()
@@ -303,6 +313,23 @@ class WalletViewModel(
     // Spark identity pubkey — populated from the SDK's GetInfoResponse.
     val sparkIdentityPubkey: StateFlow<String?> = sparkRepo.identityPubkey
 
+    val stablecoins: StateFlow<List<StablecoinBalance>> = sparkRepo.stablecoins
+    val pendingDeposits: StateFlow<List<PendingDeposit>> = sparkRepo.pendingDeposits
+
+    fun retryPendingDeposits() {
+        accountScope.launch { sparkRepo.claimPendingDeposits() }
+    }
+
+    /**
+     * Broadcast a confirmed on-chain withdrawal outside the sheet's own scope, so that dismissing
+     * the sheet or leaving the screen can't cancel one that is already being sent.
+     */
+    fun withdrawOnchain(quote: WithdrawOnchainQuote): Deferred<Result<String>> = accountScope.async {
+        val result = sparkRepo.executeWithdrawOnchain(quote)
+        if (result.isSuccess) refreshState()
+        result
+    }
+
     // NWC connection metadata for the Wallet Info expandable in settings.
     val nwcConnectionInfo: StateFlow<NwcRepository.ConnectionInfo?> = nwcRepo.connectionInfo
 
@@ -444,6 +471,17 @@ class WalletViewModel(
         }
         if (_scrupleEnabled.value && scrupleRepo?.hasWallet() == true) {
             connectScrupleWallet(silent = true)
+        }
+
+        // Show the Spark balance as soon as it syncs or changes, without waiting for a refresh.
+        viewModelScope.launch {
+            combine(sparkRepo.balance, sparkRepo.synced) { balance, _ -> balance }.collect { balance ->
+                if (!accountSuspended && _walletMode.value == WalletMode.SPARK && balance != null &&
+                    sparkRepo.isConnected.value && _walletState.value is WalletState.Connected
+                ) {
+                    _walletState.value = connectedState(balance)
+                }
+            }
         }
 
         // Keep _scrupleWalletState in sync when passive deposit recovery, tips, or sends update balance.
@@ -1714,6 +1752,14 @@ class WalletViewModel(
         }
     }
 
+    /** For Spark, uses what the wallet knows now: it may have synced since [fetchedMsats] was read. */
+    private fun connectedState(fetchedMsats: Long?): WalletState.Connected =
+        if (_walletMode.value == WalletMode.SPARK) {
+            WalletState.Connected(sparkRepo.balance.value ?: fetchedMsats, syncing = !sparkRepo.synced.value)
+        } else {
+            WalletState.Connected(fetchedMsats)
+        }
+
     private fun startConnectionMonitor(provider: WalletProvider) {
         connectJob?.cancel()
         val timeoutMs = if (_walletMode.value == WalletMode.SPARK) 60_000L else 20_000L
@@ -1734,7 +1780,7 @@ class WalletViewModel(
                     val result = provider.fetchBalance()
                     result.fold(
                         onSuccess = { balanceMsats ->
-                            _walletState.value = WalletState.Connected(balanceMsats)
+                            _walletState.value = connectedState(balanceMsats)
                         },
                         onFailure = { e ->
                             _walletState.value = WalletState.Error(e.message ?: "Failed to fetch balance")
@@ -1776,7 +1822,7 @@ class WalletViewModel(
             val result = activeProvider.fetchBalance()
             result.fold(
                 onSuccess = { balanceMsats ->
-                    _walletState.value = WalletState.Connected(balanceMsats)
+                    _walletState.value = connectedState(balanceMsats)
                 },
                 onFailure = { e ->
                     _walletState.value = WalletState.Error(e.message ?: "Failed to fetch balance")
