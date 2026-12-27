@@ -28,6 +28,7 @@ import com.scroop.app.repo.KeyRepository
 import com.scroop.app.repo.BalanceUnit
 import com.scroop.app.repo.NofferClient
 import com.scroop.app.repo.NwcRepository
+import com.scroop.app.repo.OwnProfilePublisher
 import com.scroop.app.repo.SparkRepository
 import com.scroop.app.repo.WalletMode
 import com.scroop.app.repo.WalletModeRepository
@@ -54,11 +55,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.yield
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -1996,47 +1993,29 @@ class WalletViewModel(
     fun addAddressToNostrBio() {
         val address = _registeredAddress.value ?: return
         val signer = buildSigner() ?: return
-        val pubkeyHex = keyRepo.getPubkeyHex() ?: return
         _showBioPrompt.value = false
+        _registeredAddress.value = null
+        _lightningAddressLoading.value = true
+        _lightningAddressError.value = null
 
         accountScope.launch {
-            try {
-                val existingRaw = eventRepo.getCachedEventsByAuthor(pubkeyHex, 0, 1).firstOrNull()?.content
-                val parsedExisting = existingRaw?.let { raw ->
-                    runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
-                }
-                val profile = eventRepo.getProfileData(pubkeyHex)
-
-                // Build kind 0 JSON preserving all existing fields (including scruple_pk / scruple_mints / clink_offer)
-                val content = buildJsonObject {
-                    if (parsedExisting != null) {
-                        parsedExisting.forEach { (key, value) ->
-                            if (key != "lud16") put(key, value)
-                        }
-                    } else if (profile != null) {
-                        profile.name?.let { put("name", JsonPrimitive(it)) }
-                        profile.displayName?.let { put("display_name", JsonPrimitive(it)) }
-                        profile.about?.let { put("about", JsonPrimitive(it)) }
-                        profile.picture?.let { put("picture", JsonPrimitive(it)) }
-                        profile.banner?.let { put("banner", JsonPrimitive(it)) }
-                        profile.nip05?.let { put("nip05", JsonPrimitive(it)) }
-                        profile.clinkOffer?.let { put("clink_offer", JsonPrimitive(it)) }
-                    }
-                    // Set the lightning address
-                    put("lud16", JsonPrimitive(address))
-                }.toString()
-
-                val event = signer.signEvent(kind = 0, content = content)
-                val msg = ClientMessage.event(event)
-                relayPool.sendToWriteAndIndexers(msg)
-                // Update local profile cache so the UI reflects the change immediately
-                eventRepo.cacheEvent(event)
-            } catch (_: Exception) {
-                // Silently fail — profile update is best-effort
+            val published = try {
+                OwnProfilePublisher(relayPool, eventRepo).publish(signer, mapOf("lud16" to address)) ==
+                    OwnProfilePublisher.Result.PUBLISHED
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("WalletVM", "Adding the lightning address to the profile failed: ${e.message}")
+                false
+            } finally {
+                _lightningAddressLoading.value = false
             }
-
-            _registeredAddress.value = null
-            navigateBack()
+            if (!published) {
+                _lightningAddressError.value =
+                    "Your address is registered, but it couldn't be added to your profile. You can add it in Edit Profile."
+            } else if (_currentPage.value is WalletPage.LightningAddressSetup) {
+                navigateBack()
+            }
         }
     }
 
