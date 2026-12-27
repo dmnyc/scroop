@@ -30,15 +30,13 @@ data class PublishResult(val relayUrl: String, val eventId: String, val accepted
 data class PublishOutcome(val sentCount: Int, val confirmed: Boolean)
 data class BroadcastState(val accepted: Int, val sent: Int)
 
-class RelayPool(private var prefs: SharedPreferences? = null) {
+class RelayPool(prefs: SharedPreferences? = null) {
+    private val authManager = RelayAuthManager(prefs)
+
     /** Point AUTH storage at another account, clearing the old signer/trust first.
      * Configure pinned/DM/group AUTH targets and the new signer AFTER this call. */
     fun rekeyAuthPrefs(newPrefs: SharedPreferences?) {
-        synchronized(authLock) {
-            clearAccountAuthState()
-            prefs = newPrefs
-            newPrefs?.getStringSet(PREF_APPROVED_AUTH_RELAYS, emptySet())?.let { userApprovedAuthRelays.addAll(it) }
-        }
+        authManager.rekeyPrefs(newPrefs) { pinnedRelayUrls = emptySet() }
     }
 
     /** Incremented on every reconnectAll()/forceReconnectAll(). Allows SubscriptionManager
@@ -65,58 +63,35 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
     private var localRelayConfig: LocalRelayConfig? = null
     @Volatile var localRelayUserPubkey: String? = null
 
-    /** URLs tagged as recipient DM delivery relays (tier 2 for AUTH). */
-    private val dmDeliveryTargets: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
-
     /** Mark a relay URL as a DM delivery target (tier 2 AUTH). */
-    fun markDmDeliveryTarget(url: String) { dmDeliveryTargets.add(url) }
-
-    /** URLs of NIP-29 chat relays the user has intentionally joined (tier 2 for AUTH).
-     *  Populated by [ensureGroupRelay] — AUTH challenges from these relays trigger a
-     *  one-time user approval prompt and are persisted via [userApprovedAuthRelays]. */
-    private val groupRelayAuthTargets: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
-
-    /** Relay URLs the user has approved for AUTH — persisted across sessions. */
-    private val userApprovedAuthRelays: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().also { set ->
-        prefs?.getStringSet(PREF_APPROVED_AUTH_RELAYS, emptySet())?.let { set.addAll(it) }
-    }
+    fun markDmDeliveryTarget(url: String) { authManager.markDmDeliveryTarget(url) }
 
     data class PendingAuthRequest(val relayUrl: String, val challenge: String)
 
-    private val _pendingAuthRequest = MutableStateFlow<PendingAuthRequest?>(null)
     /** Emitted when a tier-2 relay (DM delivery or joined chat relay) needs user approval to authenticate. */
-    val pendingAuthRequest: StateFlow<PendingAuthRequest?> = _pendingAuthRequest
+    val pendingAuthRequest: StateFlow<PendingAuthRequest?> = authManager.pendingAuthRequest
 
     /** Approve a pending AUTH request — signs and sends AUTH, persists approval. */
     fun approveAuth(request: PendingAuthRequest) {
-        synchronized(authLock) {
-            if (_pendingAuthRequest.value !== request || authSessions[request.relayUrl] !== request) return
-            userApprovedAuthRelays.add(request.relayUrl)
-            prefs?.edit()?.putStringSet(PREF_APPROVED_AUTH_RELAYS, userApprovedAuthRelays.toSet())?.apply()
-            _pendingAuthRequest.value = null
-        }
-        scope.launch { sendAuth(request) }
+        val toSend = authManager.approveAuth(request) ?: return
+        scope.launch { sendAuth(toSend) }
     }
 
-    /** Deny a pending AUTH request. */
+    /** Deny a pending AUTH request — persists denial so the relay never prompts again. */
     fun denyAuth(request: PendingAuthRequest) {
-        synchronized(authLock) {
-            if (_pendingAuthRequest.value !== request) return
-            _pendingAuthRequest.value = null
-            authSessions.remove(request.relayUrl)
+        if (authManager.denyAuth(request)) {
+            Log.d("RelayPool", "AUTH denied for ${request.relayUrl}")
         }
-        Log.d("RelayPool", "AUTH denied for ${request.relayUrl}")
     }
 
-    fun isAuthenticated(url: String): Boolean = url in authenticatedRelays
+    fun isAuthenticated(url: String): Boolean = authManager.isAuthenticated(url)
 
     /**
      * Pre-approve auth for a relay so that when it sends an AUTH
      * challenge it is auto-signed without prompting the user. Must be called before connecting.
      */
     fun autoApproveRelayAuth(url: String) {
-        dmDeliveryTargets.add(url)
-        userApprovedAuthRelays.add(url)
+        authManager.autoApproveRelayAuth(url)
     }
 
     @Volatile var appIsActive = false
@@ -142,7 +117,8 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
         const val COOLDOWN_REJECTED_MS = 1 * 60 * 1000L // 1 min — 4xx like 401/403/429
         const val COOLDOWN_NETWORK_MS = 5_000L           // 5s — DNS/network failures on persistent relays
         private const val UNSUPPORTED_THRESHOLD = 3      // Disconnect after N "unsupported" notices
-        const val PREF_APPROVED_AUTH_RELAYS = "approved_auth_relays"
+        const val PREF_APPROVED_AUTH_RELAYS = RelayAuthManager.PREF_APPROVED_AUTH_RELAYS
+        const val PREF_DENIED_AUTH_RELAYS = RelayAuthManager.PREF_DENIED_AUTH_RELAYS
     }
 
     /** Tracks consecutive "unsupported message" NOTICEs per relay URL. */
@@ -173,69 +149,43 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
         listOf("thread-", "user", "quote-", "editprofile", "notif", "dms", "search-", "hashtag-")
     )
 
-    private val authLock = Any()
-    /** Signing lambda for NIP-42 AUTH, guarded by [authLock]. */
-    private var authSigner: (suspend (relayUrl: String, challenge: String) -> NostrEvent)? = null
-    private val authSessions = mutableMapOf<String, PendingAuthRequest>()
-    private val authenticatedRelays = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-
     /**
      * Register a signer for NIP-42 AUTH challenges.
      * The lambda receives the relay URL and challenge string and must return a signed kind-22242 event.
-     * Null disables signing and invalidates in-flight challenges, but keeps account approvals.
+     * Null disables signing and invalidates in-flight challenges, but keeps account approvals/denials.
      */
     fun setAuthSigner(signer: (suspend (relayUrl: String, challenge: String) -> NostrEvent)?) {
-        synchronized(authLock) {
-            clearAuthSessions()
-            authSigner = signer
-        }
+        authManager.setAuthSigner(signer)
     }
 
     /** Call BEFORE changing accounts or logging out. Disables the old signer and clears
-     * account-specific trust/session state in memory, without deleting persisted approvals.
+     * account-specific trust/session state in memory, without deleting persisted approvals/denials.
      * Then disconnect old sockets, rekeyAuthPrefs, configure targets, and install the new signer. */
     fun clearAccountAuthState() {
-        synchronized(authLock) {
-            authSigner = null
-            clearAuthSessions()
-            dmDeliveryTargets.clear()
-            groupRelayAuthTargets.clear()
-            userApprovedAuthRelays.clear()
-            pinnedRelayUrls = emptySet()
-        }
+        authManager.clearAccountState { pinnedRelayUrls = emptySet() }
     }
 
     private fun clearAuthSessions() {
-        synchronized(authLock) {
-            authSessions.clear()
-            authenticatedRelays.clear()
-            _pendingAuthRequest.value = null
-        }
+        authManager.clearSessions()
     }
 
-    private fun clearRelayAuthSession(url: String) {
-        synchronized(authLock) {
-            authSessions.remove(url)
-            authenticatedRelays.remove(url)
-            if (_pendingAuthRequest.value?.relayUrl == url) _pendingAuthRequest.value = null
-        }
+    private fun clearRelayAuthSession(url: String, dismissPendingPrompt: Boolean = false) {
+        authManager.clearRelaySession(url, dismissPendingPrompt = dismissPendingPrompt)
     }
 
     private suspend fun sendAuth(request: PendingAuthRequest) {
-        val (signer, relay) = synchronized(authLock) {
-            if (authSessions[request.relayUrl] !== request) return
-            (authSigner ?: return) to (relayIndex[request.relayUrl] ?: return)
-        }
+        val (signer, relay) = authManager.prepareSend(request) {
+            relayIndex[request.relayUrl]
+        } ?: return
         try {
             val event = signer(request.relayUrl, request.challenge)
-            synchronized(authLock) {
-                // A suspended external signer may return after account switch or disconnect.
-                if (authSigner !== signer || authSessions[request.relayUrl] !== request ||
-                    relayIndex[request.relayUrl] !== relay || !relay.isConnected) return
-                if (relay.send(ClientMessage.auth(event))) {
-                    authenticatedRelays.add(request.relayUrl)
-                    _authCompleted.tryEmit(request.relayUrl)
-                }
+            val sent = authManager.completeSend(request, signer) {
+                relayIndex[request.relayUrl] === relay &&
+                    relay.isConnected &&
+                    relay.send(ClientMessage.auth(event))
+            }
+            if (sent) {
+                _authCompleted.tryEmit(request.relayUrl)
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -384,7 +334,7 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
         if (url in blockedUrls || !RelayConfig.isValidUrl(url)) return
         // Chat relay AUTH challenges route through the tier-2 prompt flow so the user
         // can decide to reveal their pubkey for private/hidden group access.
-        groupRelayAuthTargets.add(url)
+        authManager.markGroupRelayAuthTarget(url)
         if (groupRelays.containsKey(url)) return
         // Remove any stale ephemeral relay for this URL — otherwise sendToRelayOrEphemeral
         // will skip the group relay fast-path and send REQs on the disconnected ephemeral.
@@ -437,7 +387,7 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
     }
 
     private fun cancelRelayJobs(url: String) {
-        clearRelayAuthSession(url)
+        clearRelayAuthSession(url, dismissPendingPrompt = true)
         relayJobs.remove(url)?.cancel()
     }
 
@@ -603,21 +553,13 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
         scope.launch(parentJob) {
             relay.authChallenges.collect { challenge ->
                 val url = relay.config.url
-                val request = synchronized(authLock) {
-                    if (authSigner == null || relayIndex[url] !== relay || !relay.isConnected) return@collect
-                    clearRelayAuthSession(url)
-                    val trusted = url in pinnedRelayUrls || dmRelays.any { it.config.url == url }
-                    val needsApproval = url in dmDeliveryTargets || url in groupRelayAuthTargets
-                    if (trusted && !relay.config.auth) return@collect
-                    if (!trusted && !needsApproval) return@collect
-                    val request = PendingAuthRequest(url, challenge)
-                    authSessions[url] = request
-                    if (!trusted && url !in userApprovedAuthRelays) {
-                        _pendingAuthRequest.value = request
-                        return@collect
-                    }
-                    request
-                }
+                val request = authManager.onChallenge(
+                    url = url,
+                    challenge = challenge,
+                    isRelayActive = { relayIndex[url] === relay && relay.isConnected },
+                    isTrusted = { url in pinnedRelayUrls || dmRelays.any { it.config.url == url } },
+                    trustedAuthEnabled = relay.config.auth
+                ) ?: return@collect
                 sendAuth(request)
             }
         }
@@ -1281,7 +1223,6 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
             cancelRelayJobs(url)
             activeSubscriptions.remove(url)
             subscriptionTracker.untrackRelay(url)
-            authenticatedRelays.remove(url)
         }
         ephemeralRelays.clear()
         ephemeralLastUsed.clear()
@@ -1345,7 +1286,6 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
             relay.disconnect()
             relayIndex.remove(url)
             cancelRelayJobs(url)
-            authenticatedRelays.remove(url)
         }
         ephemeralRelays.clear()
         ephemeralLastUsed.clear()
@@ -1406,7 +1346,6 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
             cancelRelayJobs(url)
             activeSubscriptions.remove(url)
             subscriptionTracker.untrackRelay(url)
-            authenticatedRelays.remove(url)
         }
         // Clear expired cooldowns
         val expiredCooldowns = relayCooldowns.filter { now >= it.value }.keys
@@ -1441,7 +1380,6 @@ class RelayPool(private var prefs: SharedPreferences? = null) {
         dmRelays.removeAll { it.config.url == url }
         ephemeralRelays.remove(url)
         ephemeralLastUsed.remove(url)
-        authenticatedRelays.remove(url)
         subscriptionTracker.untrackRelay(url)
         cancelRelayJobs(url)
         updateConnectedCount()
