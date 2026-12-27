@@ -1208,7 +1208,7 @@ fun WispNavHost(
             // Auto-save draft when leaving compose screen (back button, navigation, etc.)
             DisposableEffect(Unit) {
                 onDispose {
-                    if (composeViewModel.content.value.text.isNotBlank()) {
+                    if (composeViewModel.hasDraftContent()) {
                         composeViewModel.saveDraft(feedViewModel.relayPool, replyTarget, activeSigner, feedViewModel.customEmojiRepo.resolvedEmojis.value)
                     }
                 }

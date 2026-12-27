@@ -17,6 +17,6 @@ object Nip18 {
 
     fun appendNoteUri(content: String, eventIdHex: String, relayHints: List<String> = emptyList(), authorHex: String? = null): String {
         val nevent = Nip19.neventEncode(eventIdHex.hexToByteArray(), relayHints, authorHex?.hexToByteArray())
-        return "$content\nnostr:$nevent"
+        return if (content.isBlank()) "nostr:$nevent" else "$content\nnostr:$nevent"
     }
 }
