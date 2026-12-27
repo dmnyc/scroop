@@ -366,7 +366,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
 
     val listCrud: ListCrudManager = ListCrudManager(
         relayPool, subManager, eventRepo, listRepo, interestRepo, bookmarkSetRepo, customEmojiRepo,
-        metadataFetcher, outboxRouter, accountScope, processingDispatcher,
+        metadataFetcher, outboxRouter, relayListRepo, accountScope, processingDispatcher,
         getSigner = { signer },
         getUserPubkey = { getUserPubkey() }
     )
@@ -380,7 +380,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         accountScope, processingDispatcher,
         getUserPubkey = { getUserPubkey() },
         registerAuthSigner = { registerAuthSigner() },
-        fetchEmojiSets = { listCrud.fetchEmojiSets() },
+        fetchEmojiSets = { refs -> listCrud.fetchEmojiSets(refs) },
         getSigner = { signer },
         scrupleRepo = scrupleRepo
     )

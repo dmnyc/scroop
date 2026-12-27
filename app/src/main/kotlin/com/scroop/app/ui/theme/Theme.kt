@@ -85,13 +85,13 @@ private fun darkenColor(color: Color, fraction: Float = 0.6f): Color {
 @Composable
 fun WispTheme(
     isDarkTheme: Boolean = true,
-    accentColor: Color = Color(0xFFFF9800),
+    accentColor: Color = Themes.DefaultAccent,
     isLargeText: Boolean = false,
-    themeName: String = "custom",
+    themeName: String = Themes.DEFAULT,
     content: @Composable () -> Unit
 ) {
     val themePreset = remember(themeName) { Themes.getTheme(themeName) }
-    val isCustomTheme = themeName == "custom"
+    val isCustomTheme = themeName == Themes.CUSTOM
 
     val primary = if (isCustomTheme) accentColor else themePreset.dark.primary
     val secondary = remember(primary) { lightenColor(primary) }
@@ -109,7 +109,7 @@ fun WispTheme(
         if (isCustomTheme) {
             darkColorScheme(
                 primary = accentColor,
-                onPrimary = Color.White,
+                onPrimary = readableOn(accentColor),
                 primaryContainer = primaryContainerDark,
                 onPrimaryContainer = lightenColor(accentColor, 0.5f),
                 secondary = secondary,
@@ -128,7 +128,7 @@ fun WispTheme(
             val presetContainerDark = remember(colors.primary) { darkenColor(colors.primary, 0.6f) }
             darkColorScheme(
                 primary = colors.primary,
-                onPrimary = Color.White,
+                onPrimary = colors.onPrimary,
                 primaryContainer = presetContainerDark,
                 onPrimaryContainer = lightenColor(colors.primary, 0.5f),
                 secondary = colors.secondary,
@@ -147,7 +147,7 @@ fun WispTheme(
         if (isCustomTheme) {
             lightColorScheme(
                 primary = accentColor,
-                onPrimary = Color.White,
+                onPrimary = readableOn(accentColor),
                 primaryContainer = primaryContainerLight,
                 onPrimaryContainer = darkenColor(accentColor, 0.4f),
                 secondary = secondary,
@@ -166,7 +166,7 @@ fun WispTheme(
             val presetContainerLight = remember(colors.primary) { lightenColor(colors.primary, 0.7f) }
             lightColorScheme(
                 primary = colors.primary,
-                onPrimary = Color.White,
+                onPrimary = colors.onPrimary,
                 primaryContainer = presetContainerLight,
                 onPrimaryContainer = darkenColor(colors.primary, 0.4f),
                 secondary = colors.secondary,

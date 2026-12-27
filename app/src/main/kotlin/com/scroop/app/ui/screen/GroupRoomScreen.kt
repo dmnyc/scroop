@@ -149,6 +149,7 @@ import com.scroop.app.ui.component.pendingEmojiReactCallback
 import com.scroop.app.ui.component.CopyRawText
 import com.scroop.app.ui.component.InlineEmojiOverlay
 import com.scroop.app.ui.component.MentionOutputTransformation
+import com.scroop.app.ui.component.closesShortcode
 import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.rawTextInputTransformation
 import com.scroop.app.ui.component.rememberInlineEmojiFieldState
@@ -1961,7 +1962,7 @@ private fun detectGroupAutocomplete(tfv: TextFieldValue): AutocompleteState? {
                 return null
             }
             c == ':' -> {
-                // Only trigger on a lone ':' — not a closing ':' (which would have non-space chars before it)
+                if (closesShortcode(text, i)) return null
                 val query = text.substring(i + 1, cursor)
                 if (!query.contains(' ') && !query.contains('\n') && !query.contains(':')) {
                     return AutocompleteState(AutocompleteMode.EMOJI, i, query)

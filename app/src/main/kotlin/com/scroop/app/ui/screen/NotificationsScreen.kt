@@ -192,6 +192,10 @@ fun NotificationsScreen(
     onGroupNotificationClick: ((groupChatId: String, messageId: String) -> Unit)? = null,
     /** Look up group message content, group name, and emoji tags. */
     resolveGroupMessage: ((groupChatId: String, messageId: String) -> Triple<String?, String?, Map<String, String>>)? = null,
+    /** Navigate to a Scruple Talk forum topic/reply from a forum mention or reply notification. */
+    onForumNotificationClick: ((topicId: String, postId: String?) -> Unit)? = null,
+    /** Resolve live forum topic title and post body by topicId/postId. */
+    resolveForumPost: ((topicId: String, postId: String?) -> Pair<String?, String?>)? = null,
     fetchGroupPreview: (suspend (String, String) -> com.scroop.app.repo.GroupPreview?)? = null,
     onAddEmojiSet: ((String, String) -> Unit)? = null,
     onRemoveEmojiSet: ((String, String) -> Unit)? = null,
@@ -477,6 +481,8 @@ fun NotificationsScreen(
                         resolveDisplayName = resolveDisplayName,
                         onGroupNotificationClick = onGroupNotificationClick,
                         resolveGroupMessage = resolveGroupMessage,
+                        onForumNotificationClick = onForumNotificationClick,
+                        resolveForumPost = resolveForumPost,
                         isScrupleTipClaimed = item.scrupleTipEventId != null && item.scrupleTipEventId in scrupleClaimedEventIds,
                         isScrupleTipClaiming = item.scrupleTipEventId != null && item.scrupleTipEventId in scrupleClaimingEventIds,
                         onRedeemScrupleTip = onRedeemScrupleTip?.let { handler -> { handler(item) } }
@@ -551,18 +557,10 @@ private fun NotificationFilterSheet(
                     val iconTint = if (enabled) MaterialTheme.colorScheme.primary
                                    else MaterialTheme.colorScheme.outline
                     if (filter == NotificationFilter.ZAPS) {
-                        val useBolt = com.scroop.app.ui.util.useBoltIcon()
                         val fiatMode = com.scroop.app.ui.util.isFiatMode()
                         if (fiatMode) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_coin_stack),
-                                contentDescription = null,
-                                tint = iconTint,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        } else if (useBolt) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_bolt),
                                 contentDescription = null,
                                 tint = iconTint,
                                 modifier = Modifier.size(22.dp)
@@ -678,6 +676,8 @@ private fun ZenNotificationRow(
     resolveDisplayName: ((String) -> String?)? = null,
     onGroupNotificationClick: ((groupChatId: String, messageId: String) -> Unit)? = null,
     resolveGroupMessage: ((groupChatId: String, messageId: String) -> Triple<String?, String?, Map<String, String>>)? = null,
+    onForumNotificationClick: ((topicId: String, postId: String?) -> Unit)? = null,
+    resolveForumPost: ((topicId: String, postId: String?) -> Pair<String?, String?>)? = null,
     isScrupleTipClaimed: Boolean = false,
     isScrupleTipClaiming: Boolean = false,
     onRedeemScrupleTip: (() -> Unit)? = null
@@ -756,7 +756,8 @@ private fun ZenNotificationRow(
                     CompactNotificationPreview(
                         item = item,
                         eventRepo = eventRepo,
-                        resolveGroupMessage = resolveGroupMessage
+                        resolveGroupMessage = resolveGroupMessage,
+                        resolveForumPost = resolveForumPost
                     )
                 }
                 if (item.isScrupleTip && !isScrupleTipClaimed) {
@@ -846,6 +847,20 @@ private fun ZenNotificationRow(
                     onMentionSelect = onMentionSelect,
                     onMentionClear = onMentionClear,
                     resolveDisplayName = resolveDisplayName
+                )
+            } else if (item.forumTopicId != null && onForumNotificationClick != null) {
+                val (liveTitle, liveContent) = remember(item.forumTopicId, item.forumPostId) {
+                    resolveForumPost?.invoke(item.forumTopicId, item.forumPostId) ?: (null to null)
+                }
+                ForumNotificationExpansion(
+                    topicTitle = liveTitle ?: item.forumTopicTitle,
+                    postContent = liveContent ?: item.forumPostContent,
+                    eventRepo = eventRepo,
+                    onProfileClick = onProfileClick,
+                    onClick = {
+                        val targetPost = item.forumPostId?.takeIf { it != item.forumTopicId }
+                        onForumNotificationClick(item.forumTopicId, targetPost)
+                    }
                 )
             } else if (item.groupChatId != null && onGroupNotificationClick != null) {
                 // Group chat notifications (reactions, zaps, replies) — shown with group badge
@@ -1107,14 +1122,88 @@ private fun GroupChatExpansion(
     }
 }
 
+// ── Forum Notification Expansion ────────────────────────────────────────
+
+@Composable
+private fun ForumNotificationExpansion(
+    topicTitle: String?,
+    postContent: String?,
+    eventRepo: EventRepository?,
+    onProfileClick: (String) -> Unit,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 56.dp, end = 16.dp, bottom = 12.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(bottom = 4.dp)
+        ) {
+            Icon(
+                Icons.Outlined.Forum,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp),
+                tint = MaterialTheme.colorScheme.primary
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                text = topicTitle?.takeIf { it.isNotBlank() } ?: "Scruple Talk",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                if (!postContent.isNullOrBlank()) {
+                    com.scroop.app.ui.component.RichContent(
+                        content = postContent,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        eventRepo = eventRepo,
+                        onProfileClick = onProfileClick,
+                        onNoteClick = {},
+                        preferForumLookup = true
+                    )
+                } else {
+                    Text(
+                        text = "Open forum thread →",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+        }
+    }
+}
+
 // ── Compact notification preview ────────────────────────────────────────
 
 @Composable
 private fun CompactNotificationPreview(
     item: FlatNotificationItem,
     eventRepo: EventRepository?,
-    resolveGroupMessage: ((groupChatId: String, messageId: String) -> Triple<String?, String?, Map<String, String>>)? = null
+    resolveGroupMessage: ((groupChatId: String, messageId: String) -> Triple<String?, String?, Map<String, String>>)? = null,
+    resolveForumPost: ((topicId: String, postId: String?) -> Pair<String?, String?>)? = null
 ) {
+    if (item.forumTopicId != null) {
+        val (liveTitle, liveContent) = remember(item.forumTopicId, item.forumPostId) {
+            resolveForumPost?.invoke(item.forumTopicId, item.forumPostId) ?: (null to null)
+        }
+        val preview = (liveContent ?: item.forumPostContent)
+            ?.takeIf { it.isNotBlank() }
+            ?: (liveTitle ?: item.forumTopicTitle)
+        CompactPreviewText(preview)
+        return
+    }
     // A reply previews the new reply itself; a quote previews the quoting post.
     // Reactions, reposts, zaps and votes preview the post they refer to.
     val groupMessageId = if (item.type == NotificationType.REPLY) {
@@ -2333,18 +2422,21 @@ private fun NotificationTypeIcon(item: FlatNotificationItem, showSats: Boolean =
     }
 }
 
-private fun actionText(item: FlatNotificationItem): String = when (item.type) {
-    NotificationType.REACTION -> "reacted"
-    NotificationType.ZAP -> "zapped"
-    NotificationType.REPOST -> "reposted"
-    NotificationType.REPLY -> "replied"
-    NotificationType.QUOTE -> "quoted"
-    NotificationType.MENTION -> "mentioned you"
-    NotificationType.VOTE -> "voted"
-    NotificationType.DM -> "messaged you"
-    NotificationType.DM_REACTION -> "reacted to your message"
-    NotificationType.DM_ZAP -> "zapped your message"
-    NotificationType.PROFILE_ZAP -> "zapped your profile"
+private fun actionText(item: FlatNotificationItem): String = when {
+    item.forumTopicId != null && item.type == NotificationType.MENTION -> "mentioned you in forum"
+    item.forumTopicId != null && item.type == NotificationType.REPLY -> "replied in forum"
+    item.type == NotificationType.REACTION -> "reacted"
+    item.type == NotificationType.ZAP -> "zapped"
+    item.type == NotificationType.REPOST -> "reposted"
+    item.type == NotificationType.REPLY -> "replied"
+    item.type == NotificationType.QUOTE -> "quoted"
+    item.type == NotificationType.MENTION -> "mentioned you"
+    item.type == NotificationType.VOTE -> "voted"
+    item.type == NotificationType.DM -> "messaged you"
+    item.type == NotificationType.DM_REACTION -> "reacted to your message"
+    item.type == NotificationType.DM_ZAP -> "zapped your message"
+    item.type == NotificationType.PROFILE_ZAP -> "zapped your profile"
+    else -> ""
 }
 
 // ── Daily Summary Bar ──────────────────────────────────────────────────
@@ -2374,16 +2466,12 @@ private fun DailySummaryBar(
                 active = isFiltered && NotificationFilter.REACTIONS in enabledTypes,
                 onClick = { onFilterSelect(NotificationFilter.REACTIONS) })
             run {
-                val useZapBolt = com.scroop.app.ui.util.useBoltIcon()
                 val fiatMode = com.scroop.app.ui.util.isFiatMode()
                 val zapActive = isFiltered && NotificationFilter.ZAPS in enabledTypes
                 val zapCtx = LocalContext.current
                 val zapLabel = com.scroop.app.ui.util.AmountFormatter.formatShort(summary.zapSats, zapCtx)
                 if (fiatMode) {
                     SummaryStatPainter(painterResource(R.drawable.ic_coin_stack), zapLabel,
-                        active = zapActive, onClick = { onFilterSelect(NotificationFilter.ZAPS) })
-                } else if (useZapBolt) {
-                    SummaryStatPainter(painterResource(R.drawable.ic_bolt), zapLabel,
                         active = zapActive, onClick = { onFilterSelect(NotificationFilter.ZAPS) })
                 } else {
                     SummaryStat(Icons.Outlined.CurrencyBitcoin, zapLabel,

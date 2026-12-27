@@ -22,6 +22,8 @@ import com.scroop.app.repo.LocaleRepository
 import com.scroop.app.ui.component.LocalMediaSettings
 import com.scroop.app.ui.component.MediaSettings
 import com.scroop.app.ui.component.PipController
+import com.scroop.app.ui.theme.GrayscaleEffect
+import com.scroop.app.ui.theme.Themes
 import com.scroop.app.ui.theme.WispTheme
 
 class MainActivity : FragmentActivity() {
@@ -78,6 +80,7 @@ class MainActivity : FragmentActivity() {
             }
 
             WispTheme(isDarkTheme = isDarkTheme, accentColor = accentColor, isLargeText = isLargeText, themeName = themeName) {
+                GrayscaleEffect(enabled = themeName == Themes.GRAYSCALE)
                 CompositionLocalProvider(LocalMediaSettings provides effectiveMediaSettings) {
                     WispNavHost(
                         deepLinkUri = deepLinkUri.value,

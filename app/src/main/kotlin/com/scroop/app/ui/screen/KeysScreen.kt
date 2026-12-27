@@ -1,15 +1,6 @@
 package com.scroop.app.ui.screen
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.ContextWrapper
-import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.os.PersistableBundle
 import android.widget.Toast
-import androidx.biometric.BiometricManager
-import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -20,7 +11,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.QrCode
 import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -44,24 +37,16 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
-import androidx.fragment.app.FragmentActivity
 import com.scroop.app.R
 import com.scroop.app.nostr.Nip19
 import com.scroop.app.nostr.hexToByteArray
 import com.scroop.app.repo.KeyRepository
 import com.scroop.app.repo.SigningMode
-
-private const val NSEC_CLIPBOARD_CLEAR_MS = 60_000L
-
-private fun android.content.Context.findFragmentActivity(): FragmentActivity? {
-    var ctx = this
-    while (ctx is ContextWrapper) {
-        if (ctx is FragmentActivity) return ctx
-        ctx = ctx.baseContext
-    }
-    return null
-}
+import com.scroop.app.ui.component.EncryptedKeyExportSection
+import com.scroop.app.ui.component.KeyQrDialog
+import com.scroop.app.ui.component.SecureScreenEffect
+import com.scroop.app.ui.component.authenticateForKeyAccess
+import com.scroop.app.ui.component.copyKeyToClipboard
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,6 +61,7 @@ fun KeysScreen(
             ?: keypair?.let { Nip19.npubEncode(it.pubkey) }
     }
     var nsec by remember { mutableStateOf<String?>(null) }
+    var showNsecQr by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
 
@@ -85,6 +71,18 @@ fun KeysScreen(
     // Clear nsec from memory when the composable leaves composition
     DisposableEffect(Unit) {
         onDispose { nsec = null }
+    }
+
+    SecureScreenEffect(enabled = nsec != null)
+
+    nsec?.takeIf { showNsecQr }?.let { key ->
+        KeyQrDialog(
+            key = key,
+            title = stringResource(R.string.nsec_qr_title),
+            warning = stringResource(R.string.nsec_qr_warning),
+            contentDescription = stringResource(R.string.cd_nsec_qr_code),
+            onDismiss = { showNsecQr = false }
+        )
     }
 
     Scaffold(
@@ -202,37 +200,16 @@ fun KeysScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
+                                IconButton(onClick = { showNsecQr = true }) {
+                                    Icon(
+                                        Icons.Outlined.QrCode,
+                                        contentDescription = stringResource(R.string.cd_show_qr_code),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                                 IconButton(onClick = {
-                                    nsec?.let { key ->
-                                        val clip = ClipData.newPlainText("", key)
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                            clip.description.extras = PersistableBundle().apply {
-                                                putBoolean("android.content.extra.IS_SENSITIVE", true)
-                                            }
-                                        }
-                                        val cm = context.getSystemService(ClipboardManager::class.java)
-                                        cm.setPrimaryClip(clip)
-                                        Toast.makeText(context, context.getString(R.string.settings_private_key_copied_autoclear), Toast.LENGTH_SHORT).show()
-                                        // Auto-clear so the key doesn't sit on the clipboard
-                                        // indefinitely. Only clears if the clipboard still holds
-                                        // this key, leaving any newer copy alone. On Android 10+
-                                        // clipboard access requires focus, so if the app is in
-                                        // the background at that point the clear is skipped.
-                                        Handler(Looper.getMainLooper()).postDelayed({
-                                            val current = try {
-                                                cm.primaryClip?.takeIf { it.itemCount > 0 }
-                                                    ?.getItemAt(0)?.text?.toString()
-                                            } catch (_: SecurityException) {
-                                                null
-                                            }
-                                            if (current == key) {
-                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                                    cm.clearPrimaryClip()
-                                                } else {
-                                                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
-                                                }
-                                            }
-                                        }, NSEC_CLIPBOARD_CLEAR_MS)
+                                    nsec?.let {
+                                        copyKeyToClipboard(context, it, context.getString(R.string.settings_private_key_copied_autoclear))
                                     }
                                 }) {
                                     Icon(
@@ -241,45 +218,21 @@ fun KeysScreen(
                                         tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
+                                IconButton(onClick = { nsec = null }) {
+                                    Icon(
+                                        Icons.Outlined.VisibilityOff,
+                                        contentDescription = stringResource(R.string.btn_hide_private_key),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                             }
                         }
                     } else {
                         Button(
                             onClick = {
-                                val activity = context.findFragmentActivity()
-                                    ?: return@Button
-
-                                val biometricManager = BiometricManager.from(context)
-                                val canAuth = biometricManager.canAuthenticate(
-                                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                                )
-                                if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+                                authenticateForKeyAccess(context, revealPrivateKeyTitle, revealPrivateKeyDescription) {
                                     keypair?.let { nsec = Nip19.nsecEncode(it.privkey) }
-                                    return@Button
                                 }
-
-                                val executor = ContextCompat.getMainExecutor(context)
-                                val callback = object : BiometricPrompt.AuthenticationCallback() {
-                                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                                        keypair?.let { nsec = Nip19.nsecEncode(it.privkey) }
-                                    }
-
-                                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                                        if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
-                                            errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON
-                                        ) {
-                                            Toast.makeText(context, context.getString(R.string.settings_auth_failed, errString), Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                }
-
-                                val promptInfo = BiometricPrompt.PromptInfo.Builder()
-                                    .setTitle(revealPrivateKeyTitle)
-                                    .setDescription(revealPrivateKeyDescription)
-                                    .setAllowedAuthenticators(BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-                                    .build()
-
-                                BiometricPrompt(activity, executor, callback).authenticate(promptInfo)
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -288,6 +241,9 @@ fun KeysScreen(
                             Text(stringResource(R.string.btn_reveal_private_key))
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    EncryptedKeyExportSection(keypair = keypair, npub = npub)
 
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
