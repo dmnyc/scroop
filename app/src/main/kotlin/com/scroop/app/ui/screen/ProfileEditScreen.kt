@@ -46,6 +46,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -71,9 +73,8 @@ fun ProfileEditScreen(
     viewModel: ProfileViewModel,
     relayPool: RelayPool,
     onBack: () -> Unit,
-    signer: com.scroop.app.nostr.NostrSigner? = null,
-    scrupleRepo: com.scroop.app.repo.scruple.ScrupleRepository? = null,
-    eventRepo: com.scroop.app.repo.EventRepository? = null
+    eventRepo: com.scroop.app.repo.EventRepository,
+    signer: com.scroop.app.nostr.NostrSigner? = null
 ) {
     val name by viewModel.name.collectAsState()
     val about by viewModel.about.collectAsState()
@@ -88,6 +89,8 @@ fun ProfileEditScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var advancedExpanded by remember { mutableStateOf(false) }
+    val currentOnBack by rememberUpdatedState(onBack)
+    LaunchedEffect(viewModel) { viewModel.saved.collect { currentOnBack() } }
 
     @Composable
     fun Modifier.scrollOnFocus(): Modifier {
@@ -357,7 +360,7 @@ fun ProfileEditScreen(
 
             Button(
                 onClick = {
-                    if (viewModel.publishProfile(relayPool, signer = signer, scrupleRepo = scrupleRepo, eventRepo = eventRepo)) onBack()
+                    viewModel.publishProfile(relayPool, eventRepo, signer)
                 },
                 enabled = !publishing,
                 modifier = Modifier.fillMaxWidth()

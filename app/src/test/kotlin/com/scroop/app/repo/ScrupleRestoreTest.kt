@@ -7,7 +7,9 @@ import com.scroop.app.repo.scruple.ScrupleTx
 import com.scroop.app.repo.scruple.ScrupleTxKind
 import com.scroop.app.repo.scruple.buildRestoredMintTransactions
 import com.scroop.app.repo.scruple.buildRestoredTipTransactions
+import com.scroop.app.repo.scruple.TipRestoreProgress
 import com.scroop.app.repo.scruple.formatRestoreSummaryMessage
+import com.scroop.app.repo.scruple.formatTipRestoreProgress
 import com.scroop.app.repo.scruple.mergeRestoredTransactions
 import com.scroop.app.repo.scruple.normalizeFederationUrl
 import com.scroop.app.repo.scruple.normalizeMnemonicPhrase
@@ -170,6 +172,25 @@ class ScrupleRestoreTest {
         assertEquals(bobNostrPk, withSent[1].counterpartyPubkey)
         assertEquals("tip-tx:${tipTxMine.eventId}", withSent[1].id)
 
+        // Received tips show what arrived after the mint's fee; sent tips show what was sent.
+        fun amountsWithFee(fee: Long) = buildRestoredTipTransactions(
+            tips = listOf(tipRxMine, tipTxMine),
+            myNostrPubkey = myNostrPk,
+            restoredSqisignPkHex = mySqisignPk,
+            joinedFedIds = setOf(fedA),
+            includeSentTips = true,
+            inspectToken = { tokenMap[it] },
+            contextVerifier = { _, _, _ -> true },
+            blake3Fn = { "0".repeat(64) },
+            swapFeeGrains = { if (it == fedA) fee else 0L },
+        ).map { it.amountGrains }
+        assertEquals(listOf(499L, 250L), amountsWithFee(1L))
+        assertEquals(listOf(500L, 250L), amountsWithFee(0L))
+        // A fee that can't be right leaves the amount as sent.
+        assertEquals(listOf(500L, 250L), amountsWithFee(500L))
+        assertEquals(listOf(500L, 250L), amountsWithFee(501L))
+        assertEquals(listOf(500L, 250L), amountsWithFee(-1L))
+
         // When restoring an unrelated wallet seed (includeSentTips = false), outgoing tips are excluded.
         val withoutSent = buildRestoredTipTransactions(
             tips = listOf(tipRxMine, tipTxMine),
@@ -303,6 +324,82 @@ class ScrupleRestoreTest {
         )
         assertEquals(0, addedAgain)
         assertEquals(merged, mergedAgain)
+    }
+
+    private fun note(leaf: Int, grains: Long, fed: String = fedA) = ScrupleTx(
+        id = "restored-note:$fed:0:$leaf", kind = ScrupleTxKind.RESTORED, amountGrains = grains,
+        timestampSec = 0L, federationId = fed,
+    )
+
+    private fun tip(id: String, grains: Long, sec: Long = 1_700_000_000L) = ScrupleTx(
+        id = "tip-rx:$id", kind = ScrupleTxKind.TIP_RECEIVED, amountGrains = grains,
+        timestampSec = sec, federationId = fedA, counterpartyPubkey = aliceNostrPk,
+    )
+
+    @Test
+    fun `a restored note is hidden once per matching tip`() {
+        val notes = listOf(note(3, 9_999), note(2, 9_999), note(1, 9_999, fedB), note(0, 40))
+        val scanned = mergeRestoredTransactions(emptyList(), notes).first
+        val one = mergeRestoredTransactions(scanned, listOf(tip("a", 9_999)))
+        assertEquals(1, one.second)
+        assertEquals(listOf("tip-rx:a", notes[1].id, notes[2].id, notes[3].id), one.first.map { it.id })
+
+        // Merging the same tip or notes again must neither hide the second note nor bring back the first.
+        assertEquals(one.first to 0, mergeRestoredTransactions(one.first, listOf(tip("a", 9_999))))
+        assertEquals(one.first to 0, mergeRestoredTransactions(one.first, notes))
+
+        val two = mergeRestoredTransactions(one.first, listOf(tip("b", 9_999, 1_700_009_000L))).first
+        assertEquals(listOf("tip-rx:b", "tip-rx:a", notes[2].id, notes[3].id), two.map { it.id })
+    }
+
+    @Test
+    fun `restoring again corrects amounts and duplicates saved before`() {
+        val fee = { _: String -> 1L }
+        val saved = listOf(tip("a", 10_000), tip("live", 5_000), note(1, 9_999))
+        val (fixed, added) = mergeRestoredTransactions(saved, listOf(tip("a", 9_999)), swapFeeGrains = fee)
+        assertEquals(0, added)
+        assertEquals(listOf("tip-rx:a" to 9_999L, "tip-rx:live" to 5_000L), fixed.map { it.id to it.amountGrains })
+        assertEquals(fixed to 0, mergeRestoredTransactions(fixed, listOf(tip("a", 9_999)), swapFeeGrains = fee))
+    }
+
+    @Test
+    fun `a rescan does not list a deposit or live tip again`() {
+        val deposit = ScrupleTx(
+            id = "d", kind = ScrupleTxKind.DEPOSIT, amountGrains = 700, timestampSec = 1_700_000_500L, federationId = fedA
+        )
+        val (merged, added) = mergeRestoredTransactions(
+            listOf(deposit, tip("a", 499)), listOf(note(2, 700), note(1, 499), note(0, 12))
+        )
+        assertEquals(1, added)
+        assertEquals(listOf("d", "tip-rx:a", note(0, 12).id), merged.map { it.id })
+    }
+
+    @Test
+    fun `merging a tip leaves notes alone that other entries may not have come from`() {
+        val log = listOf(tip("live", 9_999), note(1, 9_999))
+        assertEquals(3, mergeRestoredTransactions(log, listOf(tip("b", 80, 1_600_000_000L))).first.size)
+    }
+
+    @Test
+    fun `tip progress says what is happening`() {
+        assertEquals(
+            "Updating your tip settings on your relays…",
+            formatTipRestoreProgress(TipRestoreProgress(publishingTipSettings = true)),
+        )
+        assertEquals("Looking for past tips on your relays…", formatTipRestoreProgress(TipRestoreProgress()))
+        assertEquals("Checking past tips with the mint: 3 of 10", formatTipRestoreProgress(TipRestoreProgress(3, 10)))
+    }
+
+    @Test
+    fun `tips added to history one at a time match adding them together`() {
+        fun tx(id: String, sec: Long) = ScrupleTx(
+            id = id, kind = ScrupleTxKind.TIP_RECEIVED, amountGrains = sec, timestampSec = sec, counterpartyPubkey = "a"
+        )
+        val tips = listOf(tx("b", 2_000), tx("c", 9_000), tx("a", 5_000))
+        val together = mergeRestoredTransactions(emptyList(), tips).first
+        val oneByOne = tips.fold(emptyList<ScrupleTx>()) { log, tip -> mergeRestoredTransactions(log, listOf(tip)).first }
+        assertEquals(listOf("c", "a", "b"), together.map { it.id })
+        assertEquals(together, oneByOne)
     }
 
     @Test

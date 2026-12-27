@@ -1328,9 +1328,8 @@ fun WispNavHost(
                 viewModel = profileViewModel,
                 relayPool = feedViewModel.relayPool,
                 onBack = { navController.popBackStack() },
-                signer = activeSigner,
-                scrupleRepo = feedViewModel.scrupleRepo,
-                eventRepo = feedViewModel.eventRepo
+                eventRepo = feedViewModel.eventRepo,
+                signer = activeSigner
             )
         }
 

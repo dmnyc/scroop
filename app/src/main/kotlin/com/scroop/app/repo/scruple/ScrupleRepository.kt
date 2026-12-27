@@ -147,6 +147,12 @@ class ScrupleRepository(
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
+    private val closing = WalletClosing()
+
+    private val _walletExists = MutableStateFlow(false)
+    /** Observable [hasWallet]. False as soon as a delete is requested. */
+    val walletExists: StateFlow<Boolean> = _walletExists.asStateFlow()
+
     private val _snapshot = MutableStateFlow<WalletSnapshot?>(null)
     /** Live wallet snapshot (balances, federations, pending ops), or null while closed. */
     val snapshot: StateFlow<WalletSnapshot?> = _snapshot.asStateFlow()
@@ -190,6 +196,7 @@ class ScrupleRepository(
 
     init {
         history.reload(pubkeyHex)
+        updateWalletExists()
     }
 
     /** This wallet's SQIsign Round-3 L1 public key (166 hex chars) — advertised via `kind:10022`. */
@@ -229,12 +236,21 @@ class ScrupleRepository(
         if (_isConnected.value) return
         prefsName = pubkeyHex?.let { PREFS_BASE + it } ?: PREFS_BASE
         history.reload(pubkeyHex)
+        updateWalletExists()
     }
 
-    /** True when a wallet directory (or an interrupted restore backup) exists for the current account. */
+    /**
+     * True when a wallet directory (or an interrupted restore backup) exists for the current account,
+     * unless it is waiting to be deleted.
+     */
     fun hasWallet(): Boolean {
+        if (closing.isDeleting) return false
         val wName = walletName()
         return ScrupleAndroidWallet.exists(context, wName) || restoreBackupDir(wName).exists()
+    }
+
+    private fun updateWalletExists() {
+        _walletExists.value = hasWallet()
     }
 
     /**
@@ -243,6 +259,7 @@ class ScrupleRepository(
      * the wallet was just created (the caller should prompt for backup).
      */
     suspend fun openOrCreate(): String? = withWalletLock {
+        checkNotClosing()
         wallet?.let { existing ->
             attach(existing)
             return@withWalletLock null
@@ -284,6 +301,7 @@ class ScrupleRepository(
         federationUrls: List<String> = listOf(DEFAULT_FEDERATION_URL),
         onProgress: (String) -> Unit = {},
     ): ScrupleRestoreReport = withWalletLock {
+        checkNotClosing()
         val words = normalizeMnemonicWords(mnemonic)
         if (words.size != 24) {
             throw IllegalArgumentException("Recovery phrase must be 24 words (entered ${words.size}).")
@@ -322,7 +340,7 @@ class ScrupleRepository(
         val isSameWallet = existingMnemonic != null && normalizeMnemonicPhrase(existingMnemonic) == normalized
 
         if (isSameWallet) {
-            onProgress("Opening existing wallet & scanning mint…")
+            onProgress("Opening your wallet…")
             val openedHere = wallet == null
             val w = wallet ?: ScrupleAndroidWallet.open(context, NETWORK, wName, autoRecover = false)
             try {
@@ -334,7 +352,7 @@ class ScrupleRepository(
                 // Scan all target URLs plus any already-joined federations.
                 for (url in fedUrls) {
                     val host = formatFederationHost(url) ?: url
-                    onProgress("Scanning $host…")
+                    onProgress("Restoring your balance from $host…")
                     try {
                         val info = w.joinFederation(url)
                         if (scannedFedIds.add(info.federationId.lowercase())) {
@@ -350,7 +368,7 @@ class ScrupleRepository(
                     val fedLower = fed.federationId.lowercase()
                     if (scannedFedIds.add(fedLower)) {
                         val host = formatFederationHost(fed.guardianUrls.firstOrNull()) ?: fed.federationId.take(12)
-                        onProgress("Scanning $host…")
+                        onProgress("Restoring your balance from $host…")
                         try {
                             summaries.add(w.restoreFederation(fed.federationId))
                         } catch (e: Exception) {
@@ -422,7 +440,7 @@ class ScrupleRepository(
         try {
             for (url in fedUrls) {
                 val host = formatFederationHost(url) ?: url
-                onProgress("Scanning $host…")
+                onProgress("Restoring your balance from $host…")
                 val current = restoredWallet
                 if (current == null) {
                     try {
@@ -872,7 +890,7 @@ class ScrupleRepository(
     }
 
     /** Delete the wallet directory, any staged restore backup, and prefs. */
-    fun deleteWallet() {
+    private fun deleteWallet() {
         disconnect()
         val wName = walletName()
         val dir = ScrupleAndroidWallet.walletDir(context, wName)
@@ -888,13 +906,34 @@ class ScrupleRepository(
         val current = wallet
         disconnect()
         runCatching { current?.close() }
+        updateWalletExists()
     }
 
-    /** Delete wallet serialized with [operationGate] so an in-flight restore cannot recreate files. */
-    suspend fun deleteWalletLocked() = withWalletLock {
-        val current = wallet
-        deleteWallet()
-        runCatching { current?.close() }
+    /**
+     * Stops new use of the wallet right away, before whatever is using it has finished. Nothing can be
+     * received into it from here on. Must be followed by [finishClosing] with the same [delete].
+     */
+    fun beginClosing(delete: Boolean) {
+        closing.begin(delete)
+        _isConnected.value = false
+        updateWalletExists()
+    }
+
+    /**
+     * Closes the wallet, and erases it if [delete], once no other operation is using it.
+     * Serialized with [operationGate] so an in-flight restore cannot re-attach it or recreate files.
+     */
+    suspend fun finishClosing(delete: Boolean) {
+        try {
+            withWalletLock {
+                val current = wallet
+                if (delete) deleteWallet() else disconnect()
+                runCatching { current?.close() }
+            }
+        } finally {
+            closing.finish(delete)
+            updateWalletExists()
+        }
     }
 
     fun isSeedBackupAcknowledged(): Boolean = prefs.getBoolean("seed_backup_acked", false)
@@ -930,8 +969,14 @@ class ScrupleRepository(
     private suspend inline fun <T> withWalletLock(crossinline block: suspend () -> T): T =
         operationGate.run { block() }
 
-    private fun requireWallet(): ScrupleWallet =
-        wallet ?: throw IllegalStateException("Scruple wallet is not open")
+    private fun requireWallet(): ScrupleWallet {
+        checkNotClosing()
+        return wallet ?: throw IllegalStateException("Scruple wallet is not open")
+    }
+
+    private fun checkNotClosing() {
+        check(!closing.isClosing) { "Scruple wallet is closing" }
+    }
 
     private fun notifyPendingWorkChanged() {
         pendingMonitor.notifyWorkChanged()
@@ -1026,7 +1071,9 @@ class ScrupleRepository(
         if (wallet === w && _isConnected.value) return
         wallet = w
         _snapshot.value = w.state.value
-        _isConnected.value = true
+        // A wallet that finishes opening after it was asked to close stays unavailable.
+        _isConnected.value = !closing.isClosing
+        updateWalletExists()
         _lastError.value = null
         // Mirror the SDK's reactive snapshot into our nullable flow.
         snapshotJob?.cancel()

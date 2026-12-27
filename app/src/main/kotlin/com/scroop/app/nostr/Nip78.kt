@@ -116,13 +116,20 @@ object Nip78 {
         return createDeleteEventForDTag(signer, dTag)
     }
 
-    /** Create a tombstone for a specific d-tag value. */
-    suspend fun createDeleteEventForDTag(signer: NostrSigner, dTag: String): NostrEvent {
+    /**
+     * `created_at` for a new version of an addressable event. Relays keep the newest, so it has to
+     * beat [newerThan] even when that was published this second or by a device with a fast clock.
+     */
+    internal fun nextCreatedAt(newerThan: Long?, now: Long = System.currentTimeMillis() / 1000): Long =
+        if (newerThan == null) now else maxOf(now, newerThan + 1)
+
+    /** Create a tombstone for a specific d-tag value, dated after the [newerThan] version of it. */
+    suspend fun createDeleteEventForDTag(signer: NostrSigner, dTag: String, newerThan: Long? = null): NostrEvent {
         val tags = listOf(
             listOf("d", dTag),
             listOf("deleted", "true")
         )
-        return signer.signEvent(kind = KIND, content = "", tags = tags)
+        return signer.signEvent(kind = KIND, content = "", tags = tags, createdAt = nextCreatedAt(newerThan))
     }
 
     /** Extract the d-tag value from an event, or null. */
@@ -136,6 +143,7 @@ object Nip78 {
     // so neither wallet's search, restore, or delete can pick up the other's.
 
     private const val SCRUPLE_D_TAG_PREFIX = "scruple-wallet-backup"
+    private val WALLET_ID_REGEX = Regex("[0-9a-f]{16}")
 
     fun buildScrupleBackupDTag(mnemonic: String): String =
         "$SCRUPLE_D_TAG_PREFIX:${computeWalletId(mnemonic)}"
@@ -145,9 +153,14 @@ object Nip78 {
         extractDTag(event)
             ?.takeIf { it.startsWith("$SCRUPLE_D_TAG_PREFIX:") }
             ?.removePrefix("$SCRUPLE_D_TAG_PREFIX:")
+            ?.takeIf(WALLET_ID_REGEX::matches)
 
-    /** Build + sign a kind-30078 event carrying the encrypted Scruple phrase. */
-    suspend fun createScrupleBackupEvent(signer: NostrSigner, mnemonic: String): NostrEvent {
+    /** Build + sign a kind-30078 event carrying the encrypted Scruple phrase, dated after [newerThan]. */
+    suspend fun createScrupleBackupEvent(
+        signer: NostrSigner,
+        mnemonic: String,
+        newerThan: Long? = null
+    ): NostrEvent {
         val normalized = normalizeMnemonic(mnemonic)
         val encrypted = signer.nip44Encrypt(normalized, signer.pubkeyHex)
         val tags = listOf(
@@ -155,12 +168,13 @@ object Nip78 {
             listOf("client", "Scroop"),
             listOf("encryption", "nip44")
         )
-        return signer.signEvent(kind = KIND, content = encrypted, tags = tags)
+        return signer.signEvent(kind = KIND, content = encrypted, tags = tags, createdAt = nextCreatedAt(newerThan))
     }
 
     /**
      * Decrypt a Scruple backup. Returns null unless it holds 24 words that
-     * match the wallet ID the event was published under.
+     * match the wallet ID the event was published under. Throws if the user turned the signer's
+     * prompt down, so that they aren't asked again for every other backup.
      */
     suspend fun decryptScrupleBackup(signer: NostrSigner, event: NostrEvent): String? {
         val walletId = extractScrupleWalletId(event) ?: return null
@@ -169,6 +183,10 @@ object Nip78 {
             val mnemonic = normalizeMnemonic(signer.nip44Decrypt(event.content, event.pubkey))
             mnemonic.takeIf { it.split(" ").size == 24 && computeWalletId(it) == walletId }
         } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: SignerCancelledException) {
+            throw e
+        } catch (e: SignerRejectedException) {
             throw e
         } catch (_: Exception) {
             null

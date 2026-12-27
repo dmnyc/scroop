@@ -62,6 +62,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import kotlin.coroutines.CoroutineContext
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 
 /**
  * Orchestrates startup sequencing (cold/warm paths), self-data fetching,
@@ -286,11 +288,15 @@ class StartupCoordinator(
         val anonName = keyRepo.getAnonSessionName()
         if (anonName != null) {
             val s = getSigner()
-            if (s != null) {
+            // Never under the account's own key, whose profile this would replace.
+            if (s != null && s.pubkeyHex == keyRepo.getAnonSessionPubkey()) {
                 scope.launch {
                     delay(2_000) // let relay connections settle
                     try {
-                        val jsonContent = """{"name":"$anonName","display_name":"$anonName"}"""
+                        val jsonContent = buildJsonObject {
+                            put("name", JsonPrimitive(anonName))
+                            put("display_name", JsonPrimitive(anonName))
+                        }.toString()
                         val event = s.signEvent(kind = 0, content = jsonContent)
                         val msg = ClientMessage.event(event)
                         relayPool.sendToWriteRelays(msg)

@@ -184,6 +184,7 @@ internal fun buildRestoredTipTransactions(
     inspectToken: (String) -> TokenInfo?,
     contextVerifier: ((token: String, contextHashHex: String, saltHex: String) -> Boolean)? = ScrupleToken::verifyContext,
     blake3Fn: (ByteArray) -> String = ScrupleToken::blake3Hex,
+    swapFeeGrains: (federationId: String) -> Long = { 0L },
 ): List<ScrupleTx> {
     val myPubLower = myNostrPubkey.lowercase()
     val fedSet = joinedFedIds.map { it.lowercase() }.toSet()
@@ -209,11 +210,15 @@ internal fun buildRestoredTipTransactions(
             ) ?: continue
             val txId = "tip-rx:$eventIdLower"
             if (!seenIds.add(txId)) continue
+            // The mint keeps a fee when a tip is claimed, so less arrived than was sent. The fee
+            // charged at the time isn't recorded anywhere; the current one is the best estimate.
+            val sent = valid.totalAmount.value
+            val received = (sent - swapFeeGrains(fedLower).coerceAtLeast(0L)).takeIf { it > 0L } ?: sent
             out.add(
                 ScrupleTx(
                     id = txId,
                     kind = ScrupleTxKind.TIP_RECEIVED,
-                    amountGrains = valid.totalAmount.value,
+                    amountGrains = received,
                     memo = tip.message.trim(),
                     timestampSec = tip.createdAt,
                     federationId = fedLower,
@@ -253,15 +258,27 @@ internal fun buildRestoredTipTransactions(
  *   matching local entry with the same kind, amount, counterparty, and timestamp within 120s.
  * - Orders dated transactions (`timestampSec > 0`) newest-first ahead of undated recovered mint
  *   notes (`timestampSec == 0`), preserving relative order within ties.
+ * - Received tips saved by an earlier restore with the amount sent are corrected to the amount
+ *   that arrived, using [swapFeeGrains].
+ * - Lists money once: see [hideNotesAlreadyListed].
  */
 internal fun mergeRestoredTransactions(
     existing: List<ScrupleTx>,
     restored: List<ScrupleTx>,
     maxEntries: Int = ScrupleTxHistory.MAX_ENTRIES,
+    swapFeeGrains: (federationId: String) -> Long = { 0L },
 ): Pair<List<ScrupleTx>, Int> {
     if (restored.isEmpty()) return existing.take(maxEntries) to 0
 
     val existingIds = existing.mapTo(HashSet()) { it.id }
+    existing.mapNotNullTo(existingIds) { it.restoredNoteId }
+    val restoredById = restored.associateBy { it.id }
+    val corrected = existing.map { prev ->
+        val rebuilt = restoredById[prev.id]
+        if (rebuilt != null && prev.kind == ScrupleTxKind.TIP_RECEIVED && rebuilt.federationId != null &&
+            prev.amountGrains == rebuilt.amountGrains + swapFeeGrains(rebuilt.federationId).coerceAtLeast(0L)
+        ) prev.copy(amountGrains = rebuilt.amountGrains) else prev
+    }
     val added = ArrayList<ScrupleTx>()
 
     for (candidate in restored) {
@@ -282,16 +299,69 @@ internal fun mergeRestoredTransactions(
         added.add(candidate)
     }
 
-    if (added.isEmpty()) return existing.take(maxEntries) to 0
+    // A scan lists every note in the wallet, so any entry may account for one. Tips merged on their
+    // own may only claim notes for themselves: others could have arrived after the scan.
+    val isNoteScan = restored.any { it.kind == ScrupleTxKind.RESTORED }
+    val combined = hideNotesAlreadyListed(corrected + added) { isNoteScan || it.id in restoredById }
+    val combinedIds = combined.mapTo(HashSet()) { it.id }
+    val addedCount = added.count { it.id in combinedIds }
+    if (combined == existing) return existing.take(maxEntries) to 0
 
-    val combined = existing + added
     val dated = combined
         .filter { it.timestampSec > 0L }
         .sortedByDescending { it.timestampSec }
     val undated = combined.filter { it.timestampSec <= 0L }
     val merged = (dated + undated).take(maxEntries)
-    return merged to added.size
+    return merged to addedCount
 }
+
+/**
+ * Drops each [ScrupleTxKind.RESTORED] note that is already listed as the tip, deposit, or claimed
+ * token it came from, which says more about it.
+ *
+ * Mints don't record where a note came from, so they are matched by mint and amount. Each entry
+ * accounts for one note and remembers it in [ScrupleTx.restoredNoteId], so that a later merge
+ * neither lists the note again nor hides a second one of the same amount.
+ */
+private fun hideNotesAlreadyListed(
+    entries: List<ScrupleTx>,
+    canClaim: (ScrupleTx) -> Boolean,
+): List<ScrupleTx> {
+    fun key(tx: ScrupleTx) = tx.federationId?.lowercase() to tx.amountGrains
+    val notes = entries
+        .filter { it.kind == ScrupleTxKind.RESTORED && it.federationId != null }
+        .groupByTo(HashMap(), ::key)
+    if (notes.isEmpty()) return entries
+
+    val hidden = HashSet<String>()
+    val claimed = entries.map { tx ->
+        if (!tx.kind.incoming || tx.kind == ScrupleTxKind.RESTORED || tx.restoredNoteId != null || !canClaim(tx)) {
+            return@map tx
+        }
+        val note = notes[key(tx)]?.removeFirstOrNull() ?: return@map tx
+        hidden.add(note.id)
+        tx.copy(restoredNoteId = note.id)
+    }
+    return claimed.filterNot { it.id in hidden }
+}
+
+/**
+ * Progress of the last part of a restore, which runs after the wallet is ready to use: asking the
+ * mint about each past tip. [total] is 0 while relays are still being searched. Before that,
+ * [publishingTipSettings] is set while the restored wallet's key is being advertised.
+ */
+data class TipRestoreProgress(
+    val checked: Int = 0,
+    val total: Int = 0,
+    val publishingTipSettings: Boolean = false,
+)
+
+internal fun formatTipRestoreProgress(progress: TipRestoreProgress): String =
+    when {
+        progress.publishingTipSettings -> "Updating your tip settings on your relays…"
+        progress.total == 0 -> "Looking for past tips on your relays…"
+        else -> "Checking past tips with the mint: ${progress.checked} of ${progress.total}"
+    }
 
 /** Human-readable summary line for the post-restore banner on the Scruple home screen. */
 internal fun formatRestoreSummaryMessage(report: ScrupleRestoreReport): String {
