@@ -105,6 +105,13 @@ sealed class RestoreFromRelayStatus {
 
 data class RelayBackupInfo(val relayUrl: String, val hasBackup: Boolean)
 
+/**
+ * Relays worth listing for a backup: the user's write relays, where it gets published, plus any
+ * other relay found [holding] a copy. The rest of the pool is only there for reading follows.
+ */
+internal fun relayBackupInfo(writeRelays: List<String>, holding: Set<String>): List<RelayBackupInfo> =
+    (writeRelays + holding).distinct().map { RelayBackupInfo(it, it in holding) }
+
 sealed class DeleteBackupStatus {
     object Idle : DeleteBackupStatus()
     object InProgress : DeleteBackupStatus()
@@ -1042,6 +1049,267 @@ class WalletViewModel(
         connectSparkWallet()
     }
 
+    // --- Scruple Relay Backup / Restore ---
+    //
+    // Opt-in counterpart to the Spark relay backup. Nothing is published until the user
+    // asks for it, and it keeps its own state so the two wallets never show each other's.
+
+    private val _scrupleRelayBackupStatus = MutableStateFlow<BackupStatus>(BackupStatus.None)
+    val scrupleRelayBackupStatus: StateFlow<BackupStatus> = _scrupleRelayBackupStatus
+
+    private val _scrupleRelayRestoreStatus = MutableStateFlow<RestoreFromRelayStatus>(RestoreFromRelayStatus.Idle)
+    val scrupleRelayRestoreStatus: StateFlow<RestoreFromRelayStatus> = _scrupleRelayRestoreStatus
+
+    private val _scrupleRelayDeleteStatus = MutableStateFlow<DeleteBackupStatus>(DeleteBackupStatus.Idle)
+    val scrupleRelayDeleteStatus: StateFlow<DeleteBackupStatus> = _scrupleRelayDeleteStatus
+
+    /** Write relays plus any other relay holding this wallet's backup, or null until a check has completed. */
+    private val _scrupleRelayBackupInfo = MutableStateFlow<List<RelayBackupInfo>?>(null)
+    val scrupleRelayBackupInfo: StateFlow<List<RelayBackupInfo>?> = _scrupleRelayBackupInfo
+
+    private val _scrupleRelayCheckLoading = MutableStateFlow(false)
+    val scrupleRelayCheckLoading: StateFlow<Boolean> = _scrupleRelayCheckLoading
+
+    /** The backup or delete being published. Only one runs at a time. */
+    private var scrupleRelayJob: Job? = null
+    private var scrupleRelaySearchJob: Job? = null
+    private var scrupleRelayCheckJob: Job? = null
+
+    private val scrupleRelayPublishing: Boolean
+        get() = _scrupleRelayBackupStatus.value is BackupStatus.InProgress ||
+            _scrupleRelayDeleteStatus.value is DeleteBackupStatus.InProgress
+
+    /** Newest `created_at` seen per backup `d` tag, deletes included, so that the next version can beat it. */
+    private val scrupleRelayNewest = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun noteScrupleRelayVersion(event: NostrEvent) {
+        val dTag = Nip78.extractDTag(event) ?: return
+        scrupleRelayNewest.merge(dTag, event.created_at) { a, b -> maxOf(a, b) }
+    }
+
+    private class OwnAppData(val events: List<RelayEvent>, val eoseCount: Int)
+
+    /** Collect this account's kind 30078 events matching [filter] from all connected relays. */
+    private suspend fun fetchOwnAppData(subId: String, filter: Filter): OwnAppData = coroutineScope {
+        val events = java.util.concurrent.ConcurrentLinkedQueue<RelayEvent>()
+        val eoseCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val author = filter.authors?.singleOrNull()
+        val eventJob = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            relayPool.relayEvents.collect {
+                if (it.subscriptionId == subId && it.event.pubkey == author) events.add(it)
+            }
+        }
+        val eoseJob = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            relayPool.eoseSignals.collect { if (it == subId) eoseCount.incrementAndGet() }
+        }
+        try {
+            val connected = relayPool.ensureAllRelaysConnected(timeoutMs = 3_000)
+            relayPool.sendToAll(ClientMessage.req(subId, filter))
+            withTimeoutOrNull(8_000) {
+                while (eoseCount.get() < connected) delay(100)
+            }
+            // Events and the end of the answer arrive on separate flows. Let the first catch up.
+            delay(100)
+            events.forEach { noteScrupleRelayVersion(it.event) }
+            OwnAppData(events.toList(), eoseCount.get())
+        } finally {
+            eventJob.cancel()
+            eoseJob.cancel()
+            relayPool.closeOnAllRelays(subId)
+        }
+    }
+
+    /** Encrypt the Scruple recovery phrase to the user's own key and publish it to write relays. */
+    fun backupScrupleToRelay() {
+        val repo = scrupleRepo ?: return
+        val signer = buildSigner() ?: run {
+            _scrupleRelayBackupStatus.value = BackupStatus.Error("No signing key available")
+            return
+        }
+        if (scrupleRelayPublishing) return
+        _scrupleRelayBackupStatus.value = BackupStatus.InProgress
+        scrupleRelayJob = accountScope.launch {
+            try {
+                val mnemonic = repo.mnemonic()
+                // It may be about to find a version that this one has to be newer than.
+                scrupleRelayCheckJob?.join()
+                val newest = scrupleRelayNewest[Nip78.buildScrupleBackupDTag(mnemonic)]
+                val event = withContext(Dispatchers.Default) {
+                    Nip78.createScrupleBackupEvent(signer, mnemonic, newerThan = newest)
+                }
+                noteScrupleRelayVersion(event)
+                // After signing, since connections can drop while a signer app is in front.
+                relayPool.ensureWriteRelaysConnected()
+                // A seed backup only counts once a relay has confirmed storing it.
+                val outcome = relayPool.publishWithConfirmation(event.id) {
+                    relayPool.sendToWriteRelays(ClientMessage.event(event))
+                }
+                if (outcome.confirmed) {
+                    _scrupleRelayBackupStatus.value = BackupStatus.Success
+                    checkScrupleRelayBackup(delayMs = 3_000)
+                } else {
+                    _scrupleRelayBackupStatus.value = BackupStatus.Error("No relay confirmed the backup")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _scrupleRelayBackupStatus.value = BackupStatus.Error(e.message ?: "Backup failed")
+            }
+        }
+    }
+
+    /** Check which relays currently hold a backup of the open Scruple wallet, after [delayMs]. */
+    fun checkScrupleRelayBackup(delayMs: Long = 0) {
+        val repo = scrupleRepo ?: return
+        val pubkey = keyRepo.getPubkeyHex() ?: return
+        scrupleRelayCheckJob?.cancel()
+        _scrupleRelayCheckLoading.value = true
+        scrupleRelayCheckJob = accountScope.launch {
+            try {
+                delay(delayMs)
+                val dTag = Nip78.buildScrupleBackupDTag(repo.mnemonic())
+                val found = fetchOwnAppData(
+                    subId = "relay-status-scruple-${System.currentTimeMillis()}",
+                    filter = Nip78.backupFilter(pubkey, listOf(dTag))
+                )
+                if (found.eoseCount > 0) {
+                    val holding = found.events.groupBy { it.relayUrl }
+                        .filterValues { onRelay -> Nip78.latestScrupleBackups(onRelay.map { it.event }).isNotEmpty() }
+                        .keys
+                    _scrupleRelayBackupInfo.value = relayBackupInfo(relayPool.getWriteRelayUrls(), holding)
+                }
+                _scrupleRelayCheckLoading.value = false
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("WalletBackup", "scruple relay check failed: ${e.message}")
+                _scrupleRelayCheckLoading.value = false
+            }
+        }
+    }
+
+    /** Look for encrypted Scruple backups on the user's relays and decrypt them. */
+    fun searchScrupleRelayBackup() {
+        val signer = buildSigner() ?: run {
+            _scrupleRelayRestoreStatus.value = RestoreFromRelayStatus.Error("No signing key available")
+            return
+        }
+        if (_scrupleRelayRestoreStatus.value is RestoreFromRelayStatus.Searching) return
+        _scrupleRelayRestoreStatus.value = RestoreFromRelayStatus.Searching
+        scrupleRelaySearchJob = accountScope.launch {
+            try {
+                // Relays can't filter by d-tag prefix, so match Scruple backups client-side.
+                val found = fetchOwnAppData(
+                    subId = "wallet-backup-scruple-${System.currentTimeMillis()}",
+                    filter = Nip78.backupFilter(signer.pubkeyHex)
+                )
+                if (found.eoseCount == 0 && found.events.isEmpty()) {
+                    _scrupleRelayRestoreStatus.value =
+                        RestoreFromRelayStatus.Error("No relays responded. Check your connection and try again.")
+                    return@launch
+                }
+                val candidates = Nip78.latestScrupleBackups(found.events.map { it.event })
+                val backups = withContext(Dispatchers.Default) {
+                    candidates.mapNotNull { event ->
+                        Nip78.decryptScrupleBackup(signer, event)?.let {
+                            BackupEntry(it, Nip78.extractScrupleWalletId(event), event.created_at)
+                        }
+                    }
+                }
+                _scrupleRelayRestoreStatus.value = when {
+                    candidates.isEmpty() -> RestoreFromRelayStatus.NotFound
+                    backups.isEmpty() -> RestoreFromRelayStatus.Error("Found a backup but couldn't decrypt it")
+                    backups.size == 1 -> backups.single().let {
+                        RestoreFromRelayStatus.Found(it.mnemonic, it.walletId, it.createdAt)
+                    }
+                    else -> RestoreFromRelayStatus.MultipleFound(backups)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _scrupleRelayRestoreStatus.value = RestoreFromRelayStatus.Error(e.message ?: "Search failed")
+            }
+        }
+    }
+
+    fun selectScrupleRelayBackup(entry: BackupEntry) {
+        _scrupleRelayRestoreStatus.value =
+            RestoreFromRelayStatus.Found(entry.mnemonic, entry.walletId, entry.createdAt)
+    }
+
+    /** Replace this wallet's relay backup with a tombstone. Other wallets' backups are untouched. */
+    fun deleteScrupleRelayBackup() {
+        val repo = scrupleRepo ?: return
+        val signer = buildSigner() ?: run {
+            _scrupleRelayDeleteStatus.value = DeleteBackupStatus.Error("No signing key available")
+            return
+        }
+        if (scrupleRelayPublishing) return
+        _scrupleRelayDeleteStatus.value = DeleteBackupStatus.InProgress
+        scrupleRelayJob = accountScope.launch {
+            try {
+                val dTag = Nip78.buildScrupleBackupDTag(repo.mnemonic())
+                scrupleRelayCheckJob?.join()
+                val newest = scrupleRelayNewest[dTag]
+                val tombstone = withContext(Dispatchers.Default) {
+                    Nip78.createDeleteEventForDTag(signer, dTag, newerThan = newest)
+                }
+                noteScrupleRelayVersion(tombstone)
+                relayPool.ensureWriteRelaysConnected()
+                val writeRelays = relayPool.getWriteRelayUrls().toSet()
+                val otherHolders = _scrupleRelayBackupInfo.value.orEmpty()
+                    .filter { it.hasBackup && it.relayUrl !in writeRelays }
+                    .map { it.relayUrl }
+                val outcome = relayPool.publishWithConfirmation(tombstone.id) {
+                    val message = ClientMessage.event(tombstone)
+                    relayPool.sendToWriteRelays(message) + otherHolders.count {
+                        relayPool.sendToRelayOrEphemeral(it, message, write = true)
+                    }
+                }
+                if (outcome.confirmed) {
+                    _scrupleRelayBackupStatus.value = BackupStatus.None
+                    _scrupleRelayDeleteStatus.value = DeleteBackupStatus.Success
+                    checkScrupleRelayBackup(delayMs = 3_000)
+                } else {
+                    _scrupleRelayDeleteStatus.value = DeleteBackupStatus.Error("No relay confirmed the delete")
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _scrupleRelayDeleteStatus.value = DeleteBackupStatus.Error(e.message ?: "Delete failed")
+            }
+        }
+    }
+
+    fun resetScrupleRelayDeleteStatus() {
+        _scrupleRelayDeleteStatus.value = DeleteBackupStatus.Idle
+    }
+
+    /** Forget how the last backup went, unless one is still being published. */
+    fun clearScrupleRelayBackupResult() {
+        if (_scrupleRelayBackupStatus.value !is BackupStatus.InProgress) {
+            _scrupleRelayBackupStatus.value = BackupStatus.None
+        }
+    }
+
+    /** Stop searching for backups and drop any decrypted phrase held for restore. */
+    fun resetScrupleRelayRestore() {
+        scrupleRelaySearchJob?.cancel()
+        _scrupleRelayRestoreStatus.value = RestoreFromRelayStatus.Idle
+    }
+
+    /** Cancel all relay backup work and forget what it found. */
+    private fun resetScrupleRelayBackupState() {
+        resetScrupleRelayRestore()
+        scrupleRelayJob?.cancel()
+        scrupleRelayCheckJob?.cancel()
+        scrupleRelayNewest.clear()
+        _scrupleRelayBackupStatus.value = BackupStatus.None
+        _scrupleRelayDeleteStatus.value = DeleteBackupStatus.Idle
+        _scrupleRelayBackupInfo.value = null
+        _scrupleRelayCheckLoading.value = false
+    }
+
     // --- Scruple eCash Connection ---
 
     private val _scrupleBackupMnemonic = MutableStateFlow<String?>(null)
@@ -1928,6 +2196,7 @@ class WalletViewModel(
     /** Cancels whatever is using the Scruple wallet and returns the connect and restore jobs to wait for. */
     private fun cancelScrupleJobs(): Pair<Job?, Job?> {
         val pending = scrupleConnectJob to scrupleRestoreJob
+        resetScrupleRelayBackupState()
         scruplePhraseCheckJob?.cancel()
         scruplePhraseCheckJob = null
         scrupleConnectJob = null
