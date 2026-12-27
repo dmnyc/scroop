@@ -65,11 +65,18 @@ data class ForumAppConfig(
     val blossomUrl: String = "https://talk.scruple.money/media",
     val blossomUploadMaxBytes: Long = 100L * 1024L * 1024L,
     val ecash: ForumEcashConfig = ForumEcashConfig(
-        enabled = true,
-        acceptedNetworks = listOf("mainnet", "testnet"),
+        enabled = false,
+        acceptedNetworks = emptyList(),
         mints = emptyList()
     )
-)
+) {
+    val isMainnetEcashEnabled: Boolean
+        get() = ecash.enabled &&
+            ecash.acceptedNetworks.isNotEmpty() &&
+            ecash.acceptedNetworks.all { it.equals("mainnet", ignoreCase = true) } &&
+            ecash.mints.isNotEmpty() &&
+            ecash.mints.all { it.network.equals("mainnet", ignoreCase = true) }
+}
 
 data class ForumInvoice(
     val id: String,
@@ -119,6 +126,74 @@ class ForumApiClient {
     companion object {
         const val DEFAULT_BASE_URL = "https://talk.scruple.money"
         private const val TAG = "ForumApi"
+
+        /**
+         * Canonicalizes a mint URL (`scheme://host[:port][/path]` without trailing slash or
+         * default ports 80/443) for exact mint matching without hostname substring heuristics.
+         */
+        fun normalizeMintUrl(rawUrl: String): String? {
+            val trimmed = rawUrl.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return null
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "https" && scheme != "http") return null
+            val host = uri.host?.lowercase()?.trimEnd('.') ?: return null
+            if (host.isEmpty()) return null
+            val portPart = when {
+                uri.port == -1 -> ""
+                scheme == "https" && uri.port == 443 -> ""
+                scheme == "http" && uri.port == 80 -> ""
+                else -> ":${uri.port}"
+            }
+            val path = uri.rawPath.orEmpty().trimEnd('/')
+            return "$scheme://$host$portPart$path"
+        }
+
+        /**
+         * Validates a decoded SIP-0002 admission token strictly against the server's
+         * configured mainnet mints/federations. Returns `null` when valid, or a user-facing
+         * rejection reason otherwise.
+         */
+        fun validateMainnetAdmissionToken(
+            config: ForumAppConfig,
+            tokenFedId: String,
+            tokenGatewayUrl: String,
+            tokenAmountGrains: Long,
+            hasP2pk: Boolean,
+            hasHtlc: Boolean,
+            walletFedIdByUrl: Map<String, String> = emptyMap()
+        ): String? {
+            if (!config.isMainnetEcashEnabled) {
+                return "Mainnet eCash admission is not enabled on this forum server."
+            }
+            if (hasP2pk || hasHtlc) {
+                return "Locked eCash tokens cannot be used for admission. Paste an unconditional mainnet bearer token."
+            }
+            if (tokenAmountGrains < config.requiredGrains) {
+                return "eCash token carries ${com.scroop.app.repo.scruple.formatGrains(tokenAmountGrains)}, but admission requires at least ${com.scroop.app.repo.scruple.formatGrains(config.requiredGrains)}."
+            }
+            val mainnetMints = config.ecash.mints.filter { it.network.equals("mainnet", ignoreCase = true) }
+            if (mainnetMints.isEmpty()) {
+                return "No trusted mainnet eCash mints are configured on this forum server."
+            }
+            val normalizedTokenFed = tokenFedId.trim().lowercase()
+            val normalizedTokenUrl = normalizeMintUrl(tokenGatewayUrl)
+            val matchesConfiguredMainnetMint = mainnetMints.any { mint ->
+                val mintUrl = normalizeMintUrl(mint.url)
+                val effectiveFedId = mint.federationId?.trim()?.lowercase()
+                    ?.takeIf { it.length == 64 }
+                    ?: mintUrl?.let { walletFedIdByUrl[it]?.lowercase() }
+                if (effectiveFedId != null) {
+                    effectiveFedId == normalizedTokenFed
+                } else {
+                    mintUrl != null && mintUrl == normalizedTokenUrl
+                }
+            }
+            if (!matchesConfiguredMainnetMint) {
+                return "This eCash token is not from a mainnet federation accepted by this forum server."
+            }
+            return null
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -158,6 +233,42 @@ class ForumApiClient {
         }.toString()
         val obj = postJson("$cleanBase/api/pay/ecash", body)
         parseAdmissionStatus(obj)
+    }
+
+    /**
+     * Fetch whitelisted forum member pubkeys via NIP-98 authenticated `GET /api/analytics/forum-summary`.
+     * Returns an empty list gracefully if the server does not expose the endpoint or rejects auth.
+     */
+    suspend fun fetchForumMemberPubkeys(baseUrl: String, signer: NostrSigner): List<String> = withContext(Dispatchers.IO) {
+        val cleanBase = baseUrl.trim().trimEnd('/')
+        val url = "$cleanBase/api/analytics/forum-summary"
+        val authEvent = signer.signEvent(
+            kind = 27235,
+            content = "",
+            tags = listOf(listOf("u", url), listOf("method", "GET"))
+        )
+        val encodedAuth = Base64.encodeToString(
+            authEvent.toJson().toByteArray(Charsets.UTF_8),
+            Base64.NO_WRAP
+        )
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("Accept", "application/json")
+            .header("Authorization", "Nostr $encodedAuth")
+            .header("User-Agent", "Scroop/1.0 (Android; Nostr)")
+            .build()
+        val obj = executeJson(request)
+        val out = LinkedHashSet<String>()
+        runCatching { obj["memberPubkeys"]?.jsonArray }.getOrNull()?.forEach { el ->
+            val pk = runCatching { el.jsonPrimitive.content.trim().lowercase() }.getOrNull()
+            if (pk != null && pk.length == 64) out.add(pk)
+        }
+        runCatching { obj["postCountByAuthor"]?.jsonObject }.getOrNull()?.keys?.forEach { key ->
+            val pk = key.trim().lowercase()
+            if (pk.length == 64) out.add(pk)
+        }
+        out.toList()
     }
 
     /**
@@ -285,19 +396,32 @@ class ForumApiClient {
 
         val ecashObj = runCatching { obj["ecash"]?.jsonObject }.getOrNull()
         val ecash = if (ecashObj != null) {
-            val enabled = ecashObj["enabled"]?.jsonPrimitive?.booleanOrNull ?: false
-            val networks = ecashObj["acceptedNetworks"]?.jsonArray
-                ?.mapNotNull { it.jsonPrimitive.content.takeIf(String::isNotBlank) }
+            val rawEnabled = ecashObj["enabled"]?.jsonPrimitive?.booleanOrNull ?: false
+            val rawNetworks = ecashObj["acceptedNetworks"]?.jsonArray
+                ?.mapNotNull { it.jsonPrimitive.content.trim().lowercase().takeIf(String::isNotBlank) }
+                ?.distinct()
                 ?: emptyList()
+            val mainnetNetworks = rawNetworks.filter { it == "mainnet" }
             val mints = ecashObj["mints"]?.jsonArray?.mapNotNull { el ->
                 val m = el.jsonObject
-                val net = m["network"]?.jsonPrimitive?.content ?: return@mapNotNull null
-                val url = m["url"]?.jsonPrimitive?.content ?: return@mapNotNull null
+                val net = m["network"]?.jsonPrimitive?.content?.trim()?.lowercase() ?: return@mapNotNull null
+                if (net != "mainnet") return@mapNotNull null
+                val url = m["url"]?.jsonPrimitive?.content?.trim()?.takeIf(String::isNotBlank) ?: return@mapNotNull null
                 val fedId = runCatching { m["federationId"]?.jsonPrimitive?.content }
-                    .getOrNull()?.takeIf { it.isNotBlank() && it != "null" }
-                ForumEcashMintInfo(network = net, url = url, federationId = fedId)
+                    .getOrNull()?.trim()?.lowercase()
+                    ?.takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+                ForumEcashMintInfo(network = "mainnet", url = url, federationId = fedId)
             } ?: emptyList()
-            ForumEcashConfig(enabled = enabled, acceptedNetworks = networks, mints = mints)
+            // Strictly allowlist mainnet. Legacy servers with omitted/empty acceptedNetworks
+            // still work if they advertise trusted mainnet mints; servers advertising only
+            // non-mainnet networks (e.g. testnet/testnet4/signet) remain disabled.
+            val effectiveNetworks = when {
+                mainnetNetworks.isNotEmpty() -> mainnetNetworks
+                rawNetworks.isEmpty() && mints.isNotEmpty() -> listOf("mainnet")
+                else -> emptyList()
+            }
+            val enabled = rawEnabled && effectiveNetworks.isNotEmpty() && mints.isNotEmpty()
+            ForumEcashConfig(enabled = enabled, acceptedNetworks = effectiveNetworks, mints = mints)
         } else {
             // Backwards-compatible default when talking to a relay that hasn't exposed `ecash` yet
             ForumEcashConfig(enabled = false, acceptedNetworks = emptyList(), mints = emptyList())
@@ -340,7 +464,7 @@ class ForumApiClient {
         val ecashPayment = ecashObj?.let {
             ForumEcashReceipt(
                 id = it["id"]?.jsonPrimitive?.content ?: "",
-                network = it["network"]?.jsonPrimitive?.content ?: "testnet",
+                network = it["network"]?.jsonPrimitive?.content ?: "mainnet",
                 federationId = it["federationId"]?.jsonPrimitive?.content ?: "",
                 grossGrains = it["grossGrains"]?.jsonPrimitive?.longOrNull ?: 0L,
                 feeGrains = it["feeGrains"]?.jsonPrimitive?.longOrNull ?: 0L,

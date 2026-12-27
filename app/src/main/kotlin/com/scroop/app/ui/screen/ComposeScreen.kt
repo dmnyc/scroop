@@ -22,12 +22,12 @@ import androidx.compose.foundation.content.TransferableContent
 import androidx.compose.foundation.content.consume
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.content.hasMediaType
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -71,7 +71,6 @@ import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
@@ -83,7 +82,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -98,6 +96,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -127,14 +126,25 @@ import com.scroop.app.repo.MentionCandidate
 import com.scroop.app.repo.ProfileRepository
 import com.scroop.app.repo.PowPreferences
 import com.scroop.app.R
-import com.scroop.app.ui.component.EmojiShortcodePopup
+import com.scroop.app.ui.component.AltChip
 import com.scroop.app.ui.component.AltTextEditorDialog
+import com.scroop.app.ui.component.AttachLinkOffer
+import com.scroop.app.ui.component.AttachmentStrip
+import com.scroop.app.ui.component.ComposerMedia
+import com.scroop.app.ui.component.EmojiShortcodePopup
 import com.scroop.app.ui.component.EmojiVisualTransformation
 import com.scroop.app.ui.component.MentionOutputTransformation
+import com.scroop.app.ui.component.PostBarHeight
+import com.scroop.app.ui.component.PostCountdownBar
 import com.scroop.app.ui.component.ProfilePicture
+import com.scroop.app.ui.component.QuotedNoteCard
 import com.scroop.app.ui.component.RichContent
+import com.scroop.app.ui.component.attachableUrls
+import com.scroop.app.ui.component.composeNoteContent
 import com.scroop.app.ui.component.detectEmojiAutocomplete
+import com.scroop.app.ui.component.imetaTags
 import com.scroop.app.ui.component.insertEmojiShortcode
+import com.scroop.app.ui.component.parseImetaTags
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.viewmodel.ComposeViewModel
 import com.scroop.app.viewmodel.PowManager
@@ -144,6 +154,9 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlinx.coroutines.delay
+
+private const val PREVIEW_DEBOUNCE_MS = 300L
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -165,11 +178,17 @@ fun ComposeScreen(
     resolvedEmojis: Map<String, String> = emptyMap()
 ) {
     val content by viewModel.content.collectAsState()
+    val contentSyncVersion by viewModel.contentSyncVersion.collectAsState()
     val publishing by viewModel.publishing.collectAsState()
     val error by viewModel.error.collectAsState()
-    val uploadedUrls by viewModel.uploadedUrls.collectAsState()
+    val media by viewModel.media.collectAsState()
+    val pastedQuote by viewModel.pastedQuote.collectAsState()
+    val lookingUpQuote by viewModel.lookingUpQuote.collectAsState()
+    val quotedNote = quoteTo ?: pastedQuote
     val uploadProgress by viewModel.uploadProgress.collectAsState()
     val countdownSeconds by viewModel.countdownSeconds.collectAsState()
+    val countdownTotalSeconds by viewModel.countdownTotalSeconds.collectAsState()
+    val countdownStartedAt by viewModel.countdownStartedAt.collectAsState()
     val mentionCandidates by viewModel.mentionCandidates.collectAsState()
     val mentionQuery by viewModel.mentionQuery.collectAsState()
     val explicit by viewModel.explicit.collectAsState()
@@ -177,13 +196,12 @@ fun ComposeScreen(
     val powEnabled by viewModel.powEnabled.collectAsState()
     val galleryMode by viewModel.galleryMode.collectAsState()
     // Alt text (NIP-92 imeta) — per-image editor state
-    val altTexts by viewModel.altTexts.collectAsState()
     var altEditorUrl by remember { mutableStateOf<String?>(null) }
 
     altEditorUrl?.let { url ->
         AltTextEditorDialog(
             url = url,
-            initialAlt = altTexts[url] ?: "",
+            initialAlt = media.firstOrNull { it.url == url }?.alt ?: "",
             onSave = { value ->
                 viewModel.setAltText(url, value)
                 altEditorUrl = null
@@ -203,6 +221,9 @@ fun ComposeScreen(
 
     LaunchedEffect(replyTo) {
         viewModel.configureForReply(replyTo)
+    }
+    LaunchedEffect(quoteTo) {
+        viewModel.configureForQuote(quoteTo != null)
     }
     val powStatus = powManager?.status?.collectAsState()?.value ?: PowStatus.Idle
     val isMiningBusy = powStatus is PowStatus.Mining
@@ -239,7 +260,7 @@ fun ComposeScreen(
                     Text(
                         when {
                             galleryMode -> stringResource(R.string.compose_gallery_mode)
-                            quoteTo != null -> stringResource(R.string.compose_quote)
+                            quotedNote != null -> stringResource(R.string.compose_quote)
                             replyTo != null -> stringResource(R.string.compose_reply)
                             else -> stringResource(R.string.compose_new_post)
                         }
@@ -251,7 +272,7 @@ fun ComposeScreen(
                     }
                 },
                 actions = {
-                    if (replyTo != null || quoteTo != null) {
+                    if (replyTo != null || quotedNote != null) {
                         // No gallery toggle when replying or quoting
                     } else if (galleryMode) {
                         OutlinedButton(
@@ -304,18 +325,16 @@ fun ComposeScreen(
                 ) {
                     // Upload area
                     GalleryComposeSection(
-                        uploadedUrls = uploadedUrls,
+                        media = media,
                         uploadProgress = uploadProgress,
-                        countdownSeconds = countdownSeconds,
-                        savedAltUrls = altTexts.keys,
-                        isImageUpload = { viewModel.isImageUpload(it) },
+                        enabled = !publishing && countdownSeconds == null,
                         onEditAlt = { altEditorUrl = it },
                         onPickMedia = {
                             photoPickerLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                             )
                         },
-                        onRemoveUrl = { viewModel.removeMediaUrl(it) }
+                        onRemove = { viewModel.removeMedia(it) }
                     )
 
                     Spacer(Modifier.height(12.dp))
@@ -544,39 +563,6 @@ fun ComposeScreen(
                         }
                     }
 
-                    // Quote context with resolved display names
-                    quoteTo?.let {
-                        val quoteAuthorName = profileRepo?.get(it.pubkey)?.displayString
-                            ?: "${it.pubkey.take(8)}..."
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 12.dp)
-                                .border(
-                                    width = 1.dp,
-                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
-                                    shape = RoundedCornerShape(8.dp)
-                                )
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = quoteAuthorName,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    text = it.content.take(200) + if (it.content.length > 200) "..." else "",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 4
-                                )
-                            }
-                        }
-                    }
-
                     // Mention autocomplete dropdown
                     AnimatedVisibility(
                         visible = mentionQuery != null && mentionCandidates.isNotEmpty(),
@@ -618,15 +604,23 @@ fun ComposeScreen(
 
                     // Text field with GIF keyboard support via BasicTextField(TextFieldState)
                     val textFieldState = remember { TextFieldState(content.text) }
-                    val interactionSource = remember { MutableInteractionSource() }
                     val enabled = !publishing && countdownSeconds == null
 
+                    // The last text both sides agreed on. While the ViewModel still holds it, any
+                    // difference means the field is ahead (typing not collected yet), so writing
+                    // the ViewModel's copy back would drop characters.
+                    val syncedText = remember { arrayOf(content.text) }
+
                     // Sync ViewModel -> TextFieldState (for programmatic updates: upload URL, mention select, etc.)
-                    LaunchedEffect(content) {
-                        if (textFieldState.text.toString() != content.text) {
-                            textFieldState.edit {
-                                replace(0, length, content.text)
-                                selection = content.selection
+                    LaunchedEffect(content, contentSyncVersion) {
+                        val latest = viewModel.content.value
+                        if (latest.text != syncedText[0]) {
+                            syncedText[0] = latest.text
+                            if (textFieldState.text.toString() != latest.text) {
+                                textFieldState.edit {
+                                    replace(0, length, latest.text)
+                                    selection = latest.selection
+                                }
                             }
                         }
                     }
@@ -636,7 +630,8 @@ fun ComposeScreen(
                         snapshotFlow {
                             textFieldState.text.toString() to textFieldState.selection
                         }.collect { (text, selection) ->
-                            if (text != content.text) {
+                            if (text != viewModel.content.value.text) {
+                                syncedText[0] = text
                                 viewModel.updateContent(TextFieldValue(text, selection))
                             }
                         }
@@ -673,17 +668,33 @@ fun ComposeScreen(
                             color = MaterialTheme.colorScheme.onSurface
                         ),
                         decorator = { innerTextField ->
-                            OutlinedTextFieldDefaults.DecorationBox(
-                                value = textFieldState.text.toString(),
-                                innerTextField = innerTextField,
-                                enabled = enabled,
-                                singleLine = false,
-                                visualTransformation = androidx.compose.ui.text.input.VisualTransformation.None,
-                                interactionSource = interactionSource,
-                                label = { Text(stringResource(R.string.compose_placeholder)) }
-                            )
+                            // Borderless: just the placeholder, flush with the rest of the composer.
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                if (textFieldState.text.isEmpty()) {
+                                    Text(
+                                        stringResource(R.string.compose_placeholder),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                innerTextField()
+                            }
                         }
                     )
+
+                    // Kept above the icon row so the keyboard can't push them out of view.
+                    if (enabled && remember(content.text) { attachableUrls(content.text).isNotEmpty() }) {
+                        AttachLinkOffer(onAttach = { viewModel.attachPastedUrl() })
+                    }
+
+                    if (lookingUpQuote) {
+                        Text(
+                            stringResource(R.string.compose_quote_looking_up),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 6.dp)
+                        )
+                    }
 
                     // Attach row with preview toggle
                     Spacer(Modifier.height(4.dp))
@@ -742,7 +753,7 @@ fun ComposeScreen(
 
                         // Private reply toggle: only meaningful for replies in plain text mode
                         // (private replies don't carry gallery/poll/quote payloads in v1).
-                        if (replyTo != null && quoteTo == null && !galleryMode && !pollEnabled) {
+                        if (replyTo != null && quotedNote == null && !galleryMode && !pollEnabled) {
                             IconButton(onClick = {
                                 // Locked toggles short-circuit in the VM, so the state stays ON.
                                 val nextState = if (privateReplyLocked) true else !privateReply
@@ -760,7 +771,7 @@ fun ComposeScreen(
 
                         Spacer(Modifier.weight(1f))
 
-                            if (content.text.isNotBlank()) {
+                        if (content.text.isNotBlank() || media.isNotEmpty() || pastedQuote != null) {
                             TextButton(
                                 onClick = onSaveDraft
                             ) {
@@ -804,60 +815,25 @@ fun ComposeScreen(
                         }
                     }
 
-                    // Attached-images strip (inline note/reply mode) — per-image
-                    // alt chip, the non-gallery counterpart of the gallery's
-                    // "+ALT" overlay. Sits directly under the attach row so it
-                    // can't get lost below the live preview.
-                    val altImageUrls = uploadedUrls.filter { viewModel.isImageUpload(it) }
-                    if (altImageUrls.isNotEmpty()) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(vertical = 6.dp)
-                        ) {
-                            altImageUrls.forEach { url ->
-                                Box(modifier = Modifier.size(88.dp)) {
-                                    AsyncImage(
-                                        model = url,
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    )
-                                    AltChip(
-                                        saved = url in altTexts,
-                                        onClick = { altEditorUrl = url },
-                                        modifier = Modifier.align(Alignment.TopStart)
-                                    )
-                                    // Remove the attachment — drops the URL from the
-                                    // note text and forgets any description with it.
-                                    // A plain Box, not an IconButton: IconButton applies
-                                    // its own 40dp state-layer size after the caller's
-                                    // modifier, which overrides any size set here.
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(3.dp)
-                                            .size(20.dp)
-                                            .clip(CircleShape)
-                                            .background(Color.White)
-                                            .clickable { viewModel.removeMediaUrl(url) },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.Close,
-                                            contentDescription = stringResource(R.string.cd_remove_image),
-                                            tint = Color.Black,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                    if (media.isNotEmpty()) {
+                        AttachmentStrip(
+                            media = media,
+                            enabled = enabled,
+                            onEditAlt = { altEditorUrl = it },
+                            onRemove = { viewModel.removeMedia(it) },
+                            onMove = { from, to -> viewModel.moveMedia(from, to) }
+                        )
+                    }
+
+                    quotedNote?.let { note ->
+                        QuotedNoteCard(
+                            note = note,
+                            profile = profileRepo?.get(note.pubkey),
+                            eventRepo = eventRepo,
+                            onRemove = if (pastedQuote != null && enabled) {
+                                { viewModel.removePastedQuote() }
+                            } else null
+                        )
                     }
 
                     // Hashtag chips
@@ -1053,9 +1029,9 @@ fun ComposeScreen(
                         }
                     }
 
-                    // Live preview
+                    // Live preview. Stays up while typing, to show the post as it will publish.
                     AnimatedVisibility(
-                        visible = !imeVisible && (content.text.isNotBlank() || (pollEnabled && pollOptions.any { it.isNotBlank() })) && eventRepo != null
+                        visible = (content.text.isNotBlank() || media.isNotEmpty() || (pollEnabled && pollOptions.any { it.isNotBlank() })) && eventRepo != null
                     ) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -1091,9 +1067,18 @@ fun ComposeScreen(
                                         )
                                     }
                                 }
+                                // Wait for a pause in typing before re-rendering, and hold off on
+                                // link cards until the keyboard closes so that half-typed URLs are
+                                // never fetched.
+                                val previewText by produceState(content.text, content.text) {
+                                    delay(PREVIEW_DEBOUNCE_MS)
+                                    value = content.text
+                                }
                                 RichContent(
-                                    content = content.text,
+                                    content = composeNoteContent(previewText, media),
                                     emojiMap = resolvedEmojis,
+                                    imetaMap = remember(media) { parseImetaTags(imetaTags(media)) },
+                                    plainLinks = imeVisible,
                                     eventRepo = eventRepo
                                 )
                                 // Poll preview
@@ -1152,28 +1137,16 @@ fun ComposeScreen(
             }
 
             // Bottom bar — always visible above keyboard (shared by both modes)
-            Column(modifier = Modifier.padding(horizontal = 16.dp).padding(top = 4.dp)) {
-                    if (countdownSeconds != null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(
-                            onClick = { viewModel.cancelPublish() },
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error
-                            )
-                        ) {
-                            Text(stringResource(R.string.btn_undo))
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Button(
-                            onClick = { viewModel.publishNow() },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text(stringResource(R.string.compose_post_now, countdownSeconds!!))
-                        }
-                    }
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                val secondsLeft = countdownSeconds
+                if (secondsLeft != null) {
+                    PostCountdownBar(
+                        secondsLeft = secondsLeft,
+                        totalSeconds = countdownTotalSeconds,
+                        startedAt = countdownStartedAt,
+                        onCancel = { viewModel.cancelPublish() },
+                        onPostNow = { viewModel.publishNow() }
+                    )
                 } else {
                     Button(
                         onClick = {
@@ -1190,8 +1163,9 @@ fun ComposeScreen(
                                 resolvedEmojis = resolvedEmojis
                             )
                         },
-                        enabled = !publishing && !isMiningBusy && (content.text.isNotBlank() || uploadedUrls.isNotEmpty()),
-                        modifier = Modifier.fillMaxWidth()
+                        enabled = !publishing && !isMiningBusy && (content.text.isNotBlank() || media.isNotEmpty() || pastedQuote != null),
+                        modifier = Modifier.fillMaxWidth().height(PostBarHeight),
+                        contentPadding = PaddingValues(0.dp)
                     ) {
                         Text(
                             when {
@@ -1256,20 +1230,19 @@ private fun MentionCandidateRow(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GalleryComposeSection(
-    uploadedUrls: List<String>,
+    media: List<ComposerMedia>,
     uploadProgress: String?,
-    countdownSeconds: Int?,
-    savedAltUrls: Set<String>,
-    isImageUpload: (String) -> Boolean,
+    enabled: Boolean,
     onEditAlt: (String) -> Unit,
     onPickMedia: () -> Unit,
-    onRemoveUrl: (String) -> Unit
+    onRemove: (Int) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        if (uploadedUrls.isEmpty()) {
+        if (media.isEmpty()) {
             // Empty state — prominent upload area
             Surface(
                 onClick = onPickMedia,
+                enabled = enabled && uploadProgress == null,
                 shape = RoundedCornerShape(16.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier
@@ -1311,7 +1284,7 @@ private fun GalleryComposeSection(
             }
         } else {
             // Image pager with uploaded media
-            val pagerState = rememberPagerState(pageCount = { uploadedUrls.size })
+            val pagerState = rememberPagerState(pageCount = { media.size })
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1322,19 +1295,20 @@ private fun GalleryComposeSection(
                     state = pagerState,
                     modifier = Modifier.fillMaxSize()
                 ) { page ->
-                    val pageUrl = uploadedUrls[page]
+                    val item = media[page]
                     Box(modifier = Modifier.fillMaxSize()) {
                         AsyncImage(
-                            model = pageUrl,
+                            model = item.url,
                             contentDescription = "Uploaded media ${page + 1}",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
                         // Alt chip (top-start) — "+ ALT" undescribed, "✓ ALT" saved
-                        if (isImageUpload(pageUrl)) {
+                        if (!item.isVideo) {
                             AltChip(
-                                saved = pageUrl in savedAltUrls,
-                                onClick = { onEditAlt(pageUrl) },
+                                saved = item.alt != null,
+                                enabled = enabled,
+                                onClick = { onEditAlt(item.url) },
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
                                     .padding(8.dp)
@@ -1342,7 +1316,8 @@ private fun GalleryComposeSection(
                         }
                         // Remove button
                         IconButton(
-                            onClick = { onRemoveUrl(pageUrl) },
+                            onClick = { onRemove(page) },
+                            enabled = enabled,
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(8.dp)
@@ -1360,14 +1335,14 @@ private fun GalleryComposeSection(
                     }
                 }
                 // Page indicator dots
-                if (uploadedUrls.size > 1) {
+                if (media.size > 1) {
                     Row(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(bottom = 10.dp),
                         horizontalArrangement = Arrangement.Center
                     ) {
-                        repeat(uploadedUrls.size) { index ->
+                        repeat(media.size) { index ->
                             Box(
                                 modifier = Modifier
                                     .padding(horizontal = 3.dp)
@@ -1392,7 +1367,7 @@ private fun GalleryComposeSection(
             ) {
                 OutlinedButton(
                     onClick = onPickMedia,
-                    enabled = uploadProgress == null && countdownSeconds == null,
+                    enabled = uploadProgress == null && enabled,
                     modifier = Modifier.height(36.dp)
                 ) {
                     Icon(Icons.Outlined.Image, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1412,40 +1387,12 @@ private fun GalleryComposeSection(
                     )
                 } else {
                     Text(
-                        "${uploadedUrls.size} ${if (uploadedUrls.size == 1) "item" else "items"}",
+                        "${media.size} ${if (media.size == 1) "item" else "items"}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
         }
-    }
-}
-
-/**
- * The composer's per-image alt chip: "+ ALT" on an undescribed image,
- * "✓ ALT" (accent) once a description is saved. Tapping opens the editor;
- * saving nothing (clear) removes the imeta on publish.
- */
-@Composable
-private fun AltChip(
-    saved: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val cdText = stringResource(R.string.cd_add_alt_text)
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (saved) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.6f))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 3.dp)
-            .semantics { contentDescription = cdText }
-    ) {
-        Text(
-            text = if (saved) stringResource(R.string.alt_chip_saved) else stringResource(R.string.alt_chip_add),
-            style = MaterialTheme.typography.labelSmall,
-            color = if (saved) MaterialTheme.colorScheme.onPrimary else Color.White
-        )
     }
 }

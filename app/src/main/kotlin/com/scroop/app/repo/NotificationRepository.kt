@@ -194,6 +194,99 @@ class NotificationRepository(
         }
     }
 
+    /**
+     * Add a Scruple Talk NIP-70 forum mention (`kind:11` or `kind:1111`) or reply (`kind:1111`)
+     * notification so forum members receive in-app notifications matching kind 1 notes.
+     */
+    fun addForumNotification(
+        event: NostrEvent,
+        myPubkey: String,
+        type: NotificationType,
+        topicId: String,
+        postId: String,
+        topicTitle: String?,
+        postContent: String
+    ) {
+        val currentOwner = currentPubkeyHex
+        if (currentOwner != null && myPubkey != currentOwner) return
+        if (event.pubkey == myPubkey) return
+        if (muteRepo?.isBlocked(event.pubkey) == true) return
+        if (type != NotificationType.MENTION && type != NotificationType.REPLY) return
+
+        synchronized(lock) {
+            if (seenEvents.get(event.id) != null) return
+            seenEvents.put(event.id, true)
+            if (event.created_at > latestNotifTs) {
+                latestNotifTs = event.created_at
+                prefs.edit().putLong(KEY_LATEST_NOTIF_TS, event.created_at).apply()
+            }
+
+            val key = "forum:${event.id}"
+            groupMap[key] = if (type == NotificationType.MENTION) {
+                NotificationGroup.MentionNotification(
+                    groupId = key,
+                    senderPubkey = event.pubkey,
+                    eventId = event.id,
+                    relayHints = emptyList(),
+                    latestTimestamp = event.created_at
+                )
+            } else {
+                NotificationGroup.ReplyNotification(
+                    groupId = key,
+                    senderPubkey = event.pubkey,
+                    replyEventId = event.id,
+                    referencedEventId = topicId,
+                    referencedEventHints = emptyList(),
+                    latestTimestamp = event.created_at
+                )
+            }
+
+            if (flatItemIds.add(key)) {
+                flatItems.add(
+                    FlatNotificationItem(
+                        id = key,
+                        type = type,
+                        actorPubkey = event.pubkey,
+                        referencedEventId = topicId,
+                        timestamp = event.created_at,
+                        replyEventId = if (type == NotificationType.REPLY) postId else null,
+                        forumTopicId = topicId,
+                        forumPostId = postId,
+                        forumTopicTitle = topicTitle,
+                        forumPostContent = postContent
+                    )
+                )
+            }
+
+            if (event.created_at > lastReadTimestamp) {
+                if (isViewing) {
+                    lastReadTimestamp = event.created_at
+                    prefs.edit().putLong(KEY_LAST_READ, event.created_at).apply()
+                } else {
+                    _hasUnread.value = true
+                }
+                if (event.created_at >= soundEligibleAfter && appIsActive) {
+                    if (type == NotificationType.REPLY) _replyReceived.tryEmit(Unit)
+                    else _notifReceived.tryEmit(event.kind)
+                }
+            }
+            scheduleRebuildSortedList()
+        }
+    }
+
+    /** Remove a forum notification when its source event is deleted via NIP-09 (`kind:5`). */
+    fun removeForumNotification(eventId: String) = synchronized(lock) {
+        val key = "forum:$eventId"
+        val removedGroup = groupMap.remove(key) != null
+        val removedFlat = flatItemIds.remove(key)
+        if (removedFlat) {
+            flatItems.removeAll { it.id == key }
+        }
+        if (removedGroup || removedFlat) {
+            scheduleRebuildSortedList()
+        }
+    }
+
     fun addEvent(event: NostrEvent, myPubkey: String, replyToMyEvent: Boolean = false, source: String = "") {
         // Reject events whose target pubkey does not match the active account.
         // Catches stale in-flight coroutines (e.g. ObjectBox seeding) that captured

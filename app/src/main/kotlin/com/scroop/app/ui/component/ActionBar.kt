@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.scroop.app.R
 import com.scroop.app.repo.FiatPreferences
+import com.scroop.app.repo.scruple.formatGrainsCompact
 import com.scroop.app.repo.scruple.formatGrainsShort
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.ui.util.AmountFormatter
@@ -102,7 +103,6 @@ fun ActionBar(
     modifier: Modifier = Modifier
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val useZapBoltIcon = com.scroop.app.ui.util.useBoltIcon()
     val fiatMode = com.scroop.app.ui.util.isFiatMode()
     var showEmojiPicker by remember { mutableStateOf(false) }
     var showRepostMenu by remember { mutableStateOf(false) }
@@ -301,13 +301,6 @@ fun ActionBar(
                         tint = zapTint,
                         modifier = Modifier.size(22.dp)
                     )
-                } else if (useZapBoltIcon) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_bolt),
-                        contentDescription = stringResource(R.string.cd_zaps),
-                        tint = zapTint,
-                        modifier = Modifier.size(18.dp)
-                    )
                 } else {
                     Icon(
                         Icons.Outlined.CurrencyBitcoin,
@@ -336,7 +329,10 @@ fun ActionBar(
         val showScrupleCount = !effectiveZapInProgress && scrupleTipGrains > 0L && (isScrupleTip || zapSats == 0L)
         if (showScrupleCount) {
             Text(
-                text = formatGrainsShort(scrupleTipGrains),
+                // The Scruple icon already names the unit. The Bitcoin icon doesn't,
+                // so a Scruple total beside it keeps "gr" to not read as sats.
+                text = if (isScrupleTip) formatGrainsCompact(scrupleTipGrains)
+                else formatGrainsShort(scrupleTipGrains),
                 style = MaterialTheme.typography.labelSmall,
                 color = if (hasUserScrupleTipped || isScrupleTipAnimating) scrupleAccent else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

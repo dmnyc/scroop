@@ -59,6 +59,18 @@ fun formatGrains(grains: Long): String =
     "%,d".format(grains) + if (grains == 1L) " grain" else " grains"
 
 /**
+ * Exact whole-coin amount without a unit, trailing zeros dropped, e.g.
+ * 150_000_000 -> "1.5", 1 -> "0.00000001". BigDecimal keeps every grain.
+ */
+fun formatScruples(
+    grains: Long,
+    locale: java.util.Locale = java.util.Locale.getDefault()
+): String = java.text.DecimalFormat(
+    "#,##0.########",
+    java.text.DecimalFormatSymbols.getInstance(locale)
+).format(java.math.BigDecimal.valueOf(grains, 8))
+
+/**
  * Unitless compact grain count for tight icon-column badges (e.g. notification rows),
  * matching Bitcoin zap's short numeric layout: 500 -> "500", 1_000 -> "1k",
  * 1_500 -> "1.5k", 100_000 -> "100k", 1_000_000 -> "1M".
@@ -71,7 +83,7 @@ fun formatGrainsCompact(grains: Long): String = when {
 }
 
 /**
- * Compact grain count for note action bars, e.g. 500 -> "500 gr",
+ * Compact grain count for places without a Scruple icon to name the unit, e.g. 500 -> "500 gr",
  * 1_000 -> "1k gr", 1_500 -> "1.5k gr", 100_000 -> "100k gr", 1_000_000 -> "1M gr".
  */
 fun formatGrainsShort(grains: Long): String = "${formatGrainsCompact(grains)} gr"

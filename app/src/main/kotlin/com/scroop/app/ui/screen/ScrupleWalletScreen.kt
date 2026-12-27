@@ -4,10 +4,13 @@ package com.scroop.app.ui.screen
 
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,7 +34,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -39,6 +44,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +60,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,6 +78,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
 import com.scroop.app.R
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -81,6 +91,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.scroop.app.repo.EventRepository
+import com.scroop.app.repo.ScrupleBalanceUnit
 import com.scroop.app.repo.scruple.MintClaimFailureKind
 import com.scroop.app.repo.scruple.ScrupleRepository
 import com.scroop.app.repo.scruple.ScrupleRestoreReport
@@ -90,11 +101,17 @@ import com.scroop.app.repo.scruple.ScrupleTxKind
 import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.repo.scruple.formatMintErrorForUser
 import com.scroop.app.repo.scruple.formatRestoreSummaryMessage
+import com.scroop.app.repo.scruple.guardianHosts
 import com.scroop.app.repo.scruple.isPendingForUi
+import com.scroop.app.repo.scruple.joinResultMessage
+import com.scroop.app.repo.scruple.normalizeGuardianUrl
 import com.scroop.app.repo.scruple.normalizeMnemonicWords
 import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.ScrupleGreen
 import com.scroop.app.ui.component.ScrupleGreenBright
+import com.scroop.app.ui.component.ScrupleSeedQrExport
+import com.scroop.app.ui.component.ScrupleSeedQrScanDialog
+import com.scroop.app.ui.component.SecureWindowEffect
 import com.scroop.app.ui.component.rememberProfile
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.viewmodel.WalletState
@@ -117,6 +134,7 @@ import money.scruple.ecash.MintQuoteState
 fun ScrupleWalletScreen(
     viewModel: WalletViewModel,
     onBack: () -> Unit,
+    onProfileClick: (String) -> Unit = {},
     switcherBar: @Composable () -> Unit = {}
 ) {
     val repo = viewModel.scrupleRepo ?: return
@@ -130,6 +148,14 @@ fun ScrupleWalletScreen(
     val restoreState by viewModel.scrupleRestoreState.collectAsState()
     val restoreReport by viewModel.scrupleRestoreReport.collectAsState()
     var page by rememberSaveable { mutableStateOf("home") }
+    val context = LocalContext.current
+    val pubkey = viewModel.keyRepo.getPubkeyHex()
+    val prefs = remember { context.getSharedPreferences("wisp_settings", Context.MODE_PRIVATE) }
+    var balanceUnit by remember(pubkey) { mutableStateOf(ScrupleBalanceUnit.read(prefs, pubkey)) }
+    val toggleUnit = {
+        balanceUnit = balanceUnit.next()
+        ScrupleBalanceUnit.write(prefs, pubkey, balanceUnit)
+    }
 
     // Return to the connected wallet home as soon as a 24-word restore finishes.
     LaunchedEffect(restoreState) {
@@ -174,7 +200,8 @@ fun ScrupleWalletScreen(
                             onClick = {
                                 if (!isRestoring) {
                                     viewModel.clearScrupleRestoreState()
-                                    page = "home"
+                                    // Before setup there is no Settings page to return to.
+                                    page = if (scrupleEnabled) scrupleParentPage(page) else "home"
                                 }
                             },
                             enabled = !isRestoring
@@ -289,7 +316,13 @@ fun ScrupleWalletScreen(
         else -> Unit
     }
 
+    val pendingMints = snapshot?.pendingMints
+        ?.filter { it.isPendingForUi() }
+        ?.sortedByDescending { it.expiryUnix }
+        ?: emptyList()
+
     if (page == "home") {
+        val scope = rememberCoroutineScope()
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -297,6 +330,13 @@ fun ScrupleWalletScreen(
                 .padding(horizontal = 16.dp)
         ) {
             switcherBar()
+            ScrupleHomeHeader(
+                onRefresh = {
+                    scope.launch { repo.refresh() }
+                    repo.triggerPendingCheck(force = true)
+                },
+                onSettings = { page = "settings" }
+            )
             Column(
                 modifier = Modifier
                     .weight(1f)
@@ -304,33 +344,23 @@ fun ScrupleWalletScreen(
                     .verticalScroll(rememberScrollState())
             ) {
                 ScrupleHomeContent(
-                    viewModel = viewModel,
                     repo = repo,
+                    balanceUnit = balanceUnit,
+                    onToggleUnit = toggleUnit,
                     balanceGrains = snapshot?.totalUnspent?.value ?: 0L,
                     pendingSendGrains = snapshot?.totalPendingSend?.value ?: 0L,
                     pendingMeltGrains = snapshot?.totalPendingMelt?.value ?: 0L,
-                    pendingMints = snapshot?.pendingMints
-                        ?.filter { it.isPendingForUi() }
-                        ?.sortedByDescending { it.expiryUnix }
-                        ?: emptyList(),
+                    pendingMints = pendingMints,
                     blockedMintQuotes = blockedMintQuotes,
-                    isCheckingPending = isCheckingPending,
                     federationCount = snapshot?.federations?.size ?: 0,
                     history = history,
                     eventRepo = viewModel.eventRepo,
+                    onProfileClick = onProfileClick,
                     restoreReport = restoreReport,
                     onDismissRestoreReport = { viewModel.dismissScrupleRestoreReport() },
                     onSend = { page = "send" },
                     onReceive = { page = "receive" },
-                    onDeposit = { page = "deposit" },
-                    onWithdraw = { page = "withdraw" },
-                    onFederations = { page = "federations" },
-                    onShowBackup = { page = "showbackup" },
-                    onRelayBackup = { page = "relaybackup" },
-                    onRestore = {
-                        viewModel.clearScrupleRestoreState()
-                        page = "restore"
-                    },
+                    onOnChain = { page = "onchain" },
                     onHistory = { page = "history" }
                 )
                 Spacer(Modifier.height(32.dp))
@@ -342,12 +372,15 @@ fun ScrupleWalletScreen(
     val titles = mapOf(
         "send" to "Send eCash",
         "receive" to "Receive",
+        "onchain" to "On-chain funds",
         "deposit" to "Deposit from L1",
         "withdraw" to "Withdraw to L1",
         "federations" to "Federations",
         "history" to "History",
         "showbackup" to "Recovery phrase",
-        "relaybackup" to "Relay backup"
+        "relaybackup" to "Relay backup",
+        "settings" to "Settings",
+        "delete" to "Delete wallet"
     )
 
     Scaffold(
@@ -365,27 +398,69 @@ fun ScrupleWalletScreen(
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = { page = "home" }) {
+                    IconButton(onClick = { page = scrupleParentPage(page) }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }
             )
         }
     ) { padding ->
+        if (page == "delete") {
+            var confirmText by remember { mutableStateOf("") }
+            DeleteWalletConfirmContent(
+                confirmText = confirmText,
+                onConfirmTextChange = { confirmText = it },
+                onDelete = {
+                    page = "home"
+                    viewModel.deleteScrupleWallet()
+                    Toast.makeText(context, "Wallet removed", Toast.LENGTH_SHORT).show()
+                },
+                onCancel = { page = "settings" },
+                note = "Your Bitcoin wallet will not be affected.",
+                modifier = Modifier.padding(padding)
+            )
+            return@Scaffold
+        }
+        // Each page keeps its own scroll position.
+        val scrollState = key(page) { rememberScrollState() }
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .padding(horizontal = 16.dp)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
         ) {
             when (page) {
+                "settings" -> ScrupleSettingsContent(
+                    onFederations = { page = "federations" },
+                    onShowBackup = { page = "showbackup" },
+                    onRelayBackup = { page = "relaybackup" },
+                    onRestore = {
+                        viewModel.clearScrupleRestoreState()
+                        page = "restore"
+                    },
+                    onDisconnect = {
+                        page = "home"
+                        viewModel.disconnectScrupleWallet()
+                    },
+                    onDelete = { page = "delete" }
+                )
                 "send" -> ScrupleSendContent(repo)
                 "receive" -> ScrupleReceiveContent(repo, onDone = { page = "home" })
+                "onchain" -> ScrupleOnChainContent(
+                    repo = repo,
+                    balanceUnit = balanceUnit,
+                    onToggleUnit = toggleUnit,
+                    pendingMints = pendingMints,
+                    blockedMintQuotes = blockedMintQuotes,
+                    isCheckingPending = isCheckingPending,
+                    onDeposit = { page = "deposit" },
+                    onWithdraw = { page = "withdraw" }
+                )
                 "deposit" -> ScrupleDepositContent(repo)
                 "withdraw" -> ScrupleWithdrawContent(repo)
                 "federations" -> ScrupleFederationsContent(repo, onFederationJoined = { viewModel.republishScrupleProfile() })
-                "history" -> ScrupleHistoryContent(history, viewModel.eventRepo)
+                "history" -> ScrupleHistoryContent(history, viewModel.eventRepo, balanceUnit, onProfileClick)
                 "showbackup" -> ScrupleShowBackupContent(repo)
                 "relaybackup" -> ScrupleRelayBackupContent(viewModel)
             }
@@ -585,39 +660,75 @@ private fun ClaimSuccessView(amountGrains: Long, onDone: () -> Unit) {
 // Home
 // ---------------------------------------------------------------------------
 
+/** Large balance with its unit below. Tapping switches between grains and scruples. */
+@Composable
+private fun ScrupleBalance(grains: Long, unit: ScrupleBalanceUnit, onToggle: () -> Unit) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .fillMaxWidth()
+            // No ripple: it would draw a rectangle behind the number.
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClickLabel = "Switch between grains and scruples",
+                onClick = onToggle
+            )
+    ) {
+        BalanceAmountText(unit.formatAmount(grains))
+        Spacer(Modifier.height(4.dp))
+        Text(
+            unit.label(grains),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+/** Balance number at the Bitcoin wallet's size, shrunk only when it would not fit on one line. */
+@Composable
+private fun BalanceAmountText(amount: String) {
+    val style = MaterialTheme.typography.displayLarge
+    var scale by remember(amount) { mutableFloatStateOf(1f) }
+    Text(
+        amount,
+        style = style,
+        fontSize = style.fontSize * scale,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurface,
+        maxLines = 1,
+        softWrap = false,
+        onTextLayout = { if (it.didOverflowWidth && scale > 0.3f) scale *= 0.9f }
+    )
+}
+
 @Composable
 private fun ScrupleHomeContent(
-    viewModel: WalletViewModel,
     repo: ScrupleRepository,
+    balanceUnit: ScrupleBalanceUnit,
+    onToggleUnit: () -> Unit,
     balanceGrains: Long,
     pendingSendGrains: Long,
     pendingMeltGrains: Long,
     pendingMints: List<MintQuote>,
     blockedMintQuotes: Map<String, MintClaimFailureKind>,
-    isCheckingPending: Boolean,
     federationCount: Int,
     history: List<ScrupleTx>,
     eventRepo: EventRepository?,
+    onProfileClick: (String) -> Unit,
     restoreReport: ScrupleRestoreReport?,
     onDismissRestoreReport: () -> Unit,
     onSend: () -> Unit,
     onReceive: () -> Unit,
-    onDeposit: () -> Unit,
-    onWithdraw: () -> Unit,
-    onFederations: () -> Unit,
-    onShowBackup: () -> Unit,
-    onRelayBackup: () -> Unit,
-    onRestore: () -> Unit,
+    onOnChain: () -> Unit,
     onHistory: () -> Unit
 ) {
-    val scope = rememberCoroutineScope()
-
     LaunchedEffect(Unit) {
         repo.refresh()
         repo.triggerPendingCheck()
     }
 
-    Spacer(Modifier.height(16.dp))
+    Spacer(Modifier.height(8.dp))
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -628,22 +739,19 @@ private fun ScrupleHomeContent(
             .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Image(
-            painter = painterResource(R.drawable.ic_scruple_logo),
-            contentDescription = "Scruple",
-            modifier = Modifier.size(44.dp)
-        )
-        Spacer(Modifier.height(8.dp))
+        ScrupleBalance(balanceGrains, balanceUnit, onToggleUnit)
+        val onChainGrains = onChainGrains(pendingMints)
+        Spacer(Modifier.height(4.dp))
         Text(
-            formatGrains(balanceGrains),
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface
+            "${balanceUnit.formatAmount(onChainGrains)} ${balanceUnit.label(onChainGrains)} on-chain",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         if (pendingSendGrains > 0 || pendingMeltGrains > 0) {
             Spacer(Modifier.height(4.dp))
+            val pendingGrains = pendingSendGrains + pendingMeltGrains
             Text(
-                "${formatGrains(pendingSendGrains + pendingMeltGrains)} pending",
+                "${balanceUnit.formatAmount(pendingGrains)} ${balanceUnit.label(pendingGrains)} pending",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -698,50 +806,131 @@ private fun ScrupleHomeContent(
     }
 
     Spacer(Modifier.height(20.dp))
-    Row(modifier = Modifier.fillMaxWidth()) {
-        Button(
-            onClick = onReceive,
-            modifier = Modifier
-                .weight(1f)
-                .height(52.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = WheatGold,
-                contentColor = Color.Black
-            )
-        ) { Text("Receive", fontWeight = FontWeight.SemiBold) }
-        Spacer(Modifier.width(12.dp))
-        Button(
-            onClick = onSend,
-            modifier = Modifier
-                .weight(1f)
-                .height(52.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = WheatGold,
-                contentColor = Color.Black
-            )
-        ) { Text("Send", fontWeight = FontWeight.SemiBold) }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(40.dp, Alignment.CenterHorizontally)
+    ) {
+        WalletActionButton(
+            icon = Icons.Default.ArrowUpward,
+            label = stringResource(R.string.wallet_send),
+            tint = WheatGold,
+            onClick = onSend
+        )
+        WalletActionButton(
+            icon = Icons.Default.ArrowDownward,
+            label = stringResource(R.string.wallet_receive),
+            tint = WheatGold,
+            onClick = onReceive
+        )
     }
 
-    Spacer(Modifier.height(12.dp))
-    Row(modifier = Modifier.fillMaxWidth()) {
-        OutlinedButton(
-            onClick = onDeposit,
-            modifier = Modifier
-                .weight(1f)
-                .height(46.dp),
-            shape = RoundedCornerShape(12.dp)
-        ) { Text("Deposit") }
-        Spacer(Modifier.width(12.dp))
-        OutlinedButton(
-            onClick = onWithdraw,
-            modifier = Modifier
-                .weight(1f)
-                .height(46.dp),
-            shape = RoundedCornerShape(12.dp)
-        ) { Text("Withdraw") }
+    Spacer(Modifier.height(20.dp))
+    ScrupleSettingsRow(
+        "On-chain funds",
+        onChainSummary(
+            pending = pendingMints.size,
+            blocked = pendingMints.count { it.quoteId in blockedMintQuotes }
+        ),
+        onClick = onOnChain
+    )
+
+    Spacer(Modifier.height(24.dp))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onHistory)
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            stringResource(R.string.wallet_recent).uppercase(),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                stringResource(R.string.wallet_view_all),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                Icons.Default.KeyboardArrowUp,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp)
+            )
+        }
     }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+    if (history.isEmpty()) {
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "No transactions yet. Sent, claimed, tipped, deposited and withdrawn eCash will show up here.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    } else {
+        history.take(5).forEach { tx ->
+            ScrupleTxRow(tx, eventRepo, balanceUnit, onProfileClick, horizontalPadding = 16.dp)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On-chain funds
+// ---------------------------------------------------------------------------
+
+/**
+ * Deposits seen on L1 but not yet credited as eCash. The wallet holds no other
+ * on-chain funds, so this is 0 unless a deposit is on its way.
+ */
+internal fun onChainGrains(quotes: List<MintQuote>): Long =
+    quotes.filter { isOnChain(it.state) }.sumOf { it.amount.value }
+
+/** An unpaid quote has no coins behind it yet, and an issued one is already eCash. */
+internal fun isOnChain(state: MintQuoteState): Boolean =
+    state == MintQuoteState.SEEN_MEMPOOL || state == MintQuoteState.PAID
+
+/** Home row subtitle: says so when a deposit is waiting or stuck, since the list is a page away. */
+internal fun onChainSummary(pending: Int, blocked: Int): String = when {
+    blocked == 1 -> "1 deposit needs attention"
+    blocked > 1 -> "$blocked deposits need attention"
+    pending == 1 -> "1 pending deposit"
+    pending > 1 -> "$pending pending deposits"
+    else -> "Deposit from or withdraw to L1"
+}
+
+@Composable
+private fun ScrupleOnChainContent(
+    repo: ScrupleRepository,
+    balanceUnit: ScrupleBalanceUnit,
+    onToggleUnit: () -> Unit,
+    pendingMints: List<MintQuote>,
+    blockedMintQuotes: Map<String, MintClaimFailureKind>,
+    isCheckingPending: Boolean,
+    onDeposit: () -> Unit,
+    onWithdraw: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+
+    val onChainGrains = onChainGrains(pendingMints)
+    Spacer(Modifier.height(8.dp))
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                MaterialTheme.colorScheme.surfaceVariant,
+                RoundedCornerShape(20.dp)
+            )
+            .padding(24.dp)
+    ) {
+        ScrupleBalance(onChainGrains, balanceUnit, onToggleUnit)
+    }
+    Spacer(Modifier.height(12.dp))
+    ScrupleSettingsRow("Deposit", "Turn on-chain Scruple into eCash", onClick = onDeposit)
+    ScrupleSettingsRow("Withdraw", "Send eCash to an on-chain Scruple address", onClick = onWithdraw)
 
     if (pendingMints.isNotEmpty()) {
         Spacer(Modifier.height(20.dp))
@@ -813,57 +1002,75 @@ private fun ScrupleHomeContent(
             }
         }
     }
+}
 
-    Spacer(Modifier.height(24.dp))
-    Text(
-        "Recent activity",
-        style = MaterialTheme.typography.titleMedium,
-        fontWeight = FontWeight.SemiBold
-    )
-    Spacer(Modifier.height(4.dp))
-    if (history.isEmpty()) {
-        Text(
-            "No transactions yet. Sent, claimed, tipped, deposited and withdrawn eCash will show up here.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    } else {
-        history.take(5).forEach { tx -> ScrupleTxRow(tx, eventRepo) }
-        if (history.size > 5) {
-            TextButton(onClick = onHistory) {
-                Text("View all ${history.size} transactions", color = WheatGoldDark)
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+/** Where the back arrow goes: a page returns to the one that opened it, the rest go home. */
+internal fun scrupleParentPage(page: String): String = when (page) {
+    "federations", "showbackup", "relaybackup", "restore", "delete" -> "settings"
+    "deposit", "withdraw" -> "onchain"
+    else -> "home"
+}
+
+/** Same header as the Bitcoin wallet: brand on the left, refresh and settings on the right. */
+@Composable
+private fun ScrupleHomeHeader(onRefresh: () -> Unit, onSettings: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Image(
+                painter = painterResource(R.drawable.ic_scruple_logo),
+                contentDescription = null,
+                modifier = Modifier.size(22.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "Scruple eCash",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+        Row {
+            IconButton(onClick = onRefresh) {
+                Icon(
+                    Icons.Default.Refresh,
+                    contentDescription = stringResource(R.string.cd_refresh_balance),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onSettings) {
+                Icon(
+                    painterResource(R.drawable.ic_sliders),
+                    contentDescription = "Settings",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
+}
 
-    var showDeleteConfirm by remember { mutableStateOf(false) }
-
-    if (showDeleteConfirm) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("Delete Scruple wallet?") },
-            text = {
-                Text(
-                    "This erases your Scruple wallet from this device. Make sure you have backed up your 24-word recovery phrase first. Your Bitcoin wallet will not be affected."
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showDeleteConfirm = false
-                        viewModel.deleteScrupleWallet()
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                ) { Text("Delete") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
-            }
-        )
-    }
-
-    Spacer(Modifier.height(24.dp))
+@Composable
+private fun ScrupleSettingsContent(
+    onFederations: () -> Unit,
+    onShowBackup: () -> Unit,
+    onRelayBackup: () -> Unit,
+    onRestore: () -> Unit,
+    onDisconnect: () -> Unit,
+    onDelete: () -> Unit
+) {
+    ScrupleSettingsHeading("Mints")
     ScrupleSettingsRow("Federations", "Join or inspect mints", onClick = onFederations)
+
+    ScrupleSettingsHeading("Security")
     ScrupleSettingsRow("Recovery phrase", "Show your 24-word backup", onClick = onShowBackup)
     ScrupleSettingsRow(
         "Backup to Nostr relays",
@@ -875,17 +1082,36 @@ private fun ScrupleHomeContent(
         "Recover balance and history from 24 words or a relay backup",
         onClick = onRestore
     )
+
+    ScrupleSettingsHeading("Connection")
     ScrupleSettingsRow(
         "Disconnect Scruple",
         "Close wallet (keeps data on device)",
-        onClick = { viewModel.disconnectScrupleWallet() }
+        onClick = onDisconnect
     )
-    ScrupleSettingsRow(
-        "Delete Scruple wallet",
-        "Erase this wallet from the device",
-        destructive = true,
-        onClick = { showDeleteConfirm = true }
+
+    Spacer(Modifier.height(32.dp))
+    Button(
+        onClick = onDelete,
+        modifier = Modifier.fillMaxWidth(),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = Color(0xFFD32F2F),
+            contentColor = Color.White
+        )
+    ) {
+        Text("Delete Wallet")
+    }
+}
+
+@Composable
+private fun ScrupleSettingsHeading(text: String) {
+    Spacer(Modifier.height(24.dp))
+    Text(
+        text,
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.onSurface
     )
+    Spacer(Modifier.height(8.dp))
 }
 
 // ---------------------------------------------------------------------------
@@ -906,51 +1132,59 @@ private fun relativeTime(timestampSec: Long): String {
     if (timestampSec <= 0L) return "Recovered from mint"
     val delta = System.currentTimeMillis() / 1000 - timestampSec
     return when {
-        delta < 60 -> "Just now"
+        delta < 60 -> "just now"
         delta < 3600 -> "${delta / 60}m ago"
         delta < 86400 -> "${delta / 3600}h ago"
         delta < 604800 -> "${delta / 86400}d ago"
-        else -> java.text.DateFormat.getDateInstance(java.text.DateFormat.MEDIUM)
+        else -> java.text.SimpleDateFormat("MMM d", java.util.Locale.getDefault())
             .format(java.util.Date(timestampSec * 1000))
     }
 }
 
+/** Same layout as the Bitcoin wallet's transaction row. */
 @Composable
-private fun ScrupleTxRow(tx: ScrupleTx, eventRepo: EventRepository?) {
+private fun ScrupleTxRow(
+    tx: ScrupleTx,
+    eventRepo: EventRepository?,
+    unit: ScrupleBalanceUnit,
+    onProfileClick: (String) -> Unit,
+    horizontalPadding: Dp = 0.dp
+) {
     val incoming = tx.kind.incoming
+    val amountColor = if (incoming) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error
     // Tips carry the other party's Nostr pubkey; resolve their profile (fetched
     // on demand, recomposed when it arrives) so history reads like a conversation.
     val profile = rememberProfile(eventRepo, tx.counterpartyPubkey)
+    val profileTap = tx.counterpartyPubkey?.takeIf { it.isNotBlank() }
+        ?.let { pubkey -> Modifier.clickable { onProfileClick(pubkey) } }
+        ?: Modifier
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 10.dp),
+            .then(profileTap)
+            .padding(horizontal = horizontalPadding, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .background(
-                    if (incoming) WheatGold.copy(alpha = 0.18f)
-                    else MaterialTheme.colorScheme.surfaceVariant,
-                    CircleShape
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            val picture = profile?.picture
-            if (!picture.isNullOrBlank()) {
-                AsyncImage(
-                    model = picture,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(36.dp).clip(CircleShape)
-                )
-            } else {
+        val picture = profile?.picture
+        if (!picture.isNullOrBlank()) {
+            AsyncImage(
+                model = picture,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(40.dp).clip(CircleShape)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .background(amountColor.copy(alpha = 0.1f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
                 Icon(
                     if (incoming) Icons.Default.ArrowDownward else Icons.Default.ArrowUpward,
                     contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                    tint = if (incoming) WheatGoldDark else MaterialTheme.colorScheme.onSurfaceVariant
+                    modifier = Modifier.size(20.dp),
+                    tint = amountColor
                 )
             }
         }
@@ -958,7 +1192,7 @@ private fun ScrupleTxRow(tx: ScrupleTx, eventRepo: EventRepository?) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 profile?.displayString ?: tx.kind.label(),
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
@@ -978,16 +1212,26 @@ private fun ScrupleTxRow(tx: ScrupleTx, eventRepo: EventRepository?) {
         }
         Spacer(Modifier.width(8.dp))
         Text(
-            (if (incoming) "+" else "−") + formatGrains(tx.amountGrains),
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = if (incoming) WheatGoldDark else MaterialTheme.colorScheme.onSurface
+            (if (incoming) "+" else "-") + unit.formatAmount(tx.amountGrains),
+            style = MaterialTheme.typography.titleMedium,
+            color = amountColor
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            unit.label(tx.amountGrains),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
 }
 
 @Composable
-private fun ScrupleHistoryContent(history: List<ScrupleTx>, eventRepo: EventRepository?) {
+private fun ScrupleHistoryContent(
+    history: List<ScrupleTx>,
+    eventRepo: EventRepository?,
+    unit: ScrupleBalanceUnit,
+    onProfileClick: (String) -> Unit
+) {
     Spacer(Modifier.height(8.dp))
     if (history.isEmpty()) {
         Text(
@@ -1001,7 +1245,10 @@ private fun ScrupleHistoryContent(history: List<ScrupleTx>, eventRepo: EventRepo
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        history.forEach { tx -> ScrupleTxRow(tx, eventRepo) }
+        history.forEach { tx ->
+            ScrupleTxRow(tx, eventRepo, unit, onProfileClick)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
     }
 }
 
@@ -1009,7 +1256,6 @@ private fun ScrupleHistoryContent(history: List<ScrupleTx>, eventRepo: EventRepo
 private fun ScrupleSettingsRow(
     title: String,
     subtitle: String,
-    destructive: Boolean = false,
     onClick: () -> Unit
 ) {
     Surface(
@@ -1025,8 +1271,7 @@ private fun ScrupleSettingsRow(
                 title,
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
-                color = if (destructive) MaterialTheme.colorScheme.error
-                else MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface
             )
             Text(
                 subtitle,
@@ -1759,6 +2004,7 @@ private fun ScrupleFederationsContent(
     var busy by remember { mutableStateOf(false) }
     var scanningFedId by remember { mutableStateOf<String?>(null) }
     var scanStatus by remember { mutableStateOf<String?>(null) }
+    var joinStatus by remember { mutableStateOf<String?>(null) }
 
     Spacer(Modifier.height(16.dp))
     val balances = snapshot?.balances ?: emptyList()
@@ -1786,6 +2032,7 @@ private fun ScrupleFederationsContent(
         }
     }
     balances.forEach { fed ->
+        val hosts = guardianHosts(fed.guardianUrls)
         val isScanning = scanningFedId == fed.federationId
         Surface(
             shape = RoundedCornerShape(12.dp),
@@ -1816,7 +2063,7 @@ private fun ScrupleFederationsContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        fed.guardianUrls.firstOrNull().orEmpty(),
+                        if (hosts.size == 1) "1 guardian" else "${hosts.size} guardians",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f)
@@ -1856,6 +2103,14 @@ private fun ScrupleFederationsContent(
                         }
                     }
                 }
+                hosts.forEach { host ->
+                    Text(
+                        host,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    )
+                }
             }
         }
     }
@@ -1863,7 +2118,10 @@ private fun ScrupleFederationsContent(
     Spacer(Modifier.height(16.dp))
     OutlinedTextField(
         value = url,
-        onValueChange = { url = it.trim() },
+        onValueChange = {
+            url = it.trim()
+            joinStatus = null
+        },
         label = { Text("Guardian gateway URL") },
         placeholder = { Text(ScrupleRepository.DEFAULT_FEDERATION_URL) },
         singleLine = true,
@@ -1873,14 +2131,23 @@ private fun ScrupleFederationsContent(
         Spacer(Modifier.height(8.dp))
         Text(error.orEmpty(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     }
+    joinStatus?.let {
+        Spacer(Modifier.height(8.dp))
+        Text(it, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodySmall)
+    }
     Spacer(Modifier.height(12.dp))
     Button(
         onClick = {
             busy = true
             error = null
+            joinStatus = null
             scope.launch {
                 try {
-                    repo.joinFederation(url)
+                    val target = normalizeGuardianUrl(url)
+                    val joinedIds = balances.map { it.federationId.lowercase() }
+                    val info = repo.joinFederation(target)
+                    val alreadyJoined = info.federationId.lowercase() in joinedIds
+                    joinStatus = joinResultMessage(target, info.guardians, alreadyJoined)
                     repo.refresh()
                     onFederationJoined()
                     url = ""
@@ -1912,6 +2179,7 @@ private fun ScrupleBackupContent(
     mnemonic: String,
     onConfirm: () -> Unit
 ) {
+    SecureWindowEffect()
     val clipboard = LocalClipboardManager.current
 
     Column(
@@ -1960,6 +2228,7 @@ private fun ScrupleBackupContent(
         TextButton(onClick = { clipboard.setText(AnnotatedString(mnemonic)) }) {
             Text("Copy phrase")
         }
+        ScrupleSeedQrExport(mnemonic)
         Spacer(Modifier.height(12.dp))
         Button(
             onClick = onConfirm,
@@ -1979,6 +2248,7 @@ private fun ScrupleBackupContent(
 /** On-demand reveal from settings — fetches the phrase from the open wallet. */
 @Composable
 private fun ScrupleShowBackupContent(repo: ScrupleRepository) {
+    SecureWindowEffect()
     var mnemonic by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -2013,6 +2283,8 @@ private fun ScrupleShowBackupContent(repo: ScrupleRepository) {
             )
         }
     }
+    Spacer(Modifier.height(12.dp))
+    mnemonic?.takeIf { it.isNotBlank() }?.let { ScrupleSeedQrExport(it) }
     Spacer(Modifier.height(8.dp))
     Text(
         "Never share this phrase. It only leaves this device if you turn on the encrypted relay backup.",
@@ -2040,6 +2312,8 @@ private fun ScrupleRestoreContent(
     var customUrlsText by rememberSaveable { mutableStateOf("") }
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     var showReplaceConfirm by remember { mutableStateOf(false) }
+    var showScanner by remember { mutableStateOf(false) }
+    SecureWindowEffect(enabled = phraseVisible)
 
     LaunchedEffect(restoreState) {
         if (restoreState is ScrupleRestoreState.Success) {
@@ -2052,6 +2326,17 @@ private fun ScrupleRestoreContent(
     val wordCount = words.size
     val isRestoring = restoreState is ScrupleRestoreState.Restoring
     val errorMessage = (restoreState as? ScrupleRestoreState.Error)?.message
+
+    if (showScanner) {
+        ScrupleSeedQrScanDialog(
+            onPhrase = { phrase ->
+                showScanner = false
+                phraseText = phrase
+                if (errorMessage != null) onClearError()
+            },
+            onDismiss = { showScanner = false }
+        )
+    }
 
     if (showReplaceConfirm) {
         AlertDialog(
@@ -2083,7 +2368,7 @@ private fun ScrupleRestoreContent(
 
     Spacer(Modifier.height(16.dp))
     Text(
-        "Enter your 24-word BIP-39 recovery phrase to recover your Scruple eCash balance and transaction history from the mint.",
+        "Enter or scan your 24-word BIP-39 recovery phrase to recover your Scruple eCash balance and transaction history from the mint.",
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
@@ -2154,6 +2439,16 @@ private fun ScrupleRestoreContent(
             fontWeight = if (wordCount == 24) FontWeight.SemiBold else FontWeight.Normal,
             modifier = Modifier.weight(1f)
         )
+        TextButton(onClick = { showScanner = true }, enabled = !isRestoring) {
+            Icon(
+                Icons.Default.QrCodeScanner,
+                contentDescription = null,
+                tint = WheatGoldDark,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text("Scan QR", color = WheatGoldDark)
+        }
         TextButton(
             onClick = {
                 val clip = clipboard.getText()?.text ?: return@TextButton

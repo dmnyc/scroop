@@ -15,11 +15,25 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
+/** Tracks the newest event seen per draft, so a relay with an old copy can't bring it back. */
+internal class DraftVersions {
+    private val newest = HashMap<String, Long>()
+
+    /** Whether an event is at least as new as anything seen for [dTag]. */
+    @Synchronized
+    fun accept(dTag: String, createdAt: Long): Boolean {
+        if (createdAt < (newest[dTag] ?: Long.MIN_VALUE)) return false
+        newest[dTag] = createdAt
+        return true
+    }
+}
+
 class DraftsViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _drafts = MutableStateFlow<List<Nip37.Draft>>(emptyList())
     val drafts: StateFlow<List<Nip37.Draft>> = _drafts
 
+    private val versions = DraftVersions()
     private var draftsLoaded = false
     private val draftsSubId = "drafts_${System.currentTimeMillis()}"
 
@@ -43,6 +57,12 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
                 if (dTag != null &&
                     deletedEventsRepo?.isAddressDeleted(Nip37.KIND_DRAFT, signer.pubkeyHex, dTag) == true) {
                     _drafts.value = _drafts.value.filter { it.dTag != dTag }
+                    return@collect
+                }
+
+                if (dTag != null && !versions.accept(dTag, event.created_at)) return@collect
+                if (Nip37.isDeleted(event)) {
+                    if (dTag != null) removeDraftLocally(dTag)
                     return@collect
                 }
 
@@ -91,12 +111,10 @@ class DraftsViewModel(app: Application) : AndroidViewModel(app) {
 
                 // Also publish an empty-content replacement so clients that don't honor NIP-09
                 // (or that use the replace-by-address semantics of NIP-37) still observe deletion.
-                val replacementTags = Nip37.buildDraftTags(dTag, 1)
-                val encrypted = signer.nip44Encrypt("", signer.pubkeyHex)
                 val replacement = signer.signEvent(
                     kind = Nip37.KIND_DRAFT,
-                    content = encrypted,
-                    tags = replacementTags
+                    content = "",
+                    tags = Nip37.buildDraftTags(dTag, 1)
                 )
                 relayPool.sendToWriteRelays(ClientMessage.event(replacement))
             } catch (_: Exception) {

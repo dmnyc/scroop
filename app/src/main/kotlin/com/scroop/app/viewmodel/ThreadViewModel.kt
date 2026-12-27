@@ -470,26 +470,30 @@ class ThreadViewModel : ViewModel() {
         val spamEvents = mutableListOf<NostrEvent>()
         val pubkeysToScore = mutableSetOf<String>()
 
+        val mutedEventIds = mutableSetOf<String>()
         val deletedRepo = eventRepoRef?.deletedEventsRepo
         for (event in threadEvents.values) {
             if (event.id == rootId) continue
             if (deletedRepo?.isDeleted(event.id) == true) continue
-            if (muteRepo?.isBlocked(event.pubkey) == true) continue
             if (Nip10.isStandaloneQuote(event)) continue
-
-            if (spamEnabled && spamClassifier != null &&
-                event.pubkey != currentUserPubkey &&
-                contactRepo?.isFollowing(event.pubkey) != true &&
-                safetyPrefs?.isSpamSafelisted(event.pubkey) != true
-            ) {
-                val noteCount = eventRepoRef?.getCachedEventsByAuthor(event.pubkey, 1, 10)?.size ?: 0
-                val cached = spamAuthorCache?.get(event.pubkey, noteCount)
-                if (cached != null && cached >= 0.7f) {
-                    spamEvents.add(event)
-                    continue
-                }
-                if (cached == null && event.pubkey !in spamScoringPubkeys) {
-                    pubkeysToScore.add(event.pubkey)
+            // Muted replies stay in the tree, flagged for the UI's per-row placeholder, so their
+            // own replies still hang off them. The placeholder wins over the filters below.
+            val isMuted = muteRepo?.isBlocked(event.pubkey) == true
+            if (!isMuted) {
+                if (spamEnabled && spamClassifier != null &&
+                    event.pubkey != currentUserPubkey &&
+                    contactRepo?.isFollowing(event.pubkey) != true &&
+                    safetyPrefs?.isSpamSafelisted(event.pubkey) != true
+                ) {
+                    val noteCount = eventRepoRef?.getCachedEventsByAuthor(event.pubkey, 1, 10)?.size ?: 0
+                    val cached = spamAuthorCache?.get(event.pubkey, noteCount)
+                    if (cached != null && cached >= 0.7f) {
+                        spamEvents.add(event)
+                        continue
+                    }
+                    if (cached == null && event.pubkey !in spamScoringPubkeys) {
+                        pubkeysToScore.add(event.pubkey)
+                    }
                 }
             }
 
@@ -498,6 +502,7 @@ class ThreadViewModel : ViewModel() {
                 parentId = rootId
             }
             parentToChildren.getOrPut(parentId) { mutableListOf() }.add(event)
+            if (isMuted) mutedEventIds.add(event.id)
         }
 
         spamEvents.sortBy { it.created_at }
@@ -520,7 +525,8 @@ class ThreadViewModel : ViewModel() {
             expandedIds = expandedIds,
             scrollTargetId = scrollTargetId,
             // Fan-out ("show more replies") cap lands with its UI toggle in a follow-up.
-            maxSiblingsInline = Int.MAX_VALUE
+            maxSiblingsInline = Int.MAX_VALUE,
+            mutedIds = mutedEventIds
         )
         _flatThread.value = flattened
 
