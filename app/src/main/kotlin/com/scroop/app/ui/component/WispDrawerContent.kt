@@ -43,7 +43,7 @@ import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.LightMode
-import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.QrCode
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Person
@@ -72,7 +72,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -172,36 +171,17 @@ fun WispDrawerContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                var crashTapCount by remember { mutableIntStateOf(0) }
-                LaunchedEffect(crashTapCount) {
-                    if (crashTapCount > 0) {
-                        delay(2000)
-                        crashTapCount = 0
-                    }
-                }
-                Box(modifier = Modifier.clickable {
-                    crashTapCount++
-                    if (crashTapCount >= 7) {
-                        throw RuntimeException("Test crash")
-                    }
-                    onProfile()
-                }) {
-                    ProfilePicture(url = profile?.picture, size = 64)
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                // Icon-only affordance that opens the account switcher modal.
-                // Same action (switch or add an account) regardless of how many
-                // accounts are signed in; shows a "+N" badge counting the other
-                // accounts when more than one is signed in.
+                // One button for the picture and the account count: opens the account switcher.
                 val otherAccountCount = (accounts.size - 1).coerceAtLeast(0)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(16.dp))
+                        .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                         .clickable { showAccountSwitcher = true }
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
+                    ProfilePicture(url = profile?.picture, size = 56)
+                    Spacer(modifier = Modifier.width(8.dp))
                     Icon(
                         Icons.Outlined.People,
                         contentDescription = stringResource(R.string.cd_switch_account),
@@ -209,14 +189,15 @@ fun WispDrawerContent(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     if (otherAccountCount > 0) {
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "+$otherAccountCount",
                             style = MaterialTheme.typography.labelSmall,
-                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                            fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    Spacer(modifier = Modifier.width(14.dp))
                 }
                 Spacer(modifier = Modifier.weight(1f))
                 IconButton(onClick = onToggleTheme) {
@@ -229,7 +210,7 @@ fun WispDrawerContent(
                 }
                 IconButton(onClick = { showProfileQr = true }) {
                     Icon(
-                        Icons.Outlined.QrCodeScanner,
+                        Icons.Outlined.QrCode,
                         contentDescription = stringResource(R.string.cd_show_qr_code),
                         modifier = Modifier.size(24.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant

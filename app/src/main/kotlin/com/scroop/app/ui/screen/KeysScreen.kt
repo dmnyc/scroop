@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -44,6 +46,7 @@ import com.scroop.app.repo.KeyRepository
 import com.scroop.app.repo.SigningMode
 import com.scroop.app.ui.component.EncryptedKeyExportSection
 import com.scroop.app.ui.component.KeyQrDialog
+import com.scroop.app.ui.component.QrCodeDialog
 import com.scroop.app.ui.component.SecureScreenEffect
 import com.scroop.app.ui.component.authenticateForKeyAccess
 import com.scroop.app.ui.component.copyKeyToClipboard
@@ -52,6 +55,7 @@ import com.scroop.app.ui.component.copyKeyToClipboard
 @Composable
 fun KeysScreen(
     keyRepository: KeyRepository,
+    avatarUrl: String? = null,
     onBack: () -> Unit
 ) {
     val pubkeyHex = remember { keyRepository.getPubkeyHex() }
@@ -62,6 +66,7 @@ fun KeysScreen(
     }
     var nsec by remember { mutableStateOf<String?>(null) }
     var showNsecQr by remember { mutableStateOf(false) }
+    var showNpubQr by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
 
@@ -85,6 +90,10 @@ fun KeysScreen(
         )
     }
 
+    if (showNpubQr && pubkeyHex != null) {
+        QrCodeDialog(pubkeyHex = pubkeyHex, avatarUrl = avatarUrl, onDismiss = { showNpubQr = false })
+    }
+
     Scaffold(
         contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
         topBar = {
@@ -101,6 +110,7 @@ fun KeysScreen(
         Column(
             modifier = Modifier
                 .padding(padding)
+                .verticalScroll(rememberScrollState())
                 .padding(16.dp)
         ) {
             // Public key section
@@ -110,6 +120,12 @@ fun KeysScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.settings_public_key_description),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
             OutlinedCard(
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -126,7 +142,14 @@ fun KeysScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    IconButton(onClick = { showNpubQr = true }, enabled = pubkeyHex != null) {
+                        Icon(
+                            Icons.Outlined.QrCode,
+                            contentDescription = stringResource(R.string.cd_show_qr_code),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     IconButton(onClick = {
                         npub?.let {
                             clipboardManager.setText(AnnotatedString(it))

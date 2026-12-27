@@ -3265,6 +3265,7 @@ fun WispNavHost(
         composable(Routes.KEYS) {
             KeysScreen(
                 keyRepository = authViewModel.keyRepo,
+                avatarUrl = authViewModel.keyRepo.getPubkeyHex()?.let { feedViewModel.eventRepo.getProfileData(it)?.picture },
                 onBack = { navController.popBackStack() }
             )
         }
