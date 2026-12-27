@@ -46,6 +46,8 @@ data class ScrupleTx(
     val federationId: String? = null,
     /** Nostr pubkey of the other side for tips: who tipped us, or who we tipped. */
     val counterpartyPubkey: String? = null,
+    /** The note a mint restore found for this entry, which is not listed separately. */
+    val restoredNoteId: String? = null,
 )
 
 /**
@@ -111,11 +113,13 @@ class ScrupleTxHistory(private val context: Context) {
     /**
      * Merge recovered transactions (from mint restore or Nostr tip history) into the log
      * without duplicating existing entries. Returns the number of newly added entries.
+     * See [mergeRestoredTransactions] for [swapFeeGrains].
      */
     @Synchronized
-    fun mergeRestored(restored: List<ScrupleTx>): Int {
-        val (merged, addedCount) = mergeRestoredTransactions(_entries.value, restored, MAX_ENTRIES)
-        if (addedCount > 0) {
+    fun mergeRestored(restored: List<ScrupleTx>, swapFeeGrains: (federationId: String) -> Long = { 0L }): Int {
+        val (merged, addedCount) =
+            mergeRestoredTransactions(_entries.value, restored, MAX_ENTRIES, swapFeeGrains)
+        if (merged != _entries.value) {
             _entries.value = merged
             persist(merged)
         }

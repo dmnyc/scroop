@@ -95,6 +95,8 @@ import com.scroop.app.repo.scruple.MintClaimFailureKind
 import com.scroop.app.repo.scruple.ScrupleRepository
 import com.scroop.app.repo.scruple.ScrupleRestoreReport
 import com.scroop.app.repo.scruple.ScrupleRestoreState
+import com.scroop.app.repo.scruple.TipRestoreProgress
+import com.scroop.app.repo.scruple.formatTipRestoreProgress
 import com.scroop.app.repo.scruple.ScrupleTx
 import com.scroop.app.repo.scruple.ScrupleTxKind
 import com.scroop.app.repo.scruple.formatGrains
@@ -142,10 +144,12 @@ fun ScrupleWalletScreen(
     val snapshot by repo.snapshot.collectAsState()
     val isCheckingPending by repo.isCheckingPending.collectAsState()
     val blockedMintQuotes by repo.blockedMintQuotes.collectAsState()
+    val walletExists by repo.walletExists.collectAsState()
     val history by repo.transactions.collectAsState()
     val backupMnemonic by viewModel.scrupleBackupMnemonic.collectAsState()
     val restoreState by viewModel.scrupleRestoreState.collectAsState()
     val restoreReport by viewModel.scrupleRestoreReport.collectAsState()
+    val tipRestoreProgress by viewModel.scrupleTipRestoreProgress.collectAsState()
     var page by rememberSaveable { mutableStateOf("home") }
     val context = LocalContext.current
     val pubkey = viewModel.keyRepo.getPubkeyHex()
@@ -176,6 +180,11 @@ fun ScrupleWalletScreen(
 
     if (page == "restore") {
         val isRestoring = restoreState is ScrupleRestoreState.Restoring
+        // As it was on arrival: a restore creates the wallet partway through, and warning about
+        // that one would look like something went wrong.
+        val hasExistingWallet = rememberSaveable(pubkey) { walletExists }
+        val restoreScroll = rememberScrollState()
+        LaunchedEffect(isRestoring) { if (isRestoring) restoreScroll.animateScrollTo(0) }
         Scaffold(
             topBar = {
                 TopAppBar(
@@ -212,10 +221,11 @@ fun ScrupleWalletScreen(
                     .fillMaxSize()
                     .padding(padding)
                     .padding(horizontal = 16.dp)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(restoreScroll)
             ) {
+                (restoreState as? ScrupleRestoreState.Restoring)?.let { ScrupleRestoreProgress(it.statusMessage) }
                 ScrupleRestoreContent(
-                    hasExistingWallet = repo.hasWallet(),
+                    hasExistingWallet = hasExistingWallet,
                     currentBalanceGrains = snapshot?.totalUnspent?.value ?: 0L,
                     restoreState = restoreState,
                     onClearError = { viewModel.clearScrupleRestoreState() },
@@ -235,7 +245,9 @@ fun ScrupleWalletScreen(
         }
     }
 
-    if (!scrupleEnabled || scrupleState is WalletState.NotConnected) {
+    // Opening can wait for an old wallet to close, and isn't enabled until then.
+    val isOpening = scrupleState is WalletState.Connecting
+    if ((!scrupleEnabled && !isOpening) || scrupleState is WalletState.NotConnected) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -244,7 +256,7 @@ fun ScrupleWalletScreen(
         ) {
             switcherBar()
             ScrupleSetupContent(
-                hasExistingWallet = repo.hasWallet(),
+                hasExistingWallet = walletExists,
                 onCreateOrOpen = { viewModel.createScrupleWallet() },
                 onRestore = {
                     viewModel.clearScrupleRestoreState()
@@ -343,6 +355,7 @@ fun ScrupleWalletScreen(
                     eventRepo = viewModel.eventRepo,
                     onProfileClick = onProfileClick,
                     restoreReport = restoreReport,
+                    tipRestoreProgress = tipRestoreProgress,
                     onDismissRestoreReport = { viewModel.dismissScrupleRestoreReport() },
                     onSend = { page = "send" },
                     onReceive = { page = "receive" },
@@ -700,6 +713,7 @@ private fun ScrupleHomeContent(
     eventRepo: EventRepository?,
     onProfileClick: (String) -> Unit,
     restoreReport: ScrupleRestoreReport?,
+    tipRestoreProgress: TipRestoreProgress?,
     onDismissRestoreReport: () -> Unit,
     onSend: () -> Unit,
     onReceive: () -> Unit,
@@ -745,6 +759,15 @@ private fun ScrupleHomeContent(
             else "$federationCount federation${if (federationCount == 1) "" else "s"}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+
+    if (tipRestoreProgress != null) {
+        Spacer(Modifier.height(14.dp))
+        RestoreProgressCard(
+            title = "Restoring your tip history",
+            status = formatTipRestoreProgress(tipRestoreProgress),
+            note = "Your balance is ready to use. Keep Scroop open to finish the history."
         )
     }
 
@@ -2275,6 +2298,48 @@ private fun ScrupleShowBackupContent(repo: ScrupleRepository) {
 // ---------------------------------------------------------------------------
 
 @Composable
+private fun ScrupleRestoreProgress(status: String) {
+    Spacer(Modifier.height(16.dp))
+    RestoreProgressCard(
+        title = "Restoring your wallet",
+        status = status,
+        note = "This can take a minute. Keep Scroop open. Your wallet opens when your balance is back, " +
+            "then your tip history fills in."
+    )
+}
+
+@Composable
+private fun RestoreProgressCard(title: String, status: String, note: String) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = WheatGold.copy(alpha = 0.14f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(16.dp)
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.dp,
+                color = WheatGold
+            )
+            Spacer(Modifier.width(14.dp))
+            Column {
+                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(status, style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ScrupleRestoreContent(
     hasExistingWallet: Boolean,
     currentBalanceGrains: Long,
@@ -2350,21 +2415,18 @@ private fun ScrupleRestoreContent(
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
 
-    if (hasExistingWallet) {
+    if (hasExistingWallet && !isRestoring) {
         Spacer(Modifier.height(12.dp))
         Surface(
             shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+            color = MaterialTheme.colorScheme.surfaceVariant,
             modifier = Modifier.fillMaxWidth()
         ) {
+            val holding = if (currentBalanceGrains > 0L) " holding ${formatGrains(currentBalanceGrains)}" else ""
             Text(
-                if (currentBalanceGrains > 0L) {
-                    "A Scruple wallet (${formatGrains(currentBalanceGrains)}) already exists on this device. Entering a different phrase will replace it; entering the same phrase will rescan the mint."
-                } else {
-                    "A Scruple wallet already exists on this device. Entering a different phrase will replace it; entering the same phrase will rescan the mint."
-                },
+                "This device already has a Scruple wallet$holding. Restoring a different phrase replaces it. Restoring the same phrase checks the mint again.",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onErrorContainer,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(12.dp)
             )
         }
@@ -2516,27 +2578,6 @@ private fun ScrupleRestoreContent(
             Text("Restoring…", fontWeight = FontWeight.SemiBold)
         } else {
             Text("Restore wallet", fontWeight = FontWeight.SemiBold)
-        }
-    }
-
-    if (restoreState is ScrupleRestoreState.Restoring) {
-        Spacer(Modifier.height(14.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(16.dp),
-                strokeWidth = 2.dp,
-                color = WheatGold
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(
-                restoreState.statusMessage,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
     }
 }
