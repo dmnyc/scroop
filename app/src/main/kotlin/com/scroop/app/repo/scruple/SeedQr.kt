@@ -1,5 +1,7 @@
 package com.scroop.app.repo.scruple
 
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
 import java.security.MessageDigest
 
 /** Outcome of interpreting a scanned QR code as a Scruple recovery phrase. */
@@ -23,6 +25,9 @@ internal object SeedQr {
     private const val DIGITS_PER_WORD = 4
     private const val BITS_PER_WORD = 11
     private const val ENTROPY_BYTES = 32
+
+    /** A CompactSeedQR of 12 words. */
+    private const val SHORT_ENTROPY_BYTES = 16
 
     private val words: List<String> by lazy {
         val stream = checkNotNull(SeedQr::class.java.getResourceAsStream("/bip39/english.txt")) {
@@ -48,10 +53,13 @@ internal object SeedQr {
      * which is the only usable form for CompactSeedQR.
      */
     fun decode(text: String?, bytes: ByteArray?): SeedQrResult {
-        // Any 32 bytes form a valid CompactSeedQR, so ordinary 32-character text has to be
+        // Any 32 bytes form a valid CompactSeedQR, so ordinary 32-byte text has to be
         // ruled out first or it would silently turn into somebody's empty wallet.
-        if (bytes != null && bytes.size == ENTROPY_BYTES && !bytes.isPrintableAscii()) {
-            return SeedQrResult.Valid(phraseOf(indicesFromEntropy(bytes)))
+        if (bytes != null && !bytes.isText()) {
+            when (bytes.size) {
+                ENTROPY_BYTES -> return SeedQrResult.Valid(phraseOf(indicesFromEntropy(bytes)))
+                SHORT_ENTROPY_BYTES -> return SeedQrResult.Invalid(wrongLength(12))
+            }
         }
 
         val trimmed = text?.trim().orEmpty()
@@ -62,9 +70,7 @@ internal object SeedQr {
         } ?: return SeedQrResult.Invalid("This QR code isn't a recovery phrase or SeedQR.")
 
         if (indices.size != WORD_COUNT) {
-            return SeedQrResult.Invalid(
-                "Scruple wallets use 24 words. This QR code has ${indices.size}."
-            )
+            return SeedQrResult.Invalid(wrongLength(indices.size))
         }
         if (!hasValidChecksum(indices)) {
             return SeedQrResult.Invalid("This recovery phrase has an invalid checksum.")
@@ -86,7 +92,24 @@ internal object SeedQr {
 
     private fun phraseOf(indices: List<Int>): String = indices.joinToString(" ") { words[it] }
 
-    private fun ByteArray.isPrintableAscii(): Boolean = all { it in 0x20..0x7e }
+    private fun wrongLength(words: Int) = "Scruple wallets use 24 words. This QR code has $words."
+
+    /**
+     * Whether these bytes read as text rather than entropy. QR text is UTF-8, or Latin-1 in older
+     * encoders. Nearly any bytes are Latin-1, so that also has to be mostly plain ASCII, which
+     * random entropy has less than one chance in a million of being.
+     */
+    private fun ByteArray.isText(): Boolean {
+        val utf8 = try {
+            Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(this)).toString()
+        } catch (_: CharacterCodingException) {
+            null
+        }
+        if (utf8 != null) return utf8.isReadable()
+        return count { it in 0x20..0x7e } * 4 >= size * 3 && String(this, Charsets.ISO_8859_1).isReadable()
+    }
+
+    private fun String.isReadable(): Boolean = all { !it.isISOControl() || it == '\t' || it == '\n' || it == '\r' }
 
     private fun checksum(entropy: ByteArray): Byte =
         MessageDigest.getInstance("SHA-256").digest(entropy)[0]
@@ -98,16 +121,26 @@ internal object SeedQr {
             val set = (indices[bit / BITS_PER_WORD] shr (BITS_PER_WORD - 1 - bit % BITS_PER_WORD)) and 1
             packed[bit / 8] = (packed[bit / 8].toInt() or (set shl (7 - bit % 8))).toByte()
         }
-        return packed[ENTROPY_BYTES] == checksum(packed.copyOf(ENTROPY_BYTES))
+        val entropy = packed.copyOf(ENTROPY_BYTES)
+        return try {
+            packed[ENTROPY_BYTES] == checksum(entropy)
+        } finally {
+            entropy.fill(0)
+            packed.fill(0)
+        }
     }
 
     private fun indicesFromEntropy(entropy: ByteArray): List<Int> {
         val packed = entropy + checksum(entropy)
-        return List(WORD_COUNT) { word ->
-            (0 until BITS_PER_WORD).fold(0) { acc, i ->
-                val bit = word * BITS_PER_WORD + i
-                (acc shl 1) or ((packed[bit / 8].toInt() shr (7 - bit % 8)) and 1)
+        return try {
+            List(WORD_COUNT) { word ->
+                (0 until BITS_PER_WORD).fold(0) { acc, i ->
+                    val bit = word * BITS_PER_WORD + i
+                    (acc shl 1) or ((packed[bit / 8].toInt() shr (7 - bit % 8)) and 1)
+                }
             }
+        } finally {
+            packed.fill(0)
         }
     }
 }

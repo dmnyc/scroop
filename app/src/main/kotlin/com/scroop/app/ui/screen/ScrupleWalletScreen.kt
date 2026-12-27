@@ -96,6 +96,7 @@ import com.scroop.app.ui.component.ScrupleGreen
 import com.scroop.app.ui.component.ScrupleGreenBright
 import com.scroop.app.ui.component.ScrupleSeedQrExport
 import com.scroop.app.ui.component.ScrupleSeedQrScanDialog
+import com.scroop.app.ui.component.SecureWindowEffect
 import com.scroop.app.ui.component.rememberProfile
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.viewmodel.WalletState
@@ -1891,6 +1892,7 @@ private fun ScrupleBackupContent(
     mnemonic: String,
     onConfirm: () -> Unit
 ) {
+    SecureWindowEffect()
     val clipboard = LocalClipboardManager.current
 
     Column(
@@ -1959,6 +1961,7 @@ private fun ScrupleBackupContent(
 /** On-demand reveal from settings — fetches the phrase from the open wallet. */
 @Composable
 private fun ScrupleShowBackupContent(repo: ScrupleRepository) {
+    SecureWindowEffect()
     var mnemonic by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -1994,7 +1997,7 @@ private fun ScrupleShowBackupContent(repo: ScrupleRepository) {
         }
     }
     Spacer(Modifier.height(12.dp))
-    ScrupleSeedQrExport(mnemonic.orEmpty())
+    mnemonic?.takeIf { it.isNotBlank() }?.let { ScrupleSeedQrExport(it) }
     Spacer(Modifier.height(8.dp))
     Text(
         "Never share this phrase. Scroop never sends it anywhere.",
@@ -2023,6 +2026,7 @@ private fun ScrupleRestoreContent(
     var showAdvanced by rememberSaveable { mutableStateOf(false) }
     var showReplaceConfirm by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
+    SecureWindowEffect(enabled = phraseVisible)
 
     LaunchedEffect(restoreState) {
         if (restoreState is ScrupleRestoreState.Success) {

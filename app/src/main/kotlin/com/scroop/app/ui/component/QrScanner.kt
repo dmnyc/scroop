@@ -49,6 +49,24 @@ import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 
+/** The camera and barcode reader behind one [QrScanner], used only on the main thread. */
+private class ScannerSession {
+    private var release: (() -> Unit)? = null
+    var ended = false
+        private set
+
+    /** Sets how to let go of what this scanner opened, and nothing another scanner did. */
+    fun onEnd(release: () -> Unit) {
+        this.release = release
+    }
+
+    fun end() {
+        ended = true
+        release?.invoke()
+        release = null
+    }
+}
+
 /**
  * Reusable QR code scanner. Requests camera permission, shows a CameraX preview
  * with a viewfinder overlay, and invokes [onResult] exactly once with the raw
@@ -83,14 +101,14 @@ fun QrScanner(
     var hasCameraPermission by remember { mutableStateOf(false) }
     var scanned by remember { mutableStateOf(false) }
     val currentOnScan by rememberUpdatedState(onScan)
+    val session = remember { ScannerSession() }
 
     // The camera is bound to the host lifecycle, which outlives a dialog. Release it here so
     // it doesn't keep running, or deliver a late result, after the scanner is dismissed.
     DisposableEffect(Unit) {
         onDispose {
             scanned = true
-            val provider = ProcessCameraProvider.getInstance(context)
-            provider.addListener({ provider.get().unbindAll() }, ContextCompat.getMainExecutor(context))
+            session.end()
         }
     }
 
@@ -154,7 +172,14 @@ fun QrScanner(
                         val previewView = PreviewView(ctx)
                         val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                         cameraProviderFuture.addListener({
-                            val cameraProvider = cameraProviderFuture.get()
+                            // The camera can take long enough to start that the scanner is gone.
+                            if (session.ended) return@addListener
+                            val cameraProvider = try {
+                                cameraProviderFuture.get()
+                            } catch (e: Exception) {
+                                Log.e("QrScanner", "Camera unavailable", e)
+                                return@addListener
+                            }
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
@@ -187,6 +212,11 @@ fun QrScanner(
                                 }
                             }
 
+                            session.onEnd {
+                                analysis.clearAnalyzer()
+                                cameraProvider.unbind(preview, analysis)
+                                scanner.close()
+                            }
                             try {
                                 cameraProvider.unbindAll()
                                 cameraProvider.bindToLifecycle(

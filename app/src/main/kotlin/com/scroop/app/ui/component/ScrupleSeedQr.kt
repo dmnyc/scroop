@@ -41,13 +41,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import com.scroop.app.repo.scruple.SeedQr
 import com.scroop.app.repo.scruple.SeedQrResult
 
 /**
- * Recovery phrase export as a QR code. Hidden behind an explicit tap, and screenshots and
- * screen recording are blocked while the code is visible.
+ * Recovery phrase export as a QR code, hidden behind an explicit tap. The screens showing it also
+ * show the words, so they block screenshots themselves with [SecureWindowEffect].
  */
 @Composable
 fun ScrupleSeedQrExport(mnemonic: String, modifier: Modifier = Modifier) {
@@ -65,7 +67,6 @@ fun ScrupleSeedQrExport(mnemonic: String, modifier: Modifier = Modifier) {
             return@Column
         }
 
-        SecureWindowEffect()
         val showSeedQr = asSeedQr && seedQrDigits != null
         val content = if (showSeedQr) seedQrDigits.orEmpty() else mnemonic
         // SeedQR is meant to be copied by hand, so low error correction keeps the grid at 29x29.
@@ -119,7 +120,11 @@ fun ScrupleSeedQrExport(mnemonic: String, modifier: Modifier = Modifier) {
 fun ScrupleSeedQrScanDialog(onPhrase: (String) -> Unit, onDismiss: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
 
-    Dialog(onDismissRequest = onDismiss) {
+    // A dialog is its own window, so it has to block screenshots of the camera preview itself.
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
+    ) {
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = MaterialTheme.colorScheme.surface,
@@ -167,12 +172,12 @@ fun ScrupleSeedQrScanDialog(onPhrase: (String) -> Unit, onDismiss: () -> Unit) {
     }
 }
 
-/** Blocks screenshots, screen recording, and the recents preview while in composition. */
+/** Blocks screenshots, screen recording, and the recents preview while [enabled]. */
 @Composable
-private fun SecureWindowEffect() {
+internal fun SecureWindowEffect(enabled: Boolean = true) {
     val context = LocalContext.current
-    DisposableEffect(context) {
-        val window = context.findActivity()?.window
+    DisposableEffect(context, enabled) {
+        val window = if (enabled) context.findActivity()?.window else null
         val flag = WindowManager.LayoutParams.FLAG_SECURE
         val alreadySecure = window != null && window.attributes.flags and flag != 0
         if (!alreadySecure) window?.addFlags(flag)

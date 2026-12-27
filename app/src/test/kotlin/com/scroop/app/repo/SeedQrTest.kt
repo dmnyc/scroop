@@ -52,7 +52,32 @@ class SeedQrTest {
 
     @Test
     fun `does not mistake 32-character text for a compact seed`() {
-        assertInvalid("abcdefghijklmnopqrstuvwxyz123456", contains = "isn't a recovery phrase")
+        for (text in listOf(
+            "abcdefghijklmnopqrstuvwxyz123456",
+            "https://example.com/abcdefghijk\n",
+            "https://example.com/café/123456",
+            "scruple\twallet\r\nnotes 🎲 12345",
+            "日本語のテキスト二十"  + "ab"
+        )) {
+            assertEquals(text, 32, text.toByteArray().size)
+            assertInvalid(text, contains = "isn't a recovery phrase")
+        }
+        val latin1 = "https://example.com/café/1234567"
+        assertInvalid(latin1, latin1.toByteArray(Charsets.ISO_8859_1).also { assertEquals(32, it.size) }, "isn't a recovery phrase")
+    }
+
+    @Test
+    fun `random entropy is never taken for text`() {
+        val random = java.util.Random(1)
+        repeat(20_000) {
+            val bytes = ByteArray(32).also(random::nextBytes)
+            assertTrue(SeedQr.decode(null, bytes) is SeedQrResult.Valid)
+        }
+    }
+
+    @Test
+    fun `says how many words a short compact seed has`() {
+        assertInvalid(null, entropy.copyOf(16), contains = "has 12")
     }
 
     @Test
