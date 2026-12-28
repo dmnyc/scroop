@@ -684,10 +684,11 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
             bookmarkRepo.getHashtags(),
             relayHints = hints
         )
+        val privateContent = bookmarkRepo.getPrivateContent()
         accountScope.launch {
             val event = s.signEvent(
                 kind = com.scroop.app.nostr.Nip51.KIND_BOOKMARK_LIST,
-                content = "",
+                content = privateContent,
                 tags = tags
             )
             eventRepo.cacheEvent(event)

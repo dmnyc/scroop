@@ -7,9 +7,14 @@ import com.scroop.app.nostr.NostrEvent
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-class BookmarkRepository(private val context: Context, pubkeyHex: String? = null) {
-    private var prefs: SharedPreferences =
-        context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+class BookmarkRepository internal constructor(
+    pubkeyHex: String?,
+    private val openPrefs: (name: String) -> SharedPreferences
+) {
+    constructor(context: Context, pubkeyHex: String? = null) :
+        this(pubkeyHex, { context.getSharedPreferences(it, Context.MODE_PRIVATE) })
+
+    private var prefs: SharedPreferences = openPrefs(prefsName(pubkeyHex))
 
     private val _bookmarkedIds = MutableStateFlow<Set<String>>(emptySet())
     val bookmarkedIds: StateFlow<Set<String>> = _bookmarkedIds
@@ -17,6 +22,9 @@ class BookmarkRepository(private val context: Context, pubkeyHex: String? = null
     private var idSet = HashSet<String>()
     private var coordinateSet = HashSet<String>()
     private var hashtagSet = HashSet<String>()
+
+    /** The list's encrypted private bookmarks, kept as they are so an edit here doesn't delete them. */
+    private var privateContent: String = ""
     private var lastUpdated: Long = 0
 
     init {
@@ -31,6 +39,7 @@ class BookmarkRepository(private val context: Context, pubkeyHex: String? = null
         coordinateSet = HashSet(bookmarkList.coordinates)
         hashtagSet = HashSet(bookmarkList.hashtags)
         _bookmarkedIds.value = idSet.toSet()
+        privateContent = event.content
         lastUpdated = event.created_at
         saveToPrefs()
     }
@@ -53,17 +62,21 @@ class BookmarkRepository(private val context: Context, pubkeyHex: String? = null
     fun getCoordinates(): Set<String> = coordinateSet.toSet()
     fun getHashtags(): Set<String> = hashtagSet.toSet()
 
+    /** The encrypted private bookmarks, to republish with the list. Blank when there are none. */
+    fun getPrivateContent(): String = privateContent
+
     fun clear() {
         _bookmarkedIds.value = emptySet()
         idSet = HashSet()
         coordinateSet = HashSet()
         hashtagSet = HashSet()
+        privateContent = ""
         lastUpdated = 0
     }
 
     fun reload(pubkeyHex: String?) {
         clear()
-        prefs = context.getSharedPreferences(prefsName(pubkeyHex), Context.MODE_PRIVATE)
+        prefs = openPrefs(prefsName(pubkeyHex))
         loadFromPrefs()
     }
 
@@ -72,12 +85,16 @@ class BookmarkRepository(private val context: Context, pubkeyHex: String? = null
             .putStringSet("bookmark_ids", idSet.toSet())
             .putStringSet("bookmark_coords", coordinateSet.toSet())
             .putStringSet("bookmark_hashtags", hashtagSet.toSet())
+            .putString("bookmark_private", privateContent)
             .putLong("bookmark_updated", lastUpdated)
             .apply()
     }
 
     private fun loadFromPrefs() {
         lastUpdated = prefs.getLong("bookmark_updated", 0)
+        // Saved before private bookmarks were kept: accept the same list again to pick them up.
+        if (lastUpdated > 0 && !prefs.contains("bookmark_private")) lastUpdated--
+        privateContent = prefs.getString("bookmark_private", null).orEmpty()
         val ids = prefs.getStringSet("bookmark_ids", null)
         if (ids != null) {
             idSet = HashSet(ids)

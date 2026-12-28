@@ -103,6 +103,16 @@ fun SafetyScreen(
                 )
             }
 
+            val muteListUnreadable by muteRepo.unreadable.collectAsState()
+            if (muteListUnreadable && selectedTab != 0) {
+                Text(
+                    text = stringResource(R.string.safety_mute_list_unreadable),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)
+                )
+            }
+
             when (selectedTab) {
                 0 -> if (safetyPrefs != null && cachedNetwork != null) {
                     SafetyFiltersTab(
