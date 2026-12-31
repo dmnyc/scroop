@@ -50,6 +50,7 @@ import com.scroop.app.ui.component.noteReferenceRange
 import com.scroop.app.ui.component.parseDraftMedia
 import com.scroop.app.ui.component.pastedNoteReference
 import com.scroop.app.ui.component.removalRange
+import com.scroop.app.ui.component.trackedLinks
 import com.scroop.app.ui.component.sanitizeAltText
 import com.scroop.app.ui.component.toImetaEntry
 import com.scroop.app.ui.component.toVideoMeta
@@ -481,6 +482,30 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         }
         val text = value.text.removeRange(range)
         replaceContent(TextFieldValue(text, TextRange(moved(value.selection.start), moved(value.selection.end))))
+        detectHashtags(text)
+    }
+
+    /** Takes the tracking codes off these [urls] wherever they are in the text. */
+    fun cleanTrackedLinks(urls: Set<String>) {
+        val value = _content.value
+        var text = value.text
+        var selection = value.selection
+        // Last one first, so the earlier ones stay where they are.
+        for (link in trackedLinks(text).filter { it.url in urls }.asReversed()) {
+            val start = link.range.first
+            val end = link.range.last + 1
+            val delta = link.clean.length - link.url.length
+            fun moved(position: Int) = when {
+                position <= start -> position
+                position >= end -> position + delta
+                else -> minOf(position, start + link.clean.length)
+            }
+            shiftMentions(start, end, delta)
+            text = text.replaceRange(start, end, link.clean)
+            selection = TextRange(moved(selection.start), moved(selection.end))
+        }
+        if (text == value.text) return
+        replaceContent(TextFieldValue(text, selection))
         detectHashtags(text)
     }
 

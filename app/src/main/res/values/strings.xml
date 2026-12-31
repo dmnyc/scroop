@@ -91,6 +91,11 @@
     <string name="compose_publishing">Publishing…</string>
     <string name="compose_uploading">Uploading…</string>
     <string name="compose_attach_link">Attach the pasted link</string>
+    <plurals name="compose_clean_links">
+        <item quantity="one">Remove tracking from the link</item>
+        <item quantity="other">Remove tracking from %1$d links</item>
+    </plurals>
+    <string name="compose_clean_links_dismiss">Keep links as they are</string>
     <string name="compose_quote_looking_up">Looking up the note to quote…</string>
     <string name="compose_quote_not_found">Couldn\'t find that note, so it stays as a link.</string>
     <string name="compose_mining">Mining in progress…</string>
