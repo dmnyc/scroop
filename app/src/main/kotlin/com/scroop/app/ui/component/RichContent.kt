@@ -3470,9 +3470,10 @@ private suspend fun fetchOgData(url: String): OgData? = withContext(Dispatchers.
             if (!response.isSuccessful) return@withContext null
             val contentType = response.header("Content-Type") ?: ""
             if (!contentType.contains("text/html", ignoreCase = true)) return@withContext null
-            // Read only the first 32KB — OG tags are in <head>
+            // OG tags are in <head>, but some pages (YouTube, the Chrome Web Store) put
+            // hundreds of KB of inline script before them, so read up to 1MB.
             val body = response.body?.source()?.let { source ->
-                source.request(32 * 1024)
+                source.request(1024 * 1024)
                 source.buffer.snapshot().utf8()
             } ?: return@withContext null
 
