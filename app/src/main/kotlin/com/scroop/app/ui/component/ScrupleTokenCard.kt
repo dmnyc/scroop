@@ -176,7 +176,7 @@ private fun ValidScrupleTokenCard(
     var errorMessage by remember(token) { mutableStateOf<String?>(null) }
 
     val isRedeemedByUs = localRedeemed || (noteKeys.isNotEmpty() && noteKeys.all { it in claimedKeys })
-    val isSpentByOther = !isRedeemedByUs && (localSpent || (noteKeys.isNotEmpty() && noteKeys.all { it in spentKeys }))
+    val isSpentByOther = !isRedeemedByUs && (localSpent || noteKeys.any { it in spentKeys })
     val myPk = scrupleTipUi?.myScruplePubkeyHex?.invoke()?.lowercase()
     val isLockedToOther = localLockedToOther || (
         info.hasP2pk && myPk != null && info.notes.any { note ->

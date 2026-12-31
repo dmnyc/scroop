@@ -1031,6 +1031,7 @@
     <string name="scruple_token_taken_back_note">You took this token back.</string>
     <string name="scruple_token_missing">This token isn\'t saved on this device.</string>
     <string name="scruple_token_take_back">Take back</string>
+    <string name="scruple_token_take_back_failed">Couldn\'t take it back. Please try again.</string>
     <string name="scruple_token_take_back_note">Puts the eCash back in your wallet, minus the mint\'s fee. The token you shared stops working.</string>
     <string name="scruple_token_delete_note">You also have %1$s in sent tokens nobody has claimed. Take them back first, or you won\'t be able to.</string>
 </resources>

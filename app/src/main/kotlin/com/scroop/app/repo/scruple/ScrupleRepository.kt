@@ -2,12 +2,14 @@ package com.scroop.app.repo.scruple
 
 import android.content.Context
 import android.util.Log
+import com.scroop.app.R
 import com.scroop.app.repo.scruple.ScrupleRepository.Companion.DEFAULT_FEDERATION_URL
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -627,36 +629,75 @@ class ScrupleRepository(
         }
     }
 
-    /** Put an unclaimed token back in this wallet. The mint takes its usual fee. */
-    suspend fun takeBackSentToken(id: String): ReceiveReceipt {
-        val token = sentToken(id) ?: throw IllegalStateException("This token is no longer saved")
-        return receive(token, historyMemo = "Taken back")
-    }
+    /**
+     * Put an unclaimed token back in this wallet. The mint takes its usual fee. Once started it runs
+     * to the end, even if the screen that asked for it is closed.
+     */
+    suspend fun takeBackSentToken(id: String): ReceiveReceipt = mirrorScope.async {
+        withWalletLock {
+            val token = sentToken(id) ?: throw IllegalStateException(context.getString(R.string.scruple_token_missing))
+            receiveLocked(token, historyMemo = context.getString(R.string.scruple_token_taken_back))
+        }
+    }.await()
 
     /** Ask the mints which sent tokens and tips have been claimed. */
     suspend fun refreshSentTokens() {
         val waiting = transactions.value.filter { it.tokenState == SentTokenState.UNCLAIMED }
         for ((federationId, sent) in waiting.groupBy { it.federationId }) {
             val spent = spentNotes(federationId ?: continue, sent.flatMap { it.sentNotes }) ?: continue
-            settleSentTokens(spent, SentTokenState.CLAIMED)
+            if (spent.isEmpty()) continue
+            // Waits for any receive to finish, which may be what spent them.
+            withWalletLock { settleSpentTokens(spent) }
         }
     }
 
-    /** Whether someone has already claimed the token, or null if its mint isn't joined or can't say. */
-    suspend fun isTokenSpent(info: money.scruple.ecash.TokenInfo): Boolean? {
-        val notes = info.sentNotes().ifEmpty { return null }
-        return spentNotes(info.federationId, notes)?.isNotEmpty()
+    /** Record who spent the sent tokens that hold any of [spent]. Call with the wallet locked. */
+    private suspend fun settleSpentTokens(spent: Set<SentNote>) {
+        val w = wallet ?: return
+        for (tx in history.unclaimedWith(spent)) {
+            val notes = tx.sentNotes.toSet()
+            try {
+                val token = sentTokens.get(tx.id)
+                val swapPending = token != null && w.isReceiving(token)
+                val state = spentTokenState(sentTokens.isTakingBack(tx.id), swapPending)
+                if (state != null) {
+                    settleSentTokens(notes, state)
+                } else if (token != null) {
+                    // The mint gives the same answer to the same request, so this brings the money in
+                    // if it was us. It says no if it wasn't.
+                    receiveLocked(token, historyMemo = context.getString(R.string.scruple_token_taken_back))
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (isAlreadySpent(e)) settleSentTokens(notes, SentTokenState.CLAIMED)
+                else Log.w(TAG, "Couldn't tell who claimed a sent token: ${e.message}")
+            }
+        }
     }
+
+    /** Whether the SDK has a swap of [token] that hasn't finished. */
+    private fun ScrupleWallet.isReceiving(token: String): Boolean =
+        state.value.pendingReceives.any { it.token == token.trim() }
+
+    /** The notes of a token that have already been claimed, or null if its mint isn't joined or can't say. */
+    suspend fun spentNotesOf(info: money.scruple.ecash.TokenInfo): Set<SentNote>? =
+        spentNotes(info.federationId, info.sentNotes().ifEmpty { return null })
 
     /**
      * The ones of [notes] that are spent, or null if unknown. Only a joined mint is asked: a token's
      * own address could be anything, and reading a post shouldn't contact it.
      */
     private suspend fun spentNotes(federationId: String, notes: List<SentNote>): Set<SentNote>? {
-        val url = advertisedMints.firstOrNull { it.fedId.equals(federationId, ignoreCase = true) }?.url ?: return null
+        val federation = (wallet?.state?.value ?: _snapshot.value)?.federations
+            ?.firstOrNull { it.federationId.equals(federationId, ignoreCase = true) } ?: return null
+        // One address per guardian, so that none of them is counted twice.
+        val guardians = federation.info.guardians.distinctBy { it.guardianId }.map { it.url }
+            .filter { it.isNotBlank() }.distinct()
+            .ifEmpty { federation.guardianUrls }
         return withContext(ioDispatcher) {
             try {
-                spentNoteChecker.spent(url, notes)
+                spentNoteChecker.spent(guardians, federation.info.threshold, notes)
             } catch (e: java.io.IOException) {
                 Log.w(TAG, "Couldn't check for claimed tokens: ${e.message}")
                 null
@@ -729,28 +770,54 @@ class ScrupleRepository(
         historyMemo: String = "",
         timestampSec: Long = System.currentTimeMillis() / 1000,
     ): ReceiveReceipt =
-        withWalletLock {
-            Log.i(TAG, "receive: token prefix=${token.take(12)}… len=${token.length} tip=$isTip")
-            try {
-                val receipt = requireWallet().receive(token)
-                Log.i(TAG, "receive ok: ${receipt.note.amount.value} grains (fed=${receipt.note.federationId.take(12)})")
-                history.record(
-                    kind = if (isTip) ScrupleTxKind.TIP_RECEIVED else ScrupleTxKind.RECEIVED,
-                    amountGrains = receipt.note.amount.value,
-                    memo = historyMemo,
-                    federationId = receipt.note.federationId,
-                    counterpartyPubkey = if (isTip) tipperPubkey else null,
-                    id = historyId,
-                    timestampSec = timestampSec,
-                )
-                // One of our own tokens, claimed before anyone else did.
-                inspectToken(token)?.sentNotes()?.let { settleSentTokens(it.toSet(), SentTokenState.TAKEN_BACK) }
-                receipt
-            } catch (e: Exception) {
-                Log.e(TAG, "receive failed", e)
-                throw e
+        withWalletLock { receiveLocked(token, isTip, tipperPubkey, historyId, historyMemo, timestampSec) }
+
+    /** [receive] for a caller that already holds the wallet lock. */
+    private suspend fun receiveLocked(
+        token: String,
+        isTip: Boolean = false,
+        tipperPubkey: String? = null,
+        historyId: String? = null,
+        historyMemo: String = "",
+        timestampSec: Long = System.currentTimeMillis() / 1000,
+    ): ReceiveReceipt {
+        Log.i(TAG, "receive: token prefix=${token.take(12)}… len=${token.length} tip=$isTip")
+        val w = requireWallet()
+        // One of our own tokens, that nobody else has claimed yet as far as we know.
+        val ownNotes = inspectToken(token)?.sentNotes().orEmpty().toSet()
+        val own = history.unclaimedWith(ownNotes).map { it.id }
+        setTakingBack(own, true)
+        try {
+            val receipt = w.receive(token)
+            Log.i(TAG, "receive ok: ${receipt.note.amount.value} grains (fed=${receipt.note.federationId.take(12)})")
+            history.record(
+                kind = if (isTip) ScrupleTxKind.TIP_RECEIVED else ScrupleTxKind.RECEIVED,
+                amountGrains = receipt.note.amount.value,
+                memo = historyMemo,
+                federationId = receipt.note.federationId,
+                counterpartyPubkey = if (isTip) tipperPubkey else null,
+                id = historyId,
+                timestampSec = timestampSec,
+            )
+            if (own.isNotEmpty()) settleSentTokens(ownNotes, SentTokenState.TAKEN_BACK)
+            return receipt
+        } catch (e: Exception) {
+            Log.e(TAG, "receive failed", e)
+            // It failed before the mint was asked to swap it, so it wasn't us if it gets spent.
+            if (own.isNotEmpty() && runCatching { w.refresh() }.isSuccess && !w.isReceiving(token)) {
+                setTakingBack(own, false)
             }
+            throw e
         }
+    }
+
+    private fun setTakingBack(ids: List<String>, takingBack: Boolean) {
+        try {
+            sentTokens.setTakingBack(ids, takingBack)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save that a token is being taken back", e)
+        }
+    }
 
     suspend fun requestMintQuote(amount: Grains, federationId: String? = null): MintQuote = withWalletLock {
         val w = requireWallet()
@@ -1204,6 +1271,13 @@ class ScrupleRepository(
         }
     }
 }
+
+/** Whether the mint refused a token because it was claimed before. */
+internal fun isAlreadySpent(e: Throwable): Boolean =
+    e is money.scruple.ecash.ScrupleError.ApiError && e.code == NULLIFIER_ALREADY_SPENT
+
+/** The SIP-0002 gateway's error code for it. */
+private const val NULLIFIER_ALREADY_SPENT = 4002
 
 /**
  * Serializes Scruple SDK operations on a non-immediate dispatcher ([Dispatchers.IO]).

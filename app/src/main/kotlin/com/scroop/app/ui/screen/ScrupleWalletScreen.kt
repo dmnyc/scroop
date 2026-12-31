@@ -89,6 +89,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.scroop.app.R
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -116,6 +119,7 @@ import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.repo.scruple.formatMintErrorForUser
 import com.scroop.app.repo.scruple.formatRestoreSummaryMessage
 import com.scroop.app.repo.scruple.guardianHosts
+import com.scroop.app.repo.scruple.isAlreadySpent
 import com.scroop.app.repo.scruple.isPendingForUi
 import com.scroop.app.repo.scruple.joinResultMessage
 import com.scroop.app.repo.scruple.normalizeGuardianUrl
@@ -169,16 +173,22 @@ fun ScrupleWalletScreen(
     val tipRestoreProgress by viewModel.scrupleTipRestoreProgress.collectAsState()
     var page by rememberSaveable { mutableStateOf("home") }
     var sentTokenId by rememberSaveable { mutableStateOf<String?>(null) }
+    var sentTokenParent by rememberSaveable { mutableStateOf("home") }
     val onSentToken: (String) -> Unit = {
         sentTokenId = it
+        sentTokenParent = page
         page = "token"
     }
+    val parentOf: (String) -> String = { if (it == "token") sentTokenParent else scrupleParentPage(it) }
     // Learn of claims while the wallet is on screen.
     val awaitingClaim = snapshot != null && history.any { it.tokenState == SentTokenState.UNCLAIMED }
-    LaunchedEffect(awaitingClaim) {
-        while (awaitingClaim) {
-            repo.refreshSentTokens()
-            delay(30_000)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(awaitingClaim, lifecycleOwner) {
+        if (awaitingClaim) lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                repo.refreshSentTokens()
+                delay(30_000)
+            }
         }
     }
     val context = LocalContext.current
@@ -239,7 +249,7 @@ fun ScrupleWalletScreen(
                                 if (!isRestoring) {
                                     viewModel.clearScrupleRestoreState()
                                     // Before setup there is no Settings page to return to.
-                                    page = if (scrupleEnabled) scrupleParentPage(page) else "home"
+                                    page = if (scrupleEnabled) parentOf(page) else "home"
                                 }
                             },
                             enabled = !isRestoring
@@ -374,6 +384,7 @@ fun ScrupleWalletScreen(
             ScrupleHomeHeader(
                 onRefresh = {
                     scope.launch { repo.refresh() }
+                    scope.launch { repo.refreshSentTokens() }
                     repo.triggerPendingCheck(force = true)
                 },
                 onSettings = { page = "settings" }
@@ -442,7 +453,7 @@ fun ScrupleWalletScreen(
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = { page = scrupleParentPage(page) }) {
+                    IconButton(onClick = { page = parentOf(page) }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }
@@ -514,7 +525,7 @@ fun ScrupleWalletScreen(
                     repo = repo,
                     tx = history.firstOrNull { it.id == sentTokenId },
                     onPostToNostr = onPostToNostr,
-                    onDone = { page = "home" }
+                    onDone = { page = sentTokenParent }
                 )
                 "showbackup" -> ScrupleShowBackupContent(repo)
                 "relaybackup" -> ScrupleRelayBackupContent(viewModel)
@@ -1474,6 +1485,7 @@ private fun SentTokenContent(
     var loaded by remember(tx?.id) { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    val takeBackFailed = stringResource(R.string.scruple_token_take_back_failed)
     LaunchedEffect(tx?.id) {
         token = tx?.let { repo.sentToken(it.id) }
         loaded = true
@@ -1513,9 +1525,9 @@ private fun SentTokenContent(
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        error = e.message
-                        // It may have failed because someone claimed the token first.
-                        repo.refreshSentTokens()
+                        error = e.message ?: takeBackFailed
+                        // Someone claimed the token first, so show that instead.
+                        if (isAlreadySpent(e)) repo.refreshSentTokens()
                     }
                     busy = false
                 }

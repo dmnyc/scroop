@@ -9,17 +9,21 @@ import com.scroop.app.repo.scruple.SentNote
 import com.scroop.app.repo.scruple.SentTokenState
 import com.scroop.app.repo.scruple.SentTokenStore
 import com.scroop.app.repo.scruple.SpentNoteChecker
+import com.scroop.app.repo.scruple.isAlreadySpent
+import com.scroop.app.repo.scruple.spentTokenState
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import money.scruple.ecash.ScrupleError
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -129,17 +133,97 @@ class SentTokensTest {
         val sizes = mutableListOf<Int>()
         val notes = (1..40).map { note(it) } + note(1, tree = 1)
         val spent = setOf(note(3), note(39), note(1, tree = 1))
-        assertEquals(spent, mint(spent, sizes).spent("https://mint.example.com/", notes))
+        assertEquals(spent, mint(spent, sizes).spent(listOf("https://mint.example.com/"), 1, notes))
         assertEquals(listOf(32, 32, 32), sizes)
     }
 
     @Test
     fun `a mint that can't say is not taken as unclaimed or claimed`() {
         val url = "https://mint.example.com"
-        assertThrows(IOException::class.java) { mint(emptySet(), code = 429).spent(url, listOf(note(1))) }
-        assertThrows(IOException::class.java) { mint(emptySet()) { "<html>" }.spent(url, listOf(note(1))) }
+        assertThrows(IOException::class.java) { mint(emptySet(), code = 429).spent(listOf(url), 1, listOf(note(1))) }
+        assertThrows(IOException::class.java) { mint(emptySet()) { "<html>" }.spent(listOf(url), 1, listOf(note(1))) }
         assertThrows(IOException::class.java) {
-            mint(emptySet()) { """{"tree_id":0,"states":["SPENT"]}""" }.spent(url, listOf(note(1)))
+            mint(emptySet()) { """{"tree_id":0,"states":["SPENT"]}""" }.spent(listOf(url), 1, listOf(note(1)))
         }
+    }
+
+    /** Guardians that each say these notes are spent, or null for one that is down. Records who was asked. */
+    private fun guardians(answers: Map<String, Set<SentNote>?>, asked: MutableList<String> = mutableListOf()) =
+        SpentNoteChecker {
+            OkHttpClient.Builder().addInterceptor { chain ->
+                val host = chain.request().url.host
+                asked += host
+                val spent = answers.getValue(host)
+                val request = Json.parseToJsonElement(Buffer().also { chain.request().body!!.writeTo(it) }.readUtf8()).jsonObject
+                val states = request["nullifiers"]!!.jsonArray.map {
+                    if (spent != null && SentNote(0, it.jsonPrimitive.content) in spent) "\"SPENT\"" else "\"UNSPENT\""
+                }
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(if (spent == null) 503 else 200).message("")
+                    .body("""{"tree_id":0,"states":$states}""".toResponseBody()).build()
+            }.build()
+        }
+
+    private fun SpentNoteChecker.ask(hosts: Set<String>, threshold: Int, vararg notes: SentNote) =
+        spent(hosts.map { "https://$it" }, threshold, notes.toList())
+
+    @Test
+    fun `one guardian can't have a token called claimed`() {
+        val lying = mapOf("a" to setOf(note(1)), "b" to emptySet(), "c" to emptySet(), "d" to emptySet(), "e" to emptySet())
+        // They are asked in random order.
+        repeat(20) { assertEquals(emptySet<SentNote>(), guardians(lying).ask(lying.keys, 4, note(1))) }
+    }
+
+    @Test
+    fun `enough guardians agree even if one is wrong or down`() {
+        val spent = setOf(note(1))
+        for (odd in listOf(emptySet<SentNote>(), null)) {
+            val answers = mapOf("a" to odd, "b" to spent, "c" to spent, "d" to spent, "e" to spent)
+            repeat(20) { assertEquals(spent, guardians(answers).ask(answers.keys, 4, note(1), note(2))) }
+        }
+    }
+
+    @Test
+    fun `too few answers say nothing`() {
+        val spent = setOf(note(1))
+        val answers = mapOf("a" to null, "b" to null, "c" to spent, "d" to spent, "e" to spent)
+        assertThrows(IOException::class.java) { guardians(answers).ask(answers.keys, 4, note(1)) }
+        assertThrows(IOException::class.java) { guardians(answers).ask(setOf("c"), 4, note(1)) }
+        assertThrows(IOException::class.java) { guardians(answers).ask(emptySet(), 0, note(1)) }
+    }
+
+    @Test
+    fun `no more guardians are asked than needed`() {
+        val asked = mutableListOf<String>()
+        val answers = ('a'..'e').associate { "$it" to setOf(note(1)) }
+        guardians(answers, asked).ask(answers.keys, 4, note(1))
+        assertEquals(4, asked.size)
+    }
+
+    @Test
+    fun `a spent token being taken back is only called claimed when the mint refuses it`() {
+        assertEquals(SentTokenState.CLAIMED, spentTokenState(takingBack = false, swapPending = false))
+        assertEquals(SentTokenState.TAKEN_BACK, spentTokenState(takingBack = true, swapPending = false))
+        assertNull(spentTokenState(takingBack = true, swapPending = true))
+        assertTrue(isAlreadySpent(ScrupleError.ApiError(409, 4002, "nullifier already spent")))
+        assertFalse(isAlreadySpent(ScrupleError.TransportError("timeout")))
+        assertFalse(isAlreadySpent(ScrupleError.ApiError(503, 5001, "unavailable")))
+    }
+
+    @Test
+    fun `taking a token back is remembered until it is settled or fails`() {
+        val file = FakeSharedPreferences()
+        val store = SentTokenStore { file }
+        store.save("a", "token")
+        store.setTakingBack(listOf("a"), true)
+        val reopened = SentTokenStore { file }
+        assertTrue(reopened.isTakingBack("a"))
+        assertFalse(reopened.isTakingBack("b"))
+        reopened.setTakingBack(listOf("a"), false)
+        assertFalse(reopened.isTakingBack("a"))
+        assertEquals("token", reopened.get("a"))
+        reopened.setTakingBack(listOf("a"), true)
+        reopened.remove(listOf("a"))
+        assertTrue(file.values.isEmpty())
     }
 }
