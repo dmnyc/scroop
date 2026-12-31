@@ -307,11 +307,7 @@ internal fun mergeRestoredTransactions(
     val addedCount = added.count { it.id in combinedIds }
     if (combined == existing) return existing.take(maxEntries) to 0
 
-    val dated = combined
-        .filter { it.timestampSec > 0L }
-        .sortedByDescending { it.timestampSec }
-    val undated = combined.filter { it.timestampSec <= 0L }
-    val merged = (dated + undated).take(maxEntries)
+    val merged = newestFirst(combined).take(maxEntries)
     return merged to addedCount
 }
 

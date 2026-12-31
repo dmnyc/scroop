@@ -1,5 +1,6 @@
 package com.scroop.app.ui.component
 
+import com.scroop.app.repo.scruple.HiddenEcash
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -62,5 +63,32 @@ class RichContentScrupleTokenTest {
         assertEquals(emptyList<String>(), scrupleTokens(content))
         assertEquals(1, parseContent(content).size)
         assertTrue(parseContent(content)[0] is ContentSegment.TextSegment)
+    }
+
+    @Test
+    fun `token hidden in an emoji gets a card after the text`() {
+        val segments = parseContent("gm ${HiddenEcash.hide(sampleToken, "🌾")} friends")
+        assertEquals(
+            listOf(
+                ContentSegment.TextSegment("gm 🌾 friends"),
+                ContentSegment.ScrupleTokenSegment(sampleToken, hiddenInEmoji = true),
+            ),
+            segments,
+        )
+    }
+
+    @Test
+    fun `hidden token's card doesn't split a sentence with a hashtag but comes before an image`() {
+        val segments = parseContent("gm ${HiddenEcash.hide(sampleToken, "🌾")} #scruple fans\nhttps://example.com/a.jpg")
+        assertEquals(
+            listOf("TextSegment", "HashtagSegment", "TextSegment", "ScrupleTokenSegment", "ImageSegment"),
+            segments.map { it::class.simpleName },
+        )
+    }
+
+    @Test
+    fun `same hidden token repeated gets one card`() {
+        val hidden = HiddenEcash.hide(sampleToken, "🌾")
+        assertEquals(listOf(sampleToken), scrupleTokens("$hidden #a $hidden\nhttps://example.com/a.jpg\n$hidden"))
     }
 }

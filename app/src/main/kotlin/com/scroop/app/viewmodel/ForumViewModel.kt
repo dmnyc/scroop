@@ -6,6 +6,8 @@ import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.scroop.app.media.MediaNotCleanException
+import com.scroop.app.media.uploadErrorText
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
 import com.scroop.app.nostr.LocalSigner
@@ -1115,7 +1117,11 @@ class ForumViewModel(app: Application) : AndroidViewModel(app) {
             return Result.failure(IllegalStateException("File exceeds ${maxMb} MiB upload limit."))
         }
         return runCatching {
-            apiClient.uploadMedia(_serverUrl.value, cfg.blossomUrl, bytes, mimeType, signer)
+            try {
+                apiClient.uploadMedia(_serverUrl.value, cfg.blossomUrl, bytes, mimeType, signer)
+            } catch (e: MediaNotCleanException) {
+                throw Exception(uploadErrorText(getApplication(), e), e)
+            }
         }.onFailure {
             _actionError.tryEmit(it.message ?: "Media upload failed.")
         }
