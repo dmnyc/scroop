@@ -1,6 +1,7 @@
 package com.scroop.app.ui.component
 
 import com.scroop.app.nostr.NostrEvent
+import com.scroop.app.repo.Gif
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -103,5 +104,16 @@ class ComposerAttachmentsTest {
         val (image, text) = quotePreview(event)
         assertEquals("https://x/raw", image?.url)
         assertEquals("look", text)
+    }
+
+    @Test
+    fun `a picked GIF is described by its title and size`() {
+        val gif = Gif("https://image.nostr.build/a.gif", "https://image.nostr.build/a-240.webp", 480.0, 270.0, " Good morning ")
+        val media = ComposerMedia(gif)
+        assertEquals(
+            listOf(listOf("imeta", "url ${gif.url}", "dim 480x270", "alt Good morning")),
+            imetaTags(listOf(media))
+        )
+        assertEquals(null, ComposerMedia(gif.copy(title = "  ")).alt)
     }
 }

@@ -2,6 +2,7 @@ package com.scroop.app.ui.component
 
 import com.scroop.app.nostr.Nip68
 import com.scroop.app.nostr.Nip71
+import com.scroop.app.repo.Gif
 import kotlinx.serialization.Serializable
 
 /**
@@ -30,6 +31,16 @@ private val videoUrlExtensions = setOf("mp4", "m4v", "mov", "webm", "mkv", "avi"
 
 private fun urlExtension(url: String): String =
     url.substringBefore('#').substringBefore('?').substringAfterLast('/').substringAfterLast('.', "").lowercase()
+
+/**
+ * A [gif] from the picker. Its title is the description until the person writes their own.
+ * The rest of what an `imeta` tag says is read from the file later.
+ */
+fun ComposerMedia(gif: Gif) = ComposerMedia(
+    url = gif.url,
+    dim = "${gif.width.toInt()}x${gif.height.toInt()}",
+    alt = sanitizeAltText(gif.title)
+)
 
 private val urlRegex = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
 

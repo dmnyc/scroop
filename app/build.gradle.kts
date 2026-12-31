@@ -35,6 +35,9 @@ android {
         }
 
         buildConfigField("String", "BREEZ_API_KEY", "\"${prop("breez.api.key") ?: ""}\"")
+        // For the GIF picker, which is hidden without it.
+        val gifsApiKey = prop("gifs.api.key") ?: prop("GIFS_NOSTR_BUILD_API_KEY") ?: ""
+        buildConfigField("String", "GIFS_NOSTR_BUILD_API_KEY", "\"${gifsApiKey.trim()}\"")
         buildConfigField("String", "BREEZ_SDK_VERSION", "\"${libs.versions.breez.sdk.spark.get()}\"")
     }
 
@@ -111,6 +114,7 @@ android {
 dependencies {
     testImplementation(libs.kotlinx.serialization.json)
     testImplementation("junit:junit:4.13.2")
+    testImplementation(libs.okhttp.mockwebserver)
 
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
