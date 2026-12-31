@@ -433,6 +433,9 @@ fun WalletScreen(
             }
         }
     ) { padding ->
+        val phraseNotSaved = if (viewModel.phraseNotSaved.collectAsState().value) {
+            stringResource(R.string.wallet_phrase_not_saved)
+        } else null
         when (walletState) {
             is WalletState.NotConnected,
             is WalletState.Connecting,
@@ -442,6 +445,7 @@ fun WalletScreen(
                 if (currentPage is WalletPage.RestoreFromRelay) {
                     RestoreFromRelayContent(
                         status = viewModel.restoreFromRelayStatus.collectAsState().value,
+                        error = phraseNotSaved ?: viewModel.sendError.collectAsState().value,
                         onSearch = { viewModel.searchRelayBackup() },
                         onRestore = { viewModel.restoreFromRelayBackup() },
                         onSelectBackup = { viewModel.selectBackupToRestore(it) },
@@ -514,7 +518,7 @@ fun WalletScreen(
                                 nwcRestoreState = viewModel.nwcRestoreState.collectAsState().value,
                                 onConnectionStringChange = { viewModel.updateConnectionString(it) },
                                 onConnect = { viewModel.connectNwcWallet() },
-                                onDisconnect = { viewModel.disconnectWallet() },
+                                onDisconnect = { viewModel.cancelNwcSetup() },
                                 onRestoreFromBackup = { viewModel.restoreFromNwcBackup() },
                                 onDismissRestore = { viewModel.dismissNwcRestore() },
                                 onClose = { viewModel.navigateHome() }
@@ -522,7 +526,10 @@ fun WalletScreen(
                             is WalletPage.SparkSetup -> SparkSetupContent(
                                 walletState = walletState,
                                 statusLines = viewModel.statusLines.collectAsState().value,
+                                hasPreviousWallet = remember(walletState) { viewModel.hasPreviousSparkWallet() },
+                                phraseNotSaved = phraseNotSaved,
                                 onClose = { viewModel.navigateHome() },
+                                onUsePreviousWallet = { viewModel.usePreviousSparkWallet() },
                                 onCreateWallet = { viewModel.generateSparkWallet() },
                                 onRestoreFromSeed = { viewModel.navigateTo(WalletPage.SparkRestoreSeed) },
                                 onRestoreFromRelay = {
@@ -532,7 +539,7 @@ fun WalletScreen(
                             )
                             is WalletPage.SparkRestoreSeed -> SparkRestoreSeedContent(
                                 restoreMnemonic = viewModel.restoreMnemonic.collectAsState().value,
-                                error = viewModel.sendError.collectAsState().value,
+                                error = phraseNotSaved ?: viewModel.sendError.collectAsState().value,
                                 walletState = walletState,
                                 statusLines = viewModel.statusLines.collectAsState().value,
                                 onRestoreMnemonicChange = { viewModel.updateRestoreMnemonic(it) },
@@ -837,6 +844,7 @@ fun WalletScreen(
                     )
                     is WalletPage.RestoreFromRelay -> RestoreFromRelayContent(
                         status = viewModel.restoreFromRelayStatus.collectAsState().value,
+                        error = phraseNotSaved ?: viewModel.sendError.collectAsState().value,
                         onSearch = { viewModel.searchRelayBackup() },
                         onRestore = { viewModel.restoreFromRelayBackup() },
                         onSelectBackup = { viewModel.selectBackupToRestore(it) },
@@ -4071,7 +4079,10 @@ private fun SparkOptionRow(
 private fun SparkSetupContent(
     walletState: WalletState,
     statusLines: List<String>,
+    hasPreviousWallet: Boolean,
+    phraseNotSaved: String?,
     onClose: () -> Unit,
+    onUsePreviousWallet: () -> Unit,
     onCreateWallet: () -> Unit,
     onRestoreFromSeed: () -> Unit,
     onRestoreFromRelay: () -> Unit
@@ -4175,6 +4186,15 @@ private fun SparkSetupContent(
             exit = shrinkVertically() + fadeOut()
         ) {
             Column {
+                if (hasPreviousWallet) {
+                    SparkOptionRow(
+                        icon = Icons.Outlined.History,
+                        title = stringResource(R.string.wallet_previous_title),
+                        subtitle = stringResource(R.string.wallet_previous_subtitle),
+                        onClick = onUsePreviousWallet
+                    )
+                    Spacer(Modifier.height(12.dp))
+                }
                 SparkOptionRow(
                     icon = Icons.Outlined.Add,
                     title = stringResource(R.string.wallet_create_title),
@@ -4198,10 +4218,11 @@ private fun SparkSetupContent(
             }
         }
 
-        if (walletState is WalletState.Error) {
+        val error = phraseNotSaved ?: (walletState as? WalletState.Error)?.message
+        if (error != null) {
             Spacer(Modifier.height(16.dp))
             Text(
-                walletState.message,
+                error,
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodySmall
             )
@@ -5545,6 +5566,7 @@ private fun BackupToRelayContent(
 @Composable
 private fun RestoreFromRelayContent(
     status: RestoreFromRelayStatus,
+    error: String?,
     onSearch: () -> Unit,
     onRestore: () -> Unit,
     onSelectBackup: (BackupEntry) -> Unit,
@@ -5651,6 +5673,16 @@ private fun RestoreFromRelayContent(
                 )
 
                 Spacer(Modifier.height(24.dp))
+
+                if (error != null) {
+                    Text(
+                        error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(16.dp))
+                }
 
                 Button(
                     onClick = onRestore,

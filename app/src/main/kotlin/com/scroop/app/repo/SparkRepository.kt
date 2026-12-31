@@ -1,6 +1,7 @@
 package com.scroop.app.repo
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -59,6 +60,66 @@ import com.scroop.app.BuildConfig
 import com.scroop.app.nostr.Keys
 import java.io.File
 import java.security.SecureRandom
+
+private const val KEY_MNEMONIC = "spark_mnemonic"
+private const val KEY_SEED_ACKED = "seed_backup_acked"
+
+/** Phrases that were current before, oldest first, one per line. In the same file as the current one. */
+private const val KEY_KEPT_PHRASES = "spark_kept_mnemonics"
+
+private fun normalizePhrase(phrase: String): String =
+    phrase.trim().lowercase().replace(Regex("\\s+"), " ")
+
+/** Phrases that were current before, oldest first. Empty if they can't be read. */
+internal fun keptPhrases(prefs: SharedPreferences): List<String> =
+    runCatching { prefs.getString(KEY_KEPT_PHRASES, null) }.getOrNull().orEmpty().lines().filter { it.isNotBlank() }
+
+/**
+ * Make [mnemonic] the current phrase, or null to have none. A different phrase already stored may
+ * be the only copy of a wallet's money, so it is kept, in the same write. The backup ack was for
+ * the old phrase, so it goes.
+ *
+ * False if the old phrase can't be read or either one can't be saved. Then nothing has changed.
+ */
+internal fun replacePhrase(prefs: SharedPreferences, mnemonic: String?): Boolean {
+    val old: String?
+    val oldKept: String?
+    val oldAcked: Boolean
+    try {
+        old = prefs.getString(KEY_MNEMONIC, null)
+        oldKept = prefs.getString(KEY_KEPT_PHRASES, null)
+        oldAcked = prefs.getBoolean(KEY_SEED_ACKED, false)
+    } catch (e: Exception) {
+        return false // stored, but it can't be decrypted
+    }
+    val current = mnemonic?.let(::normalizePhrase)
+    val kept = (oldKept.orEmpty().lines() + listOfNotNull(old).map(::normalizePhrase))
+        .filter { it.isNotBlank() && it != current }
+        .distinct()
+        .joinToString("\n")
+        .ifEmpty { null }
+
+    fun write(phrase: String?, keptPhrases: String?, acked: Boolean): Boolean = try {
+        val edit = prefs.edit()
+            .putOrRemove(KEY_MNEMONIC, phrase)
+            .putOrRemove(KEY_KEPT_PHRASES, keptPhrases)
+        if (acked) edit.putBoolean(KEY_SEED_ACKED, true) else edit.remove(KEY_SEED_ACKED)
+        // commit, not apply: only commit says whether it reached the disk.
+        edit.commit() &&
+            prefs.getString(KEY_MNEMONIC, null) == phrase &&
+            prefs.getString(KEY_KEPT_PHRASES, null) == keptPhrases
+    } catch (e: Exception) {
+        false
+    }
+
+    if (write(mnemonic, kept, acked = false)) return true
+    // A commit that fails has still changed the copy in memory, so put that back.
+    write(old, oldKept, oldAcked)
+    return false
+}
+
+private fun SharedPreferences.Editor.putOrRemove(key: String, value: String?): SharedPreferences.Editor =
+    if (value != null) putString(key, value) else remove(key)
 
 class SparkRepository(
     private val context: Context,
@@ -158,7 +219,7 @@ class SparkRepository(
 
     // --- Mnemonic management ---
 
-    fun hasMnemonic(): Boolean = encPrefs.getString("spark_mnemonic", null) != null
+    fun hasMnemonic(): Boolean = encPrefs.getString(KEY_MNEMONIC, null) != null
 
     override fun hasConnection(): Boolean = hasMnemonic()
 
@@ -242,20 +303,36 @@ class SparkRepository(
      * treated as un-acked so the welcome / backup banner renders for
      * the new seed. Mirrors iOS `SparkWallet.saveMnemonic` which clears
      * the equivalent `spark_seed_acked_<pubkey>` UserDefaults key.
+     *
+     * A different phrase already stored is kept, see [replacePhrase]. Also stops the old wallet.
+     * False if the phrase couldn't be saved: then the old phrase and wallet are as they were.
      */
-    fun saveMnemonic(mnemonic: String) {
-        encPrefs.edit()
-            .putString("spark_mnemonic", mnemonic)
-            .remove("seed_backup_acked")
-            .apply()
+    fun saveMnemonic(mnemonic: String): Boolean {
+        if (!replacePhrase(encPrefs, mnemonic)) return false
+        disconnect()
+        return true
     }
 
-    fun getMnemonic(): String? = encPrefs.getString("spark_mnemonic", null)
+    /**
+     * Stop using the current wallet without deleting its phrase. [previousMnemonic] returns it.
+     * False if it couldn't be saved: then the phrase is still the current one.
+     */
+    fun setAsideMnemonic(): Boolean {
+        if (!replacePhrase(encPrefs, null)) return false
+        disconnect()
+        return true
+    }
 
+    /** The phrase that was current most recently before this one, if there is one. */
+    fun previousMnemonic(): String? = keptPhrases(encPrefs).lastOrNull()
+
+    fun getMnemonic(): String? = encPrefs.getString(KEY_MNEMONIC, null)
+
+    /** Delete the current phrase. Phrases kept by [saveMnemonic] and [setAsideMnemonic] stay. */
     fun clearMnemonic() {
         encPrefs.edit()
-            .remove("spark_mnemonic")
-            .remove("seed_backup_acked")
+            .remove(KEY_MNEMONIC)
+            .remove(KEY_SEED_ACKED)
             .apply()
         _balance.value = null
         _synced.value = false
@@ -265,10 +342,10 @@ class SparkRepository(
     }
 
     fun isSeedBackupAcknowledged(): Boolean =
-        encPrefs.getBoolean("seed_backup_acked", false)
+        encPrefs.getBoolean(KEY_SEED_ACKED, false)
 
     fun setSeedBackupAcknowledged(acked: Boolean) {
-        encPrefs.edit().putBoolean("seed_backup_acked", acked).apply()
+        encPrefs.edit().putBoolean(KEY_SEED_ACKED, acked).apply()
     }
 
     // --- SDK lifecycle ---
