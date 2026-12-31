@@ -5,24 +5,45 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
+import com.scroop.app.nostr.Nip05
 import com.scroop.app.nostr.Nip19
 import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.NostrUriData
 import com.scroop.app.nostr.ProfileData
+import com.scroop.app.relay.HttpClientFactory
 import com.scroop.app.relay.RelayConfig
 import com.scroop.app.relay.RelayPool
 import com.scroop.app.repo.ContactRepository
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.KeyRepository
 import com.scroop.app.repo.MuteRepository
+import com.scroop.app.toRoute
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class SearchFilter { PEOPLE, NOTES }
+
+/**
+ * Result of looking up a [DirectTarget] (pasted npub/nevent/naddr/hex/NIP-05).
+ * [route] is where opening the match navigates; it can be known before the
+ * event itself arrives (e.g. a nevent's id), or stay null if unresolved.
+ */
+data class DirectMatch(
+    val target: DirectTarget,
+    val isLoading: Boolean = true,
+    val pubkey: String? = null,
+    val profile: ProfileData? = null,
+    val event: NostrEvent? = null,
+    val route: String? = null
+)
 
 enum class RelayOption {
     ALL_RELAYS,
@@ -69,7 +90,12 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     private val _isSearching = MutableStateFlow(false)
     val isSearching: StateFlow<Boolean> = _isSearching
 
+    /** What a pasted identifier points at. Shown on both tabs in place of the text results. */
+    private val _directMatch = MutableStateFlow<DirectMatch?>(null)
+    val directMatch: StateFlow<DirectMatch?> = _directMatch
+
     private var searchJob: Job? = null
+    private var directJob: Job? = null
     private var authorSearchJob: Job? = null
     private var relayPool: RelayPool? = null
     private var eventRepoRef: EventRepository? = null
@@ -82,6 +108,7 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
     private var noteSubId = "search-notes-0"
     private var authorSubId = "search-author-0"
     private var metricsSubId = "engage-search-0"
+    private var directSubId = "search-direct-0"
 
     fun selectFilter(filter: SearchFilter) {
         _filter.value = filter
@@ -138,9 +165,17 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         val pool = relayPool ?: return
         val repo = eventRepoRef ?: return
         val trimmed = newQuery.trim().removePrefix("nostr:")
+        val direct = SearchQueryParser.parse(newQuery)
+        // Drop a match that no longer belongs to the query so Enter can't open it.
+        if (direct != _directMatch.value?.target) {
+            directJob?.cancel()
+            _directMatch.value = null
+        }
         if (trimmed.length < 2) return
+        // Pasted keys and ids resolve immediately; text and NIP-05 wait for typing to settle.
+        val immediate = direct is DirectTarget.Entity || direct is DirectTarget.Hex
         autoSearchJob = viewModelScope.launch {
-            delay(500)
+            if (!immediate) delay(500)
             search(newQuery, pool, repo, muteRepoRef, contactRepoRef)
         }
     }
@@ -259,6 +294,15 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         val activeContactRepo = contactRepo ?: contactRepoRef
 
         closeSubscriptions(relayPool)
+        directJob?.cancel()
+        _directMatch.value = null
+
+        val direct = SearchQueryParser.parse(query)
+        if (direct != null) {
+            _isSearching.value = false
+            lookupDirect(direct, relayPool, eventRepo)
+            return
+        }
 
         searchCounter++
         userSubId = "search-users-$searchCounter"
@@ -394,8 +438,11 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clear() {
         searchJob?.cancel()
+        autoSearchJob?.cancel()
+        directJob?.cancel()
         authorSearchJob?.cancel()
         relayPool?.let { closeSubscriptions(it) }
+        _directMatch.value = null
         _query.value = ""
         _users.value = emptyList()
         _notes.value = emptyList()
@@ -403,6 +450,236 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         _authorFilter.value = null
         _authorSearchResults.value = emptyList()
         _isAuthorSearching.value = false
+    }
+
+    private fun lookupDirect(target: DirectTarget, relayPool: RelayPool, eventRepo: EventRepository) {
+        directJob?.cancel()
+        _users.value = emptyList()
+        _notes.value = emptyList()
+        searchCounter++
+        directSubId = "search-direct-$searchCounter"
+        val subId = directSubId
+
+        directJob = viewModelScope.launch {
+            when (target) {
+                is DirectTarget.Entity -> when (val data = target.data) {
+                    is NostrUriData.ProfileRef ->
+                        lookupProfile(target, data.pubkey, data.relays, subId, relayPool, eventRepo)
+                    is NostrUriData.NoteRef ->
+                        lookupNote(target, data, subId, relayPool, eventRepo)
+                    is NostrUriData.AddressRef ->
+                        lookupAddress(target, data, subId, relayPool, eventRepo)
+                }
+                is DirectTarget.Hex -> lookupHex(target, subId, relayPool, eventRepo)
+                is DirectTarget.Nip05Address -> {
+                    _directMatch.value = DirectMatch(target)
+                    val resolved = Nip05.resolve(target.identifier, HttpClientFactory.getNip05Client())
+                    if (resolved == null) {
+                        _directMatch.value = DirectMatch(target, isLoading = false)
+                    } else {
+                        lookupProfile(target, resolved.pubkey, resolved.relays, subId, relayPool, eventRepo)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun lookupProfile(
+        target: DirectTarget,
+        pubkey: String,
+        hints: List<String>,
+        subId: String,
+        relayPool: RelayPool,
+        eventRepo: EventRepository
+    ) {
+        _directMatch.value = DirectMatch(
+            target,
+            isLoading = true,
+            pubkey = pubkey,
+            profile = eventRepo.getProfileData(pubkey),
+            route = "profile/$pubkey"
+        )
+        var newest = 0L
+        fetchDirect(subId, listOf(Filter(kinds = listOf(0), authors = listOf(pubkey), limit = 1)), hints, relayPool) { event ->
+            if (event.kind == 0 && event.pubkey == pubkey && event.created_at > newest) {
+                newest = event.created_at
+                eventRepo.cacheEvent(event)
+                ProfileData.fromEvent(event)?.let { profile ->
+                    _directMatch.value = _directMatch.value?.copy(profile = profile)
+                }
+            }
+            false // keep listening: other relays may hold a newer kind 0
+        }
+        _directMatch.value = _directMatch.value?.copy(isLoading = false)
+    }
+
+    private suspend fun lookupNote(
+        target: DirectTarget,
+        ref: NostrUriData.NoteRef,
+        subId: String,
+        relayPool: RelayPool,
+        eventRepo: EventRepository
+    ) {
+        val cached = eventRepo.getEvent(ref.eventId)
+        _directMatch.value = DirectMatch(
+            target,
+            isLoading = cached == null,
+            event = cached,
+            pubkey = cached?.pubkey ?: ref.author,
+            route = "thread/${ref.eventId}"
+        )
+        val event = cached ?: run {
+            var found: NostrEvent? = null
+            fetchDirect(subId, listOf(Filter(ids = listOf(ref.eventId))), ref.relays, relayPool) { event ->
+                if (event.id != ref.eventId) return@fetchDirect false
+                found = event
+                true
+            }
+            found
+        }
+        if (event != null) {
+            eventRepo.cacheEvent(event)
+            _directMatch.value = _directMatch.value?.copy(event = event, pubkey = event.pubkey, isLoading = false)
+            fetchAuthorProfile(event.pubkey, ref.relays, "$subId-p", relayPool, eventRepo)
+        } else {
+            _directMatch.value = _directMatch.value?.copy(isLoading = false)
+        }
+    }
+
+    private suspend fun lookupAddress(
+        target: DirectTarget,
+        ref: NostrUriData.AddressRef,
+        subId: String,
+        relayPool: RelayPool,
+        eventRepo: EventRepository
+    ) {
+        val kind = ref.kind
+        val author = ref.author
+        val cached = if (kind != null && author != null) eventRepo.findAddressableEvent(kind, author, ref.dTag) else null
+        _directMatch.value = DirectMatch(
+            target,
+            isLoading = cached == null && kind != null,
+            event = cached,
+            pubkey = author,
+            route = ref.toRoute()
+        )
+        if (cached != null || kind == null) return
+        var found: NostrEvent? = null
+        val filter = Filter(kinds = listOf(kind), authors = author?.let { listOf(it) }, dTags = listOf(ref.dTag), limit = 1)
+        fetchDirect(subId, listOf(filter), ref.relays, relayPool) { event ->
+            if (event.kind != kind) return@fetchDirect false
+            // A relay may answer with a different addressable event of the same kind.
+            if (author != null && event.pubkey != author) return@fetchDirect false
+            if (event.tags.none { it.size >= 2 && it[0] == "d" && it[1] == ref.dTag }) return@fetchDirect false
+            if (found == null || event.created_at > found!!.created_at) found = event
+            false
+        }
+        found?.let { eventRepo.cacheEvent(it) }
+        _directMatch.value = _directMatch.value?.copy(event = found, isLoading = false)
+        found?.let { fetchAuthorProfile(it.pubkey, ref.relays, "$subId-p", relayPool, eventRepo) }
+    }
+
+    private suspend fun lookupHex(
+        target: DirectTarget.Hex,
+        subId: String,
+        relayPool: RelayPool,
+        eventRepo: EventRepository
+    ) {
+        eventRepo.getEvent(target.hex)?.let { cached ->
+            _directMatch.value = DirectMatch(target, isLoading = false, event = cached,
+                pubkey = cached.pubkey, route = "thread/${cached.id}")
+            return
+        }
+        _directMatch.value = DirectMatch(target)
+        val filters = listOf(
+            Filter(ids = listOf(target.hex)),
+            Filter(kinds = listOf(0), authors = listOf(target.hex), limit = 1)
+        )
+        fetchDirect(subId, filters, emptyList(), relayPool) { event ->
+            when {
+                event.id == target.hex -> {
+                    eventRepo.cacheEvent(event)
+                    _directMatch.value = DirectMatch(target, isLoading = false, event = event,
+                        pubkey = event.pubkey, route = "thread/${event.id}")
+                    true
+                }
+                event.kind == 0 && event.pubkey == target.hex -> {
+                    eventRepo.cacheEvent(event)
+                    _directMatch.value = DirectMatch(target, isLoading = false, pubkey = event.pubkey,
+                        profile = ProfileData.fromEvent(event), route = "profile/${event.pubkey}")
+                    true
+                }
+                else -> false
+            }
+        }
+        val match = _directMatch.value
+        if (match?.event != null) {
+            fetchAuthorProfile(match.event.pubkey, emptyList(), "$subId-p", relayPool, eventRepo)
+        } else if (match?.isLoading == true) {
+            _directMatch.value = match.copy(isLoading = false)
+        }
+    }
+
+    private suspend fun fetchAuthorProfile(
+        pubkey: String,
+        hints: List<String>,
+        subId: String,
+        relayPool: RelayPool,
+        eventRepo: EventRepository
+    ) {
+        eventRepo.getProfileData(pubkey)?.let { cached ->
+            _directMatch.value = _directMatch.value?.copy(profile = cached)
+            return
+        }
+        fetchDirect(subId, listOf(Filter(kinds = listOf(0), authors = listOf(pubkey), limit = 1)), hints, relayPool) { event ->
+            if (event.kind != 0 || event.pubkey != pubkey) return@fetchDirect false
+            eventRepo.cacheEvent(event)
+            _directMatch.value = _directMatch.value?.copy(profile = ProfileData.fromEvent(event))
+            true
+        }
+    }
+
+    /**
+     * Send [filters] to relay hints, the user's read relays and the search relays,
+     * passing each event to [onEvent] until it returns true, every relay has sent
+     * EOSE, or [DIRECT_TIMEOUT_MS] passes.
+     */
+    private suspend fun fetchDirect(
+        subId: String,
+        filters: List<Filter>,
+        hints: List<String>,
+        relayPool: RelayPool,
+        onEvent: (NostrEvent) -> Boolean
+    ) {
+        val searchRelays = when (_selectedRelayOption.value) {
+            RelayOption.ALL_RELAYS -> effectiveSearchRelays()
+            RelayOption.INDIVIDUAL -> listOfNotNull(_selectedRelayUrl.value)
+        }
+        val targets = (hints.take(MAX_HINT_RELAYS) + relayPool.getReadRelayUrls() + searchRelays)
+            .map { it.trim().trimEnd('/') }
+            .distinct()
+        val req = ClientMessage.req(subId, filters)
+        val done = CompletableDeferred<Unit>()
+        coroutineScope {
+            // Subscribe before sending so a fast relay can't answer ahead of the collector.
+            var sentCount = Int.MAX_VALUE
+            val eventJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                relayPool.relayEvents.collect { relayEvent ->
+                    if (relayEvent.subscriptionId == subId && onEvent(relayEvent.event)) done.complete(Unit)
+                }
+            }
+            val eoseJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                var eoseCount = 0
+                relayPool.eoseSignals.collect { id ->
+                    if (id == subId && ++eoseCount >= sentCount) done.complete(Unit)
+                }
+            }
+            sentCount = targets.count { relayPool.sendToRelayOrEphemeral(it, req) }
+            if (sentCount > 0) withTimeoutOrNull(DIRECT_TIMEOUT_MS) { done.await() }
+            eventJob.cancel()
+            eoseJob.cancel()
+        }
+        relayPool.closeOnAllRelays(subId)
     }
 
     private fun findMatchingFollows(
@@ -462,5 +739,12 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         relayPool.closeOnAllRelays(noteSubId)
         relayPool.closeOnAllRelays(authorSubId)
         relayPool.closeOnAllRelays(metricsSubId)
+        relayPool.closeOnAllRelays(directSubId)
+        relayPool.closeOnAllRelays("$directSubId-p")
+    }
+
+    private companion object {
+        const val DIRECT_TIMEOUT_MS = 6000L
+        const val MAX_HINT_RELAYS = 4
     }
 }

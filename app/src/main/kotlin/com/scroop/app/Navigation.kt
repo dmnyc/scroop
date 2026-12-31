@@ -1546,6 +1546,7 @@ fun WispNavHost(
                 viewModel = searchViewModel,
                 relayPool = feedViewModel.relayPool,
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                onOpenRoute = { route -> navController.navigate(route) },
                 eventRepo = feedViewModel.eventRepo,
                 muteRepo = feedViewModel.muteRepo,
                 contactRepo = feedViewModel.contactRepo,
