@@ -37,6 +37,7 @@ import com.scroop.app.R
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.scroop.app.nostr.Nip19
+import com.scroop.app.ui.component.straightenQuotes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -501,7 +502,7 @@ class NotificationsViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         mentionStartIndex = atIndex
-        val query = text.substring(atIndex + 1, cursor)
+        val query = straightenQuotes(text.substring(atIndex + 1, cursor))
         _mentionQuery.value = query
         mentionSearchRepo?.search(query, viewModelScope)
     }

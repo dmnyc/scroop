@@ -141,6 +141,7 @@ import com.scroop.app.ui.component.PostCountdownBar
 import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.rawTextInputTransformation
 import com.scroop.app.ui.component.rememberInlineEmojiFieldState
+import com.scroop.app.ui.component.rememberWithSmartQuotes
 import com.scroop.app.ui.component.ProfilePicture
 import com.scroop.app.ui.component.QuotedNoteCard
 import com.scroop.app.ui.component.RichContent
@@ -664,7 +665,7 @@ fun ComposeScreen(
                                 }),
                             enabled = enabled,
                             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                            inputTransformation = inputTransformation,
+                            inputTransformation = rememberWithSmartQuotes(inputTransformation),
                             lineLimits = TextFieldLineLimits.MultiLine(),
                             outputTransformation = outputTransformation,
                             onTextLayout = inlineEmoji.onTextLayout,

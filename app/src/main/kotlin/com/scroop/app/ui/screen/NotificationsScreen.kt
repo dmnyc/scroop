@@ -51,6 +51,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.scroop.app.ui.component.rawTextInputTransformation
 import com.scroop.app.ui.component.rememberInlineEmojiFieldState
+import com.scroop.app.ui.component.rememberWithSmartQuotes
 import com.scroop.app.ui.component.CopyRawText
 import com.scroop.app.ui.component.InlineEmojiOverlay
 import com.scroop.app.ui.component.EmojiReactionPopup
@@ -2105,7 +2106,7 @@ private fun InlineReplyComposer(
                 state = textFieldState,
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 modifier = fieldModifier,
-                inputTransformation = replyInputTransformation,
+                inputTransformation = rememberWithSmartQuotes(replyInputTransformation),
                 outputTransformation = replyOutputTransformation,
                 onTextLayout = inlineEmoji.onTextLayout,
                 scrollState = inlineEmoji.scrollState,
