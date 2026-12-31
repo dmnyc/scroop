@@ -36,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,12 +64,16 @@ private val tokenInspectCache = LruCache<String, TokenInspectEntry>(256)
  * Decodes the token offline (strict BLAKE3 checksum + amount/memo extraction) on a
  * background thread, caches the result for flicker-free scrolling, and lets the reader
  * redeem it into their Scruple wallet with a single tap.
+ *
+ * With [hiddenInEmoji] the token isn't part of the visible post, so nothing is drawn until it
+ * proves to be valid.
  */
 @Composable
 fun ScrupleTokenCard(
     token: String,
     style: TextStyle = MaterialTheme.typography.bodyLarge,
-    color: Color = MaterialTheme.colorScheme.onSurface
+    color: Color = MaterialTheme.colorScheme.onSurface,
+    hiddenInEmoji: Boolean = false
 ) {
     val cached = remember(token) { tokenInspectCache.get(token) }
     val inspectState by produceState<TokenInspectEntry?>(initialValue = cached, key1 = token) {
@@ -84,6 +89,8 @@ fun ScrupleTokenCard(
         tokenInspectCache.put(token, entry)
         value = entry
     }
+
+    if (hiddenInEmoji && inspectState !is TokenInspectEntry.Valid) return
 
     when (val entry = inspectState) {
         null -> {
@@ -130,7 +137,7 @@ fun ScrupleTokenCard(
             Text(text = token, style = style, color = color)
         }
         is TokenInspectEntry.Valid -> {
-            ValidScrupleTokenCard(token = token, info = entry.info)
+            ValidScrupleTokenCard(token = token, info = entry.info, hiddenInEmoji = hiddenInEmoji)
         }
     }
 }
@@ -138,7 +145,8 @@ fun ScrupleTokenCard(
 @Composable
 private fun ValidScrupleTokenCard(
     token: String,
-    info: TokenInfo
+    info: TokenInfo,
+    hiddenInEmoji: Boolean
 ) {
     val accent = scrupleAccentColor()
     val scrupleTipUi = LocalScrupleTipUi.current
@@ -213,6 +221,7 @@ private fun ValidScrupleTokenCard(
         isLockedToOther -> "Locked to another wallet"
         info.hasHtlc -> "HTLC-locked eCash"
         info.hasP2pk -> "Locked Scruple eCash"
+        hiddenInEmoji -> stringResource(R.string.scruple_token_hidden_in_emoji)
         else -> "Scruple eCash"
     }
 

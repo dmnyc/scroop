@@ -952,8 +952,12 @@ class ScrupleRepository(
     /** Inspect a `scashA...` token offline (strict BLAKE3 checksum + structure). Null if invalid. */
     fun inspectToken(token: String): money.scruple.ecash.TokenInfo? = ScrupleToken.inspectOrNull(token)
 
-    /** Extract the first valid `scashA...` token from free-form text (clipboard, QR payload). */
+    /**
+     * Extract the first valid `scashA...` token from free-form text (clipboard, QR payload),
+     * including one hidden inside an emoji.
+     */
     fun extractToken(text: String): String? = ScrupleToken.extractFromText(text)
+        ?: HiddenEcash.reveal(text)?.tokens?.firstOrNull { ScrupleToken.isValid(it) }
 
     private fun walletName(): String {
         val pub = prefsName.removePrefix(PREFS_BASE)
