@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -34,15 +35,19 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -52,6 +57,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -79,6 +85,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import com.scroop.app.R
 import androidx.compose.ui.text.AnnotatedString
@@ -89,9 +96,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.ScrupleBalanceUnit
+import com.scroop.app.repo.scruple.HiddenEcash
 import com.scroop.app.repo.scruple.MintClaimFailureKind
 import com.scroop.app.repo.scruple.ScrupleRepository
 import com.scroop.app.repo.scruple.ScrupleRestoreReport
@@ -108,6 +117,7 @@ import com.scroop.app.repo.scruple.isPendingForUi
 import com.scroop.app.repo.scruple.joinResultMessage
 import com.scroop.app.repo.scruple.normalizeGuardianUrl
 import com.scroop.app.repo.scruple.normalizeMnemonicWords
+import com.scroop.app.ui.component.EmojiLibrarySheet
 import com.scroop.app.ui.component.NsecPasteGuard
 import com.scroop.app.ui.component.ScrupleGreen
 import com.scroop.app.ui.component.ScrupleGreenBright
@@ -117,6 +127,7 @@ import com.scroop.app.ui.component.SecureWindowEffect
 import com.scroop.app.ui.component.SyncingBalance
 import com.scroop.app.ui.component.rememberProfile
 import com.scroop.app.ui.theme.WispThemeColors
+import com.scroop.app.ui.theme.wispSwitchColors
 import com.scroop.app.viewmodel.WalletState
 import com.scroop.app.viewmodel.WalletViewModel
 import kotlinx.coroutines.delay
@@ -138,6 +149,7 @@ fun ScrupleWalletScreen(
     viewModel: WalletViewModel,
     onBack: () -> Unit,
     onProfileClick: (String) -> Unit = {},
+    onPostToNostr: (String) -> Unit = {},
     switcherBar: @Composable () -> Unit = {}
 ) {
     val repo = viewModel.scrupleRepo ?: return
@@ -459,7 +471,7 @@ fun ScrupleWalletScreen(
                     },
                     onDelete = { page = "delete" }
                 )
-                "send" -> ScrupleSendContent(repo)
+                "send" -> ScrupleSendContent(repo, onPostToNostr)
                 "receive" -> ScrupleReceiveContent(repo, onDone = { page = "home" })
                 "onchain" -> ScrupleOnChainContent(
                     repo = repo,
@@ -1316,73 +1328,29 @@ private fun ScrupleSettingsRow(
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun ScrupleSendContent(repo: ScrupleRepository) {
+private fun ScrupleSendContent(repo: ScrupleRepository, onPostToNostr: (String) -> Unit) {
     val scope = rememberCoroutineScope()
-    val clipboard = LocalClipboardManager.current
-    val context = LocalContext.current
 
     var amountText by rememberSaveable { mutableStateOf("") }
     var memo by rememberSaveable { mutableStateOf("") }
-    var token by remember { mutableStateOf<String?>(null) }
+    // Saved, so the token is still here after a trip to the post screen.
+    var token by rememberSaveable { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
 
     val amountGrains = amountText.toLongOrNull()
 
-    if (token != null) {
-        Spacer(Modifier.height(16.dp))
-        Text(
-            "Token created",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold
+    token?.let { created ->
+        ScrupleTokenCreated(
+            token = created,
+            amountGrains = amountGrains ?: 0L,
+            onPostToNostr = onPostToNostr,
+            onCreateAnother = {
+                token = null
+                amountText = ""
+                memo = ""
+            }
         )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            formatGrains(amountGrains ?: 0L),
-            style = MaterialTheme.typography.headlineSmall,
-            color = WheatGoldDark
-        )
-        Spacer(Modifier.height(12.dp))
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                token.orEmpty(),
-                style = MaterialTheme.typography.bodySmall,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.padding(12.dp)
-            )
-        }
-        Spacer(Modifier.height(12.dp))
-        Row(modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(
-                onClick = { clipboard.setText(AnnotatedString(token.orEmpty())) },
-                modifier = Modifier.weight(1f)
-            ) { Text("Copy") }
-            Spacer(Modifier.width(12.dp))
-            Button(
-                onClick = {
-                    val share = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, token)
-                    }
-                    context.startActivity(Intent.createChooser(share, "Share token"))
-                },
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = WheatGold,
-                    contentColor = Color.Black
-                )
-            ) { Text("Share") }
-        }
-        Spacer(Modifier.height(12.dp))
-        TextButton(onClick = {
-            token = null
-            amountText = ""
-            memo = ""
-        }) { Text("Create another") }
         return
     }
 
@@ -1439,6 +1407,167 @@ private fun ScrupleSendContent(repo: ScrupleRepository) {
     ) {
         if (busy) CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Color.Black)
         else Text("Create token", fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** A created token to copy or share, either as text or hidden inside an emoji. */
+@Composable
+internal fun ScrupleTokenCreated(
+    token: String,
+    amountGrains: Long,
+    onPostToNostr: (String) -> Unit,
+    onCreateAnother: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    var hideInEmoji by rememberSaveable(token) { mutableStateOf(false) }
+    var emoji by rememberSaveable { mutableStateOf("\uD83C\uDF3E") }
+    var choosingEmoji by remember { mutableStateOf(false) }
+    var choosingShare by remember { mutableStateOf(false) }
+    val shared = if (hideInEmoji) HiddenEcash.hide(token, emoji) else token
+    val copy = { clipboard.setText(AnnotatedString(shared)) }
+
+    Spacer(Modifier.height(16.dp))
+    Text(
+        "Token created",
+        style = MaterialTheme.typography.titleMedium,
+        fontWeight = FontWeight.SemiBold
+    )
+    if (hideInEmoji) {
+        Spacer(Modifier.height(12.dp))
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(16.dp)
+            ) {
+                Text(emoji, fontSize = 64.sp, lineHeight = 76.sp, textAlign = TextAlign.Center)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    formatGrains(amountGrains),
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = WheatGoldDark,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    onClick = copy,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = WheatGold,
+                        contentColor = Color.Black
+                    )
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.scruple_token_copy_emoji))
+                }
+                TextButton(onClick = { choosingEmoji = true }) {
+                    Text(stringResource(R.string.scruple_token_change_emoji))
+                }
+            }
+        }
+    } else {
+        Spacer(Modifier.height(8.dp))
+        Text(
+            formatGrains(amountGrains),
+            style = MaterialTheme.typography.headlineSmall,
+            color = WheatGoldDark
+        )
+        Spacer(Modifier.height(12.dp))
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                token,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+    }
+    Spacer(Modifier.height(4.dp))
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(value = hideInEmoji, role = Role.Switch, onValueChange = { hideInEmoji = it })
+            .padding(vertical = 8.dp)
+    ) {
+        Text(
+            stringResource(R.string.scruple_token_hide_in_emoji),
+            style = MaterialTheme.typography.bodyLarge,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(12.dp))
+        Switch(checked = hideInEmoji, onCheckedChange = null, colors = wispSwitchColors())
+    }
+    if (hideInEmoji) {
+        Text(
+            stringResource(R.string.scruple_token_hide_in_emoji_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(12.dp))
+    }
+    Row(modifier = Modifier.fillMaxWidth()) {
+        if (!hideInEmoji) {
+            OutlinedButton(
+                onClick = copy,
+                modifier = Modifier.weight(1f)
+            ) { Text("Copy") }
+            Spacer(Modifier.width(12.dp))
+        }
+        Box(modifier = Modifier.weight(1f)) {
+            Button(
+                onClick = { choosingShare = true },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = WheatGold,
+                    contentColor = Color.Black
+                )
+            ) { Text("Share") }
+            DropdownMenu(
+                expanded = choosingShare,
+                onDismissRequest = { choosingShare = false },
+                containerColor = MaterialTheme.colorScheme.surfaceVariant
+            ) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.scruple_token_share_nostr)) },
+                    leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                    onClick = {
+                        choosingShare = false
+                        onPostToNostr(shared)
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.scruple_token_share_app)) },
+                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
+                    onClick = {
+                        choosingShare = false
+                        val share = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, shared)
+                        }
+                        context.startActivity(Intent.createChooser(share, "Share token"))
+                    }
+                )
+            }
+        }
+    }
+    Spacer(Modifier.height(12.dp))
+    TextButton(onClick = onCreateAnother) { Text("Create another") }
+
+    if (choosingEmoji) {
+        EmojiLibrarySheet(
+            currentEmojis = emptyList(),
+            onAddEmojis = { picked -> picked.firstOrNull()?.takeIf { it.isNotBlank() }?.let { emoji = it } },
+            onDismiss = { choosingEmoji = false }
+        )
     }
 }
 

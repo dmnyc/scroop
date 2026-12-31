@@ -2,6 +2,7 @@ package com.scroop.app.repo
 
 import android.util.Base64
 import android.util.Log
+import com.scroop.app.media.MediaCleaner
 import com.scroop.app.nostr.Blossom
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
@@ -278,14 +279,18 @@ class ForumApiClient {
     suspend fun uploadMedia(
         baseUrl: String,
         blossomUrl: String,
-        bytes: ByteArray,
-        mimeType: String,
+        sourceBytes: ByteArray,
+        sourceMime: String,
         signer: NostrSigner
     ): String = withContext(Dispatchers.IO) {
         val resolvedBase = resolveBlossomBaseUrl(baseUrl, blossomUrl)
         if (resolvedBase.isEmpty()) {
             throw ForumApiException(0, "blossom_disabled", "Media uploads are disabled on this forum.")
         }
+        // Throws, sending nothing, if the location can't be removed.
+        val clean = MediaCleaner.forUpload(sourceBytes, sourceMime)
+        val bytes = clean.bytes
+        val mimeType = clean.mimeType
         val sha256 = Blossom.sha256Hex(bytes)
         val hostname = runCatching { URI(resolvedBase).host?.lowercase() }.getOrNull()
         val createdAt = System.currentTimeMillis() / 1000

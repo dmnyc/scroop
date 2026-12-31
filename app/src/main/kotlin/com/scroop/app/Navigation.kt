@@ -9,6 +9,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import com.scroop.app.media.MediaNotCleanException
+import com.scroop.app.media.uploadErrorText
+import com.scroop.app.ui.component.UploadProblemDialog
 import com.scroop.app.ui.screen.BroadcastStatusBar
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
@@ -46,6 +49,7 @@ import com.scroop.app.nostr.LocalSigner
 import com.scroop.app.nostr.RemoteSigner
 import com.scroop.app.nostr.SignerIntentBridge
 import com.scroop.app.nostr.SignResult
+import com.scroop.app.repo.SignUpExit
 import com.scroop.app.repo.SigningMode
 import android.content.Context
 import androidx.compose.runtime.rememberCoroutineScope
@@ -133,6 +137,8 @@ import com.scroop.app.viewmodel.PowStatus
 import com.scroop.app.viewmodel.SplashViewModel
 import com.scroop.app.viewmodel.LiveStreamViewModel
 import com.scroop.app.viewmodel.WalletViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -335,6 +341,10 @@ fun WispNavHost(
     var quoteTarget by remember { mutableStateOf<NostrEvent?>(null) }
     var scrollToTopTrigger by remember { mutableStateOf(0) }
     var addToListEventId by remember { mutableStateOf<String?>(null) }
+
+    // Why a photo or video wasn't uploaded, where the screen has no place of its own for it.
+    var uploadProblem by rememberSaveable { mutableStateOf<String?>(null) }
+    uploadProblem?.let { UploadProblemDialog(it, onDismiss = { uploadProblem = null }) }
 
     // Multi-account state
     val accounts by authViewModel.accountsFlow.collectAsState()
@@ -1319,7 +1329,13 @@ fun WispNavHost(
             WalletScreen(
                 viewModel = walletViewModel,
                 onBack = { navController.popBackStack() },
-                onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") }
+                onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
+                onPostToNostr = { ecash ->
+                    replyTarget = null
+                    quoteTarget = null
+                    composeViewModel.startWithEcash(ecash)
+                    navController.navigate(Routes.COMPOSE)
+                }
             )
         }
 
@@ -2005,6 +2021,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 groupRoomViewModel.appendToText(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) { }
                         }
                         groupRoomUploadProgress = null
@@ -2044,6 +2062,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 onUrl(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) { }
                         }
                         groupRoomUploadProgress = null
@@ -2169,6 +2189,9 @@ fun WispNavHost(
                         val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "jpg"
                         val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                         callback(url)
+                    } catch (e: MediaNotCleanException) {
+                        uploadProblem = uploadErrorText(context, e)
+                        callback("")
                     } catch (_: Exception) { callback("") }
                 }
             }
@@ -3164,6 +3187,9 @@ fun WispNavHost(
                             val ext = mimeType.substringAfter("/", "png")
                             val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, feedViewModel.signer)
                             onResult(url)
+                        } catch (e: MediaNotCleanException) {
+                            uploadProblem = uploadErrorText(context, e)
+                            onResult("")
                         } catch (e: Exception) {
                             android.util.Log.e("CustomEmoji", "Upload failed: ${e.message}")
                             onResult("")
@@ -3423,9 +3449,43 @@ fun WispNavHost(
         }
 
         composable(Routes.ONBOARDING_PROFILE) {
+            var finishJob by remember { mutableStateOf<Job?>(null) }
+            // beginAccountSwitch ignores a second Back while the first is still leaving.
             val onBack: () -> Unit = {
-                authViewModel.keyRepo.clearKeypair()
-                navController.popBackStack()
+                var exit = SignUpExit.KEPT
+                feedViewModel.beginAccountSwitch(
+                    beforeKeySwap = {
+                        finishJob?.cancelAndJoin()
+                        onboardingViewModel.stopDiscovery()
+                        groupListViewModel.reset()
+                        forumViewModel.reset()
+                        walletViewModel.suspendForAccountSwitch()
+                    },
+                    swapKey = { exit = authViewModel.leaveSignUp() }
+                ) {
+                    groupListInitKey++
+                    if (exit == SignUpExit.OTHER_ACCOUNT) {
+                        authViewModel.isAddingAccount = false
+                        authViewModel.previousAccountPubkey = null
+                        relayViewModel.reload()
+                        blossomServersViewModel.reload()
+                        composeViewModel.reloadBlossomRepo()
+                        walletViewModel.refreshState()
+                        // initRelays() is called by the LOADING composable's LaunchedEffect
+                        navController.navigate(Routes.LOADING) {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    } else {
+                        // If the key was kept, offer sign-in over it. Cancel there returns to it.
+                        val kept = exit == SignUpExit.KEPT
+                        authViewModel.isAddingAccount = kept
+                        authViewModel.previousAccountPubkey =
+                            if (kept) authViewModel.keyRepo.getPubkeyHex() else null
+                        navController.navigate(Routes.SPLASH) {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    }
+                }
             }
             val scope = rememberCoroutineScope()
             BackHandler(onBack = onBack)
@@ -3435,7 +3495,7 @@ fun WispNavHost(
             OnboardingScreen(
                 viewModel = onboardingViewModel,
                 onContinue = {
-                    scope.launch {
+                    finishJob = scope.launch {
                         if (onboardingViewModel.finishProfile(
                                 feedViewModel.relayPool,
                                 sparkRepo = feedViewModel.sparkRepo,
@@ -3791,6 +3851,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 onUrl(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) {}
                         }
                     }

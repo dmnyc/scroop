@@ -121,6 +121,7 @@ import com.scroop.app.nostr.Nip29
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.GroupPreview
 import com.scroop.app.repo.Nip05Repository
+import com.scroop.app.repo.scruple.HiddenEcash
 import com.scroop.app.util.MediaDownloader
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.material.icons.filled.Image
@@ -208,7 +209,7 @@ internal sealed interface ContentSegment {
     /** CLINK payment offer (`noffer1…`) — rendered as a "Pay offer" card. */
     data class NofferSegment(val noffer: NofferData) : ContentSegment
     /** Scruple eCash token (`scashA…`) — rendered as a redeemable token card. */
-    data class ScrupleTokenSegment(val token: String) : ContentSegment
+    data class ScrupleTokenSegment(val token: String, val hiddenInEmoji: Boolean = false) : ContentSegment
     data class GroupInviteSegment(val relayUrl: String, val groupId: String) : ContentSegment
 }
 
@@ -414,14 +415,34 @@ internal fun parseContent(content: String, emojiMap: Map<String, String> = empty
     }
 
     // Fifth pass: detect Scruple eCash tokens (scashA…) in text segments
+    // or hidden inside an emoji. A hidden token's card waits for the end of the
+    // text it is in, so that a sentence isn't split at the emoji.
     val finalResult = mutableListOf<ContentSegment>()
+    val hiddenTokens = LinkedHashSet<String>()
+    val shownHiddenTokens = HashSet<String>()
+    fun showHiddenTokens() {
+        hiddenTokens.filter { shownHiddenTokens.add(it) }
+            .forEach { finalResult.add(ContentSegment.ScrupleTokenSegment(it, hiddenInEmoji = true)) }
+        hiddenTokens.clear()
+    }
     for (segment in afterNoffers) {
-        if (segment is ContentSegment.TextSegment) {
-            finalResult.addAll(splitTextForScrupleTokens(segment.text))
-        } else {
-            finalResult.add(segment)
+        when (segment) {
+            is ContentSegment.TextSegment -> {
+                val revealed = HiddenEcash.reveal(segment.text)
+                finalResult.addAll(splitTextForScrupleTokens(revealed?.text ?: segment.text))
+                revealed?.let { hiddenTokens.addAll(it.tokens) }
+            }
+            is ContentSegment.HashtagSegment,
+            is ContentSegment.NostrProfileSegment,
+            is ContentSegment.CustomEmojiSegment,
+            is ContentSegment.InlineLinkSegment -> finalResult.add(segment)
+            else -> {
+                showHiddenTokens()
+                finalResult.add(segment)
+            }
         }
     }
+    showHiddenTokens()
 
     // Final pass: trim trailing blank lines from text segments that precede
     // block-level segments (links, images, embeds, etc.) to avoid extra vertical space
@@ -1283,7 +1304,8 @@ fun RichContent(
                         ScrupleTokenCard(
                             token = segment.token,
                             style = style,
-                            color = color
+                            color = color,
+                            hiddenInEmoji = segment.hiddenInEmoji
                         )
                     }
                     is ContentSegment.GroupInviteSegment -> {
