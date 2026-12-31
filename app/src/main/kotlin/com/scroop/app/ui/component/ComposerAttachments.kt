@@ -38,6 +38,7 @@ private fun urlExtension(url: String): String =
  */
 fun ComposerMedia(gif: Gif) = ComposerMedia(
     url = gif.url,
+    mimeType = gif.mimeType,
     dim = "${gif.width.toInt()}x${gif.height.toInt()}",
     alt = sanitizeAltText(gif.title)
 )

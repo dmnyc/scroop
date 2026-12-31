@@ -94,6 +94,7 @@
     <string name="compose_quote_looking_up">Looking up the note to quote…</string>
     <string name="compose_quote_not_found">Couldn\'t find that note, so it stays as a link.</string>
     <string name="cd_add_gif">Add GIF</string>
+    <string name="cd_clear">Clear</string>
     <string name="gif_picker_title">GIFs</string>
     <string name="gif_search_placeholder">Search GIFs…</string>
     <string name="gif_credit">GIFs from</string>

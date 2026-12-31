@@ -442,9 +442,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         mediaLookups[url] = viewModelScope.launch {
             val probed = MediaProbe.fetch(url, getApplication<Application>().cacheDir) ?: return@launch
             setMedia(_media.value.map {
-                if (it.url != url || it.mimeType != null) it
+                if (it.url != url || it.thumbhash != null || it.blurhash != null) it
                 else it.copy(
-                    mimeType = probed.mimeType,
+                    mimeType = probed.mimeType ?: it.mimeType,
                     dim = probed.dim ?: it.dim,
                     thumbhash = probed.thumbhash,
                     blurhash = probed.blurhash

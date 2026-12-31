@@ -51,7 +51,8 @@ data class Gif(
     val preview: String,
     val width: Double,
     val height: Double,
-    val title: String
+    val title: String,
+    val mimeType: String
 )
 
 /** A page of results, and the offset of the next page or null at the end. */
@@ -74,15 +75,18 @@ fun gifSuggestUrl(baseUrl: String, query: String): String =
 
 private fun encode(q: String): String = URLEncoder.encode(q, "UTF-8")
 
-private fun isHttps(u: String?): Boolean = u != null && Regex("^https://\\S+$").matches(u)
+private val httpsUrl = Regex("^https://\\S+$")
+
+private fun isHttps(u: String?): Boolean = u != null && httpsUrl.matches(u)
 
 private val GIF_FORMATS = setOf("gif", "webp")
 
 private fun JsonObject.string(key: String): String? =
     (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-private fun JsonObject.positiveNumber(key: String): Double? =
-    ((this[key] as? JsonPrimitive)?.doubleOrNull)?.takeIf { it > 0 }
+/** A side in pixels. Anything else, such as 1e40 or 0.5, would break the grid or the `dim` tag. */
+private fun JsonObject.pixels(key: String): Double? =
+    (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull?.takeIf { it in 1.0..100_000.0 }
 
 /**
  * One result, or null when it cannot be shown and posted as it is. The URL
@@ -102,15 +106,16 @@ fun gifFromItem(item: JsonElement?): Gif? {
         .mapNotNull { previews?.get(it) as? JsonObject }
         .flatMap { listOf(it.string("animated"), it.string("still")) }
         .firstOrNull(::isHttps)
-    val width = obj.positiveNumber("width")
-    val height = obj.positiveNumber("height")
+    val width = obj.pixels("width")
+    val height = obj.pixels("height")
     if (preview == null || width == null || height == null) return null
     return Gif(
         url = url,
         preview = preview,
         width = width,
         height = height,
-        title = obj.string("title")?.trim() ?: ""
+        title = obj.string("title")?.trim() ?: "",
+        mimeType = "image/$format"
     )
 }
 

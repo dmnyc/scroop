@@ -1,5 +1,6 @@
 package com.scroop.app.ui.component
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,11 +22,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -44,6 +48,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -107,6 +112,9 @@ fun GifPickerSheet(
     var status by remember { mutableStateOf<GifPickerStatus>(GifPickerStatus.Hint) }
     var chips by remember { mutableStateOf(gifTopicsFor(LocalTime.now().hour)) }
 
+    // What the grid shows, which can differ from the text field until typing pauses.
+    var activeQuery by remember { mutableStateOf("") }
+
     // Counts searches, so one cut short by a newer one writes nothing.
     var generation by remember { mutableIntStateOf(0) }
     var searchJob by remember { mutableStateOf<Job?>(null) }
@@ -119,13 +127,18 @@ fun GifPickerSheet(
     suspend fun load(q: String, offset: Int, gen: Int) {
         loading = true
         try {
-            val page = repo.search(q, offset)
-            if (gen != generation) return
-            val fresh = page.gifs.filter { seen.add(it.url) }
-            gifs = gifs + fresh
-            // A cursor that doesn't move would ask for the same page forever.
-            nextOffset = page.next?.takeIf { pageAdvanced(offset, it) }
-            status = if (offset == 0 && page.gifs.isEmpty()) {
+            var start: Int? = offset
+            // With nothing in the grid there's no scrolling to load more, so a page whose GIFs
+            // were all dropped is followed by the next. The API's last offset ends this.
+            while (start != null) {
+                val page = repo.search(q, start)
+                if (gen != generation) return
+                gifs = gifs + page.gifs.filter { seen.add(it.url) }
+                // A cursor that doesn't move would ask for the same page forever.
+                nextOffset = page.next?.takeIf { pageAdvanced(start!!, it) }
+                start = nextOffset.takeIf { gifs.isEmpty() }
+            }
+            status = if (gifs.isEmpty()) {
                 GifPickerStatus.NoResults(q)
             } else {
                 GifPickerStatus.Quiet
@@ -150,13 +163,14 @@ fun GifPickerSheet(
         if (loading || pageJob?.isActive == true || searchJob?.isActive == true) return
         val offset = nextOffset ?: return
         val gen = generation
-        val q = query.trim()
+        val q = activeQuery
         pageJob = scope.launch { load(q, offset, gen) }
     }
 
     fun submitSearch(q: String) {
         generation++
         val gen = generation
+        activeQuery = q
         searchJob?.cancel()
         pageJob?.cancel()
         pageJob = null
@@ -167,6 +181,8 @@ fun GifPickerSheet(
         if (q.isEmpty()) {
             status = GifPickerStatus.Hint
             searchJob = null
+            // The canceled search belongs to an older generation and leaves this alone.
+            loading = false
             return
         }
         status = GifPickerStatus.Quiet
@@ -189,6 +205,7 @@ fun GifPickerSheet(
     fun onQueryChange(value: String) {
         query = value
         typingJob?.cancel()
+        suggestJob?.cancel()
         val q = value.trim()
         if (q.isEmpty()) chips = gifTopicsFor(LocalTime.now().hour)
         // Searched once typing pauses, not per keystroke: each search is a
@@ -203,6 +220,7 @@ fun GifPickerSheet(
     // Chip taps and the search key skip the debounce; Enter searches now.
     fun searchNow(q: String) {
         typingJob?.cancel()
+        suggestJob?.cancel()
         if (q.isEmpty()) chips = gifTopicsFor(LocalTime.now().hour)
         submitSearch(q)
     }
@@ -215,7 +233,10 @@ fun GifPickerSheet(
         derivedStateOf {
             val info = gridState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            shouldLoadMore(false, nextOffset, last, info.totalItemsCount)
+            // Until the grid is laid out again, its count is the old one, and the end of the old
+            // page would load a page too many.
+            info.totalItemsCount == gifs.size &&
+                shouldLoadMore(false, nextOffset, last, info.totalItemsCount)
         }
     }
     LaunchedEffect(gridState) {
@@ -266,6 +287,13 @@ fun GifPickerSheet(
                 onValueChange = ::onQueryChange,
                 placeholder = { Text(stringResource(R.string.gif_search_placeholder)) },
                 leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                trailingIcon = if (query.isEmpty()) null else {
+                    {
+                        IconButton(onClick = { query = ""; searchNow("") }) {
+                            Icon(Icons.Outlined.Close, contentDescription = stringResource(R.string.cd_clear))
+                        }
+                    }
+                },
                 singleLine = true,
                 shape = RoundedCornerShape(50),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
@@ -292,6 +320,8 @@ fun GifPickerSheet(
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
+                    // Leaves room for the status below when the sheet is short.
+                    .weight(1f, fill = false)
                     .heightIn(min = 240.dp)
             ) {
                 if (loading && gifs.isEmpty()) {
@@ -316,15 +346,20 @@ fun GifPickerSheet(
                                 contentDescription = gif.title.ifBlank {
                                     stringResource(R.string.gif_fallback_label)
                                 },
+                                contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .aspectRatio((gif.width / gif.height).toFloat())
+                                    .aspectRatio((gif.width / gif.height).toFloat().coerceIn(0.25f, 4f))
                                     .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
                                     .clickable { onSelect(gif) }
                             )
                         }
                     }
                 }
+            }
+            if (loading && gifs.isNotEmpty()) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
             }
             val statusText = when (val s = status) {
                 GifPickerStatus.Hint -> stringResource(R.string.gif_hint)

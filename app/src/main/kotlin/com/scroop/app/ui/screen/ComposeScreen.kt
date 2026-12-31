@@ -731,7 +731,7 @@ fun ComposeScreen(
                                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                                     )
                                 },
-                                enabled = uploadProgress == null && countdownSeconds == null
+                                enabled = enabled && uploadProgress == null
                             ) {
                                 Icon(Icons.Outlined.Image, contentDescription = "Attach media")
                             }
@@ -740,7 +740,7 @@ fun ComposeScreen(
                                 IconButton(
                                     modifier = attachButton,
                                     onClick = { showGifPicker = true },
-                                    enabled = uploadProgress == null && countdownSeconds == null
+                                    enabled = enabled && uploadProgress == null
                                 ) {
                                     Icon(Icons.Outlined.GifBox, contentDescription = stringResource(R.string.cd_add_gif))
                                 }

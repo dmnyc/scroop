@@ -13,7 +13,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
-import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** A request failed. [kind] picks the message the picker shows. */
@@ -64,40 +63,32 @@ class GifSearchRepository(
             .header("Accept", "application/json")
             .header("Authorization", "Bearer $apiKey")
             .build()
-        val response = try {
-            client().newCall(request).await()
+        val (status, text) = try {
+            client().newCall(request).awaitText()
         } catch (e: IOException) {
+            // A body cut off midway counts as a dropped connection too.
             throw GifSearchException(GifErrorKind.CONNECTION, e)
         }
-        response.use {
-            if (!it.isSuccessful) throw GifSearchException(gifErrorKind(it.code))
-            // A body cut off midway, or one that isn't JSON, counts as a dropped connection.
-            try {
-                val text = it.body?.string() ?: return@withContext null
-                json.parseToJsonElement(text)
-            } catch (e: IOException) {
-                throw GifSearchException(GifErrorKind.CONNECTION, e)
-            } catch (e: SerializationException) {
-                throw GifSearchException(GifErrorKind.CONNECTION, e)
-            }
+        if (status !in 200..299) throw GifSearchException(gifErrorKind(status))
+        try {
+            json.parseToJsonElement(text)
+        } catch (e: SerializationException) {
+            throw GifSearchException(GifErrorKind.CONNECTION, e)
         }
     }
 
-    private suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
+    /** The status and body. The body is read in the callback, so canceling stops that as well. */
+    private suspend fun Call.awaitText(): Pair<Int, String> = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { cancel() }
         enqueue(object : okhttp3.Callback {
             override fun onFailure(call: Call, e: IOException) {
-                if (cont.isCancelled) return
-                cont.resumeWithException(e)
+                if (cont.isActive) cont.resumeWithException(e)
             }
 
             override fun onResponse(call: Call, response: Response) {
-                if (cont.isCancelled) {
-                    response.close()
-                    return
-                }
-                cont.resume(response)
+                val answer = runCatching { response.use { it.code to it.body?.string().orEmpty() } }
+                if (cont.isActive) cont.resumeWith(answer)
             }
         })
-        cont.invokeOnCancellation { cancel() }
     }
 }

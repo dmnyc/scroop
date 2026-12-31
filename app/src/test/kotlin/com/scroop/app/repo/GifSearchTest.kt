@@ -93,7 +93,8 @@ class GifSearchTest {
                 preview = "https://p/aa-240.webp",
                 width = 480.0,
                 height = 270.0,
-                title = "Good morning"
+                title = "Good morning",
+                mimeType = "image/gif"
             ),
             gif
         )
@@ -139,6 +140,11 @@ class GifSearchTest {
             itemWith("format" to str("mp4")),
             itemWith("width" to num(0)),
             itemWith("height" to str("tall")),
+            itemWith("width" to str("Infinity"), "height" to str("Infinity")),
+            itemWith("width" to json("1e999"), "height" to json("1e999")),
+            itemWith("width" to num(1), "height" to json("1e40")),
+            itemWith("width" to json("0.5")),
+            itemWith("width" to str("480")),
             itemWith("previews" to kotlinx.serialization.json.JsonNull),
             itemWith("previews" to json("""{"w240": {"animated": "http://p/x.webp"}}""")),
             json("\"aa.gif\""),

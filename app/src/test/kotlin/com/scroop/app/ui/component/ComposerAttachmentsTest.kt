@@ -108,10 +108,10 @@ class ComposerAttachmentsTest {
 
     @Test
     fun `a picked GIF is described by its title and size`() {
-        val gif = Gif("https://image.nostr.build/a.gif", "https://image.nostr.build/a-240.webp", 480.0, 270.0, " Good morning ")
+        val gif = Gif("https://image.nostr.build/a.gif", "https://image.nostr.build/a-240.webp", 480.0, 270.0, " Good morning ", "image/gif")
         val media = ComposerMedia(gif)
         assertEquals(
-            listOf(listOf("imeta", "url ${gif.url}", "dim 480x270", "alt Good morning")),
+            listOf(listOf("imeta", "url ${gif.url}", "m image/gif", "dim 480x270", "alt Good morning")),
             imetaTags(listOf(media))
         )
         assertEquals(null, ComposerMedia(gif.copy(title = "  ")).alt)
