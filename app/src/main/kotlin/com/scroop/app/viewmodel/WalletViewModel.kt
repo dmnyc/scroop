@@ -3,6 +3,8 @@ package com.scroop.app.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.scroop.app.nostr.Bolt11
+import com.scroop.app.nostr.InvoiceAmountCheck
+import com.scroop.app.nostr.InvoiceMismatchException
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
 import com.scroop.app.nostr.LocalSigner
@@ -47,6 +49,7 @@ import com.scroop.app.repo.scruple.parseFederationUrlsInput
 import android.util.Log
 import com.scroop.app.repo.WalletTransaction
 import com.scroop.app.repo.ZapSender
+import com.scroop.app.repo.checkedOfferInvoice
 import com.scroop.app.relay.RelayPool
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Deferred
@@ -66,6 +69,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.yield
+import okhttp3.OkHttpClient
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -2519,34 +2523,10 @@ class WalletViewModel(
         _isLoading.value = true
         accountScope.launch {
             try {
-                val payInfo = Nip57.resolveLud16(address, httpClient)
-                if (payInfo == null) {
-                    _sendError.value = "Could not resolve lightning address"
-                    _isLoading.value = false
-                    return@launch
-                }
-
-                val amountMsats = amountSats * 1000
-                if (amountMsats < payInfo.minSendable || amountMsats > payInfo.maxSendable) {
-                    _sendError.value = "Amount out of range: ${payInfo.minSendable / 1000}-${payInfo.maxSendable / 1000} sats"
-                    _isLoading.value = false
-                    return@launch
-                }
-
-                val invoice = Nip57.fetchSimpleInvoice(payInfo.callback, amountMsats, httpClient)
-                if (invoice == null) {
-                    _sendError.value = "Failed to fetch invoice"
-                    _isLoading.value = false
-                    return@launch
-                }
-
-                val decoded = Bolt11.decode(invoice)
-                navigateTo(WalletPage.SendConfirm(
-                    invoice = invoice,
-                    amountSats = decoded?.amountSats ?: amountSats,
-                    paymentHash = decoded?.paymentHash,
-                    description = decoded?.description ?: address
-                ))
+                lightningAddressConfirmPage(address, amountSats, httpClient).fold(
+                    onSuccess = { navigateTo(it) },
+                    onFailure = { _sendError.value = it.message ?: "Failed to resolve address" }
+                )
             } catch (e: Exception) {
                 _sendError.value = e.message ?: "Failed to resolve address"
             } finally {
@@ -2570,19 +2550,8 @@ class WalletViewModel(
                     return@launch
                 }
                 val invoice = NofferClient.requestInvoice(noffer, signer, amountSats)
-                val decoded = Bolt11.decode(invoice)
-                // Map the payment hash to the offer's service pubkey so the
-                // transaction history resolves the payee's profile, same as zaps.
-                decoded?.paymentHash?.let { ZapSender.persistRecipient(it, noffer.pubkey) }
                 val payeeName = eventRepo.getProfileData(noffer.pubkey)?.displayString
-                navigateTo(WalletPage.SendConfirm(
-                    invoice = invoice,
-                    amountSats = decoded?.amountSats ?: amountSats,
-                    paymentHash = decoded?.paymentHash,
-                    description = decoded?.description?.takeIf { it.isNotBlank() }
-                        ?: payeeName?.let { "CLINK offer to $it" }
-                        ?: "CLINK offer"
-                ))
+                navigateTo(offerConfirmPage(noffer, amountSats, invoice, payeeName))
             } catch (e: NofferException) {
                 _sendError.value = if (e.code == 5 && e.rangeMin != null && e.rangeMax != null) {
                     "Amount out of range: ${e.rangeMin}-${e.rangeMax} sats"
@@ -3339,4 +3308,61 @@ class WalletViewModel(
             }
         }
     }
+}
+
+/**
+ * The confirm page for paying [amountSats] to a lightning address. It only opens for an
+ * invoice for exactly that amount.
+ */
+internal suspend fun lightningAddressConfirmPage(
+    address: String,
+    amountSats: Long,
+    httpClient: OkHttpClient
+): Result<WalletPage.SendConfirm> {
+    fun problem(message: String) = Result.failure<WalletPage.SendConfirm>(Exception(message))
+
+    val amountMsats = InvoiceAmountCheck.askedMsats(amountSats)
+        ?: return problem("Amount out of range: 1-${Bolt11.MAX_SATS} sats")
+    val payInfo = Nip57.resolveLud16(address, httpClient)
+        ?: return problem("Could not resolve lightning address")
+    if (amountMsats < payInfo.minSendable || amountMsats > payInfo.maxSendable) {
+        return problem("Amount out of range: ${payInfo.minSendable / 1000}-${payInfo.maxSendable / 1000} sats")
+    }
+    val invoice = Nip57.fetchSimpleInvoice(payInfo.callback, amountMsats, httpClient).getOrElse {
+        return if (it is InvoiceMismatchException) Result.failure(it) else problem("Failed to fetch invoice")
+    }
+    val decoded = Bolt11.decode(invoice)
+    return Result.success(WalletPage.SendConfirm(
+        invoice = invoice,
+        amountSats = amountSats,
+        paymentHash = decoded?.paymentHash,
+        description = decoded?.description ?: address
+    ))
+}
+
+/**
+ * The confirm page for an offer's invoice, which always shows the invoice's own amount.
+ * [typedSats] is null when the service sets the price. Throws [InvoiceMismatchException]
+ * when the invoice isn't for the typed amount, or its amount can't be read.
+ */
+internal fun offerConfirmPage(
+    noffer: NofferData,
+    typedSats: Long?,
+    invoice: String,
+    payeeName: String?
+): WalletPage.SendConfirm {
+    val checked = checkedOfferInvoice(invoice, typedSats)
+    val decoded = Bolt11.decode(invoice)
+    // Map the payment hash to the offer's service pubkey so the
+    // transaction history resolves the payee's profile, same as zaps.
+    decoded?.paymentHash?.let { ZapSender.persistRecipient(it, noffer.pubkey) }
+    return WalletPage.SendConfirm(
+        invoice = invoice,
+        // The page shows whole sats: round up, so it never shows less than will be paid.
+        amountSats = (checked.msats + 999) / 1000,
+        paymentHash = decoded?.paymentHash,
+        description = decoded?.description?.takeIf { it.isNotBlank() }
+            ?: payeeName?.let { "CLINK offer to $it" }
+            ?: "CLINK offer"
+    )
 }
