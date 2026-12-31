@@ -46,6 +46,7 @@ import com.scroop.app.nostr.LocalSigner
 import com.scroop.app.nostr.RemoteSigner
 import com.scroop.app.nostr.SignerIntentBridge
 import com.scroop.app.nostr.SignResult
+import com.scroop.app.repo.SignUpExit
 import com.scroop.app.repo.SigningMode
 import android.content.Context
 import androidx.compose.runtime.rememberCoroutineScope
@@ -133,6 +134,8 @@ import com.scroop.app.viewmodel.PowStatus
 import com.scroop.app.viewmodel.SplashViewModel
 import com.scroop.app.viewmodel.LiveStreamViewModel
 import com.scroop.app.viewmodel.WalletViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -3423,9 +3426,43 @@ fun WispNavHost(
         }
 
         composable(Routes.ONBOARDING_PROFILE) {
+            var finishJob by remember { mutableStateOf<Job?>(null) }
+            // beginAccountSwitch ignores a second Back while the first is still leaving.
             val onBack: () -> Unit = {
-                authViewModel.keyRepo.clearKeypair()
-                navController.popBackStack()
+                var exit = SignUpExit.KEPT
+                feedViewModel.beginAccountSwitch(
+                    beforeKeySwap = {
+                        finishJob?.cancelAndJoin()
+                        onboardingViewModel.stopDiscovery()
+                        groupListViewModel.reset()
+                        forumViewModel.reset()
+                        walletViewModel.suspendForAccountSwitch()
+                    },
+                    swapKey = { exit = authViewModel.leaveSignUp() }
+                ) {
+                    groupListInitKey++
+                    if (exit == SignUpExit.OTHER_ACCOUNT) {
+                        authViewModel.isAddingAccount = false
+                        authViewModel.previousAccountPubkey = null
+                        relayViewModel.reload()
+                        blossomServersViewModel.reload()
+                        composeViewModel.reloadBlossomRepo()
+                        walletViewModel.refreshState()
+                        // initRelays() is called by the LOADING composable's LaunchedEffect
+                        navController.navigate(Routes.LOADING) {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    } else {
+                        // If the key was kept, offer sign-in over it. Cancel there returns to it.
+                        val kept = exit == SignUpExit.KEPT
+                        authViewModel.isAddingAccount = kept
+                        authViewModel.previousAccountPubkey =
+                            if (kept) authViewModel.keyRepo.getPubkeyHex() else null
+                        navController.navigate(Routes.SPLASH) {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    }
+                }
             }
             val scope = rememberCoroutineScope()
             BackHandler(onBack = onBack)
@@ -3435,7 +3472,7 @@ fun WispNavHost(
             OnboardingScreen(
                 viewModel = onboardingViewModel,
                 onContinue = {
-                    scope.launch {
+                    finishJob = scope.launch {
                         if (onboardingViewModel.finishProfile(
                                 feedViewModel.relayPool,
                                 sparkRepo = feedViewModel.sparkRepo,

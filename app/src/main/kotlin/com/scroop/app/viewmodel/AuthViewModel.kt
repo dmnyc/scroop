@@ -12,6 +12,7 @@ import com.scroop.app.nostr.wipe
 import com.scroop.app.repo.AccountInfo
 import com.scroop.app.repo.FiatPreferences
 import com.scroop.app.repo.KeyRepository
+import com.scroop.app.repo.SignUpExit
 import com.scroop.app.repo.SigningMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -73,7 +74,7 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
     fun signUp(): Boolean {
         return try {
             val keypair = Keys.generate()
-            keyRepo.saveKeypair(keypair)
+            keyRepo.saveGeneratedKeypair(keypair)
             keyRepo.reloadPrefs(keypair.pubkey.toHex())
             _npub.value = Nip19.npubEncode(keypair.pubkey)
             _signingMode.value = SigningMode.LOCAL
@@ -243,21 +244,25 @@ class AuthViewModel(app: Application) : AndroidViewModel(app) {
      * (caller should navigate to AUTH).
      */
     fun logOut(): Boolean {
-        val currentPubkey = keyRepo.getPubkeyHex()
-        if (currentPubkey != null) {
-            keyRepo.removeAccount(currentPubkey)
-        } else {
-            keyRepo.clearKeypair()
-        }
+        val next = keyRepo.removeActiveAccount()
         _npub.value = null
         _signingMode.value = null
 
         // If other accounts remain, switch to the first one
-        val remaining = keyRepo.getAccountList()
-        if (remaining.isNotEmpty()) {
-            switchAccount(remaining.first().pubkeyHex)
+        if (next != null) {
+            switchAccount(next.pubkeyHex)
             return true
         }
         return false
+    }
+
+    /** Back out of an unfinished sign-up. See [KeyRepository.leaveSignUp] for what is removed. */
+    fun leaveSignUp(): SignUpExit {
+        val exit = keyRepo.leaveSignUp()
+        val active = keyRepo.getPubkeyHex()
+        keyRepo.reloadPrefs(active)
+        _npub.value = keyRepo.getNpub()
+        _signingMode.value = if (active != null) keyRepo.getSigningMode() else null
+        return exit
     }
 }
