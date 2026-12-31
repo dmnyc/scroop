@@ -603,6 +603,7 @@ fun WispNavHost(
             myScruplePubkeyHex = { feedViewModel.scrupleRepo.sqisignPubkeyHex },
             claimedNoteKeys = feedViewModel.scrupleTipReceiver.claimedNoteKeys,
             spentNoteKeys = feedViewModel.scrupleTipReceiver.spentNoteKeys,
+            onCheckNoteToken = feedViewModel.scrupleTipReceiver::checkNoteToken,
             onRedeemNoteToken = { token ->
                 val result = feedViewModel.scrupleTipReceiver.redeemNoteToken(token)
                 when (result) {

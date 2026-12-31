@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.ContentCopy
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -105,6 +107,7 @@ import com.scroop.app.repo.scruple.MintClaimFailureKind
 import com.scroop.app.repo.scruple.ScrupleRepository
 import com.scroop.app.repo.scruple.ScrupleRestoreReport
 import com.scroop.app.repo.scruple.ScrupleRestoreState
+import com.scroop.app.repo.scruple.SentTokenState
 import com.scroop.app.repo.scruple.TipRestoreProgress
 import com.scroop.app.repo.scruple.formatTipRestoreProgress
 import com.scroop.app.repo.scruple.ScrupleTx
@@ -165,6 +168,19 @@ fun ScrupleWalletScreen(
     val restoreReport by viewModel.scrupleRestoreReport.collectAsState()
     val tipRestoreProgress by viewModel.scrupleTipRestoreProgress.collectAsState()
     var page by rememberSaveable { mutableStateOf("home") }
+    var sentTokenId by rememberSaveable { mutableStateOf<String?>(null) }
+    val onSentToken: (String) -> Unit = {
+        sentTokenId = it
+        page = "token"
+    }
+    // Learn of claims while the wallet is on screen.
+    val awaitingClaim = snapshot != null && history.any { it.tokenState == SentTokenState.UNCLAIMED }
+    LaunchedEffect(awaitingClaim) {
+        while (awaitingClaim) {
+            repo.refreshSentTokens()
+            delay(30_000)
+        }
+    }
     val context = LocalContext.current
     val pubkey = viewModel.keyRepo.getPubkeyHex()
     val prefs = remember { context.getSharedPreferences("wisp_settings", Context.MODE_PRIVATE) }
@@ -387,7 +403,8 @@ fun ScrupleWalletScreen(
                     onSend = { page = "send" },
                     onReceive = { page = "receive" },
                     onOnChain = { page = "onchain" },
-                    onHistory = { page = "history" }
+                    onHistory = { page = "history" },
+                    onSentToken = onSentToken
                 )
                 Spacer(Modifier.height(32.dp))
             }
@@ -403,6 +420,7 @@ fun ScrupleWalletScreen(
         "withdraw" to "Withdraw to L1",
         "federations" to "Federations",
         "history" to "History",
+        "token" to stringResource(R.string.scruple_sent_token),
         "showbackup" to "Recovery phrase",
         "relaybackup" to "Relay backup",
         "settings" to "Settings",
@@ -442,7 +460,12 @@ fun ScrupleWalletScreen(
                     Toast.makeText(context, "Wallet removed", Toast.LENGTH_SHORT).show()
                 },
                 onCancel = { page = "settings" },
-                note = "Your Bitcoin wallet will not be affected.",
+                note = listOfNotNull(
+                    "Your Bitcoin wallet will not be affected.",
+                    history.filter { it.kind == ScrupleTxKind.SENT && it.tokenState == SentTokenState.UNCLAIMED }
+                        .sumOf { it.amountGrains }.takeIf { it > 0L }
+                        ?.let { stringResource(R.string.scruple_token_delete_note, formatGrains(it)) }
+                ).joinToString(" "),
                 modifier = Modifier.padding(padding)
             )
             return@Scaffold
@@ -486,7 +509,13 @@ fun ScrupleWalletScreen(
                 "deposit" -> ScrupleDepositContent(repo)
                 "withdraw" -> ScrupleWithdrawContent(repo)
                 "federations" -> ScrupleFederationsContent(repo, onFederationJoined = { viewModel.republishScrupleProfile() })
-                "history" -> ScrupleHistoryContent(history, viewModel.eventRepo, balanceUnit, onProfileClick)
+                "history" -> ScrupleHistoryContent(history, viewModel.eventRepo, balanceUnit, onProfileClick, onSentToken)
+                "token" -> SentTokenContent(
+                    repo = repo,
+                    tx = history.firstOrNull { it.id == sentTokenId },
+                    onPostToNostr = onPostToNostr,
+                    onDone = { page = "home" }
+                )
                 "showbackup" -> ScrupleShowBackupContent(repo)
                 "relaybackup" -> ScrupleRelayBackupContent(viewModel)
             }
@@ -749,7 +778,8 @@ private fun ScrupleHomeContent(
     onSend: () -> Unit,
     onReceive: () -> Unit,
     onOnChain: () -> Unit,
-    onHistory: () -> Unit
+    onHistory: () -> Unit,
+    onSentToken: (String) -> Unit
 ) {
     LaunchedEffect(Unit) {
         repo.refresh()
@@ -914,7 +944,7 @@ private fun ScrupleHomeContent(
         )
     } else {
         history.take(5).forEach { tx ->
-            ScrupleTxRow(tx, eventRepo, balanceUnit, onProfileClick, horizontalPadding = 16.dp)
+            ScrupleTxRow(tx, eventRepo, balanceUnit, onProfileClick, onSentToken, horizontalPadding = 16.dp)
         }
     }
 }
@@ -1169,6 +1199,12 @@ private fun ScrupleTxKind.label(): String = when (this) {
     ScrupleTxKind.RESTORED -> "Restored from mint"
 }
 
+private fun SentTokenState.label(): Int = when (this) {
+    SentTokenState.UNCLAIMED -> R.string.scruple_token_unclaimed
+    SentTokenState.CLAIMED -> R.string.scruple_token_claimed
+    SentTokenState.TAKEN_BACK -> R.string.scruple_token_taken_back
+}
+
 private fun relativeTime(timestampSec: Long): String {
     if (timestampSec <= 0L) return "Recovered from mint"
     val delta = System.currentTimeMillis() / 1000 - timestampSec
@@ -1184,21 +1220,28 @@ private fun relativeTime(timestampSec: Long): String {
 
 /** Same layout as the Bitcoin wallet's transaction row. */
 @Composable
-private fun ScrupleTxRow(
+internal fun ScrupleTxRow(
     tx: ScrupleTx,
     eventRepo: EventRepository?,
     unit: ScrupleBalanceUnit,
     onProfileClick: (String) -> Unit,
+    onSentToken: (String) -> Unit = {},
     horizontalPadding: Dp = 0.dp
 ) {
     val incoming = tx.kind.incoming
-    val amountColor = if (incoming) Color(0xFF2E7D32) else MaterialTheme.colorScheme.error
+    val unclaimed = tx.tokenState == SentTokenState.UNCLAIMED
+    val amountColor = when {
+        incoming -> Color(0xFF2E7D32)
+        // Not gone yet, or not gone after all.
+        unclaimed || tx.tokenState == SentTokenState.TAKEN_BACK -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.error
+    }
     // Tips carry the other party's Nostr pubkey; resolve their profile (fetched
     // on demand, recomposed when it arrives) so history reads like a conversation.
     val profile = rememberProfile(eventRepo, tx.counterpartyPubkey)
     val profileTap = tx.counterpartyPubkey?.takeIf { it.isNotBlank() }
         ?.let { pubkey -> Modifier.clickable { onProfileClick(pubkey) } }
-        ?: Modifier
+        ?: if (unclaimed && tx.kind == ScrupleTxKind.SENT) Modifier.clickable { onSentToken(tx.id) } else Modifier
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1222,7 +1265,12 @@ private fun ScrupleTxRow(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    if (incoming) Icons.Default.ArrowDownward else Icons.Default.ArrowUpward,
+                    when {
+                        incoming -> Icons.Default.ArrowDownward
+                        unclaimed -> Icons.Default.Schedule
+                        tx.tokenState == SentTokenState.TAKEN_BACK -> Icons.AutoMirrored.Filled.Undo
+                        else -> Icons.Default.ArrowUpward
+                    },
                     contentDescription = null,
                     modifier = Modifier.size(20.dp),
                     tint = amountColor
@@ -1240,6 +1288,7 @@ private fun ScrupleTxRow(
             )
             val detail = listOfNotNull(
                 tx.kind.label().takeIf { profile != null },
+                tx.tokenState?.let { stringResource(it.label()) },
                 relativeTime(tx.timestampSec),
                 tx.memo.takeIf { it.isNotBlank() }
             ).joinToString(" · ")
@@ -1271,7 +1320,8 @@ private fun ScrupleHistoryContent(
     history: List<ScrupleTx>,
     eventRepo: EventRepository?,
     unit: ScrupleBalanceUnit,
-    onProfileClick: (String) -> Unit
+    onProfileClick: (String) -> Unit,
+    onSentToken: (String) -> Unit
 ) {
     Spacer(Modifier.height(8.dp))
     if (history.isEmpty()) {
@@ -1287,7 +1337,7 @@ private fun ScrupleHistoryContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         history.forEach { tx ->
-            ScrupleTxRow(tx, eventRepo, unit, onProfileClick)
+            ScrupleTxRow(tx, eventRepo, unit, onProfileClick, onSentToken)
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
     }
@@ -1344,13 +1394,14 @@ private fun ScrupleSendContent(repo: ScrupleRepository, onPostToNostr: (String) 
         ScrupleTokenCreated(
             token = created,
             amountGrains = amountGrains ?: 0L,
-            onPostToNostr = onPostToNostr,
-            onCreateAnother = {
+            onPostToNostr = onPostToNostr
+        ) {
+            TextButton(onClick = {
                 token = null
                 amountText = ""
                 memo = ""
-            }
-        )
+            }) { Text("Create another") }
+        }
         return
     }
 
@@ -1410,13 +1461,95 @@ private fun ScrupleSendContent(repo: ScrupleRepository, onPostToNostr: (String) 
     }
 }
 
-/** A created token to copy or share, either as text or hidden inside an emoji. */
+/** A sent token that nobody has claimed yet, to share again or take back. */
+@Composable
+private fun SentTokenContent(
+    repo: ScrupleRepository,
+    tx: ScrupleTx?,
+    onPostToNostr: (String) -> Unit,
+    onDone: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var token by remember(tx?.id) { mutableStateOf<String?>(null) }
+    var loaded by remember(tx?.id) { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(tx?.id) {
+        token = tx?.let { repo.sentToken(it.id) }
+        loaded = true
+    }
+    val saved = token
+    val state = tx?.tokenState
+    if (tx == null || (state != SentTokenState.UNCLAIMED && !busy) || (loaded && saved == null)) {
+        Spacer(Modifier.height(16.dp))
+        Text(
+            when (state) {
+                SentTokenState.CLAIMED -> stringResource(R.string.scruple_token_claimed_note)
+                SentTokenState.TAKEN_BACK -> stringResource(R.string.scruple_token_taken_back_note)
+                else -> stringResource(R.string.scruple_token_missing)
+            },
+            style = MaterialTheme.typography.bodyLarge
+        )
+        return
+    }
+    if (saved == null) return
+    ScrupleTokenCreated(
+        title = stringResource(R.string.scruple_token_unclaimed),
+        token = saved,
+        amountGrains = tx.amountGrains,
+        onPostToNostr = onPostToNostr
+    ) {
+        SentTokenTakeBack(
+            busy = busy,
+            error = error,
+            onTakeBack = {
+                busy = true
+                error = null
+                scope.launch {
+                    try {
+                        repo.takeBackSentToken(tx.id)
+                        repo.refresh()
+                        onDone()
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        error = e.message
+                        // It may have failed because someone claimed the token first.
+                        repo.refreshSentTokens()
+                    }
+                    busy = false
+                }
+            }
+        )
+    }
+}
+
+@Composable
+internal fun SentTokenTakeBack(busy: Boolean, error: String?, onTakeBack: () -> Unit) {
+    OutlinedButton(
+        onClick = onTakeBack,
+        enabled = !busy,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        if (busy) CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+        else Text(stringResource(R.string.scruple_token_take_back))
+    }
+    Spacer(Modifier.height(4.dp))
+    Text(
+        error ?: stringResource(R.string.scruple_token_take_back_note),
+        style = MaterialTheme.typography.bodySmall,
+        color = if (error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+/** A token to copy or share, either as text or hidden inside an emoji, with [actions] below. */
 @Composable
 internal fun ScrupleTokenCreated(
     token: String,
     amountGrains: Long,
     onPostToNostr: (String) -> Unit,
-    onCreateAnother: () -> Unit
+    title: String = "Token created",
+    actions: @Composable () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
@@ -1429,7 +1562,7 @@ internal fun ScrupleTokenCreated(
 
     Spacer(Modifier.height(16.dp))
     Text(
-        "Token created",
+        title,
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.SemiBold
     )
@@ -1560,7 +1693,7 @@ internal fun ScrupleTokenCreated(
         }
     }
     Spacer(Modifier.height(12.dp))
-    TextButton(onClick = onCreateAnother) { Text("Create another") }
+    actions()
 
     if (choosingEmoji) {
         EmojiLibrarySheet(

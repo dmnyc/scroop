@@ -48,7 +48,18 @@ data class ScrupleTx(
     val counterpartyPubkey: String? = null,
     /** The note a mint restore found for this entry, which is not listed separately. */
     val restoredNoteId: String? = null,
+    /** For a sent token or tip: what became of it. Null if it was sent before this was tracked. */
+    val tokenState: SentTokenState? = null,
+    /** For a sent token or tip: its notes, to ask the mint about. */
+    val sentNotes: List<SentNote> = emptyList(),
 )
+
+/** The first [max] entries, and any later token that is still unclaimed, since it can be taken back. */
+internal fun capped(entries: List<ScrupleTx>, max: Int): List<ScrupleTx> =
+    if (entries.size <= max) entries
+    else entries.filterIndexed { i, tx ->
+        i < max || (tx.kind == ScrupleTxKind.SENT && tx.tokenState == SentTokenState.UNCLAIMED)
+    }
 
 /**
  * App-side transaction log for the Scruple wallet.
@@ -93,6 +104,7 @@ class ScrupleTxHistory(private val context: Context) {
         counterpartyPubkey: String? = null,
         id: String? = null,
         timestampSec: Long = System.currentTimeMillis() / 1000,
+        sentNotes: List<SentNote> = emptyList(),
     ) {
         val entryId = id ?: "${System.nanoTime()}-${kind.name.lowercase()}"
         if (_entries.value.any { it.id == entryId }) return
@@ -104,8 +116,10 @@ class ScrupleTxHistory(private val context: Context) {
             timestampSec = timestampSec,
             federationId = federationId,
             counterpartyPubkey = counterpartyPubkey,
+            tokenState = SentTokenState.UNCLAIMED.takeIf { sentNotes.isNotEmpty() },
+            sentNotes = sentNotes,
         )
-        val updated = (listOf(tx) + _entries.value).take(MAX_ENTRIES)
+        val updated = capped(listOf(tx) + _entries.value, MAX_ENTRIES)
         _entries.value = updated
         persist(updated)
     }
@@ -126,10 +140,33 @@ class ScrupleTxHistory(private val context: Context) {
         return addedCount
     }
 
+    /**
+     * Mark the unclaimed tokens that hold any of [spent]. A token's notes are always claimed
+     * together. Returns the ids of the entries that changed.
+     */
     @Synchronized
-    fun clear() {
-        _entries.value = emptyList()
-        context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().remove(KEY).apply()
+    fun settleSentTokens(spent: Set<SentNote>, state: SentTokenState): List<String> {
+        val changed = _entries.value
+            .filter { tx -> tx.tokenState == SentTokenState.UNCLAIMED && tx.sentNotes.any { it in spent } }
+            .map { it.id }
+        if (changed.isNotEmpty()) {
+            val updated = _entries.value.map { if (it.id in changed) it.copy(tokenState = state) else it }
+            _entries.value = updated
+            persist(updated)
+        }
+        return changed
+    }
+
+    /** [keepUnclaimedTokens] for a wallet being replaced: the new one can still take them back. */
+    @Synchronized
+    fun clear(keepUnclaimedTokens: Boolean = false) {
+        val kept = if (keepUnclaimedTokens) capped(_entries.value, 0) else emptyList()
+        _entries.value = kept
+        if (kept.isEmpty()) {
+            context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().remove(KEY).apply()
+        } else {
+            persist(kept)
+        }
     }
 
     private fun load() {

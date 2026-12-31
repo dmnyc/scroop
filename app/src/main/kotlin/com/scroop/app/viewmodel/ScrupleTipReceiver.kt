@@ -40,6 +40,7 @@ class ScrupleTipReceiver(
         private const val PREFS_BASE = "wisp_scruple_mainnet_claimed_"
         private const val KEY_CLAIMED = "claimed_notes"
         private const val KEY_CLAIMED_EVENTS = "claimed_events"
+        private const val NOTE_CHECK_INTERVAL_MS = 60_000L
     }
 
     private val appContext = context.applicationContext
@@ -94,6 +95,7 @@ class ScrupleTipReceiver(
     private val mutex = Mutex()
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     private val noteKeyLock = Any()
+    private val noteChecks = ConcurrentHashMap<String, Long>()
     private val inFlightNoteKeys = HashSet<String>()
 
     private fun tryAcquireNoteKeys(keys: List<String>): Boolean = synchronized(noteKeyLock) {
@@ -362,6 +364,20 @@ class ScrupleTipReceiver(
             return NoteTokenRedeemResult.Failed(msg)
         } finally {
             releaseNoteKeys(keys)
+        }
+    }
+
+    /** Ask the token's mint whether it was claimed, unless that is known, and update [spentNoteKeys]. */
+    suspend fun checkNoteToken(info: money.scruple.ecash.TokenInfo) {
+        val keys = NipScrupleTips.claimKeys(info.federationId.lowercase(), info)
+        if (keys.isEmpty() || keys.all { it in _claimedNoteKeys.value || it in _spentNoteKeys.value }) return
+        val now = System.currentTimeMillis()
+        val last = noteChecks.put(keys.first(), now)
+        if (last != null && now - last < NOTE_CHECK_INTERVAL_MS) return
+        when (scrupleRepo.isTokenSpent(info)) {
+            true -> _spentNoteKeys.update { it + keys }
+            false -> {}
+            null -> noteChecks.remove(keys.first())
         }
     }
 

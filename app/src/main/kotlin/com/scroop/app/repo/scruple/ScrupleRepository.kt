@@ -194,8 +194,12 @@ class ScrupleRepository(
     /** Recorded wallet operations, newest first. */
     val transactions: StateFlow<List<ScrupleTx>> get() = history.entries
 
+    private val sentTokens = SentTokenStore(context)
+    private val spentNoteChecker = SpentNoteChecker()
+
     init {
         history.reload(pubkeyHex)
+        sentTokens.reload(pubkeyHex)
         updateWalletExists()
     }
 
@@ -236,6 +240,7 @@ class ScrupleRepository(
         if (_isConnected.value) return
         prefsName = pubkeyHex?.let { PREFS_BASE + it } ?: PREFS_BASE
         history.reload(pubkeyHex)
+        sentTokens.reload(pubkeyHex)
         updateWalletExists()
     }
 
@@ -506,7 +511,7 @@ class ScrupleRepository(
             .remove("published_profile_sig")
             .putBoolean("seed_backup_acked", true)
             .apply()
-        history.clear()
+        history.clear(keepUnclaimedTokens = true)
 
         attach(committedWallet)
         _snapshot.value = committedSnap
@@ -579,8 +584,93 @@ class ScrupleRepository(
     /** Send a bearer `scashA...` token worth [amount] (recipient claims with no key setup). */
     suspend fun send(amount: Grains, memo: String = "", federationId: String? = null): SendReceipt = withWalletLock {
         val receipt = requireWallet().send(amount, memo, federationId)
-        history.record(ScrupleTxKind.SENT, amount.value, memo, federationId)
+        recordSent(ScrupleTxKind.SENT, amount, receipt, memo, federationId)
         receipt
+    }
+
+    /** Record a sent token or tip so that it can be followed until it is claimed. */
+    private fun recordSent(
+        kind: ScrupleTxKind,
+        amount: Grains,
+        receipt: SendReceipt,
+        memo: String = "",
+        federationId: String? = null,
+        nostrRecipient: String? = null,
+    ) {
+        val id = "${System.nanoTime()}-${kind.name.lowercase()}"
+        val info = inspectToken(receipt.token)
+        // A tip is locked to its recipient, so there is nothing to copy again or take back.
+        val saved = kind != ScrupleTxKind.SENT || try {
+            sentTokens.save(id, receipt.token)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to save the sent token", e)
+            false
+        }
+        history.record(
+            kind = kind,
+            amountGrains = amount.value,
+            memo = memo,
+            federationId = federationId ?: info?.federationId,
+            counterpartyPubkey = nostrRecipient,
+            id = id,
+            sentNotes = if (saved) info?.sentNotes().orEmpty() else emptyList(),
+        )
+    }
+
+    /** The token sent in history entry [id], while it is unclaimed. */
+    suspend fun sentToken(id: String): String? = withContext(ioDispatcher) {
+        try {
+            sentTokens.get(id)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read the sent token", e)
+            null
+        }
+    }
+
+    /** Put an unclaimed token back in this wallet. The mint takes its usual fee. */
+    suspend fun takeBackSentToken(id: String): ReceiveReceipt {
+        val token = sentToken(id) ?: throw IllegalStateException("This token is no longer saved")
+        return receive(token, historyMemo = "Taken back")
+    }
+
+    /** Ask the mints which sent tokens and tips have been claimed. */
+    suspend fun refreshSentTokens() {
+        val waiting = transactions.value.filter { it.tokenState == SentTokenState.UNCLAIMED }
+        for ((federationId, sent) in waiting.groupBy { it.federationId }) {
+            val spent = spentNotes(federationId ?: continue, sent.flatMap { it.sentNotes }) ?: continue
+            settleSentTokens(spent, SentTokenState.CLAIMED)
+        }
+    }
+
+    /** Whether someone has already claimed the token, or null if its mint isn't joined or can't say. */
+    suspend fun isTokenSpent(info: money.scruple.ecash.TokenInfo): Boolean? {
+        val notes = info.sentNotes().ifEmpty { return null }
+        return spentNotes(info.federationId, notes)?.isNotEmpty()
+    }
+
+    /**
+     * The ones of [notes] that are spent, or null if unknown. Only a joined mint is asked: a token's
+     * own address could be anything, and reading a post shouldn't contact it.
+     */
+    private suspend fun spentNotes(federationId: String, notes: List<SentNote>): Set<SentNote>? {
+        val url = advertisedMints.firstOrNull { it.fedId.equals(federationId, ignoreCase = true) }?.url ?: return null
+        return withContext(ioDispatcher) {
+            try {
+                spentNoteChecker.spent(url, notes)
+            } catch (e: java.io.IOException) {
+                Log.w(TAG, "Couldn't check for claimed tokens: ${e.message}")
+                null
+            }
+        }
+    }
+
+    private suspend fun settleSentTokens(spent: Set<SentNote>, state: SentTokenState) = withContext(ioDispatcher) {
+        val settled = history.settleSentTokens(spent, state)
+        try {
+            sentTokens.remove(settled)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to remove settled tokens", e)
+        }
     }
 
     /** Lock [amount] to a recipient SQIsign pubkey — the payment half of a Scruple Tip. */
@@ -591,11 +681,12 @@ class ScrupleRepository(
         nostrRecipient: String? = null
     ): SendReceipt = withWalletLock {
         val receipt = requireWallet().sendP2pk(amount, receiverPubkeyHex, federationId = federationId)
-        history.record(
+        recordSent(
             ScrupleTxKind.TIP_SENT,
-            amount.value,
+            amount,
+            receipt,
             federationId = federationId,
-            counterpartyPubkey = nostrRecipient
+            nostrRecipient = nostrRecipient
         )
         receipt
     }
@@ -619,11 +710,12 @@ class ScrupleRepository(
             saltHex = saltHex,
             federationId = federationId
         )
-        history.record(
+        recordSent(
             ScrupleTxKind.TIP_SENT,
-            amount.value,
+            amount,
+            receipt,
             federationId = federationId,
-            counterpartyPubkey = nostrRecipient
+            nostrRecipient = nostrRecipient
         )
         receipt
     }
@@ -651,6 +743,8 @@ class ScrupleRepository(
                     id = historyId,
                     timestampSec = timestampSec,
                 )
+                // One of our own tokens, claimed before anyone else did.
+                inspectToken(token)?.sentNotes()?.let { settleSentTokens(it.toSet(), SentTokenState.TAKEN_BACK) }
                 receipt
             } catch (e: Exception) {
                 Log.e(TAG, "receive failed", e)
@@ -899,6 +993,7 @@ class ScrupleRepository(
         runCatching { backupDir.deleteRecursively() }.onFailure { Log.e(TAG, "Failed to delete restore backup dir", it) }
         prefs.edit().clear().apply()
         history.clear()
+        runCatching { sentTokens.clear() }.onFailure { Log.e(TAG, "Failed to clear sent tokens", it) }
     }
 
     /** Disconnect serialized with [operationGate] so an in-flight restore cannot race and re-attach. */

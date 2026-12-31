@@ -24,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,6 +47,7 @@ import com.scroop.app.nostr.NipScrupleTips
 import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.viewmodel.ScrupleTipReceiver.NoteTokenRedeemResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import money.scruple.ecash.ScrupleToken
@@ -159,6 +161,12 @@ private fun ValidScrupleTokenCard(
 
     val noteKeys = remember(info) {
         NipScrupleTips.claimKeys(info.federationId.lowercase(), info)
+    }
+
+    // Say it's gone before the reader tries to redeem it. Waits, to skip posts scrolled past.
+    LaunchedEffect(token) {
+        delay(500)
+        scrupleTipUi?.onCheckNoteToken?.invoke(info)
     }
 
     var isRedeeming by remember(token) { mutableStateOf(false) }

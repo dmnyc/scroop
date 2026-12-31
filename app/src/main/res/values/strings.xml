@@ -1017,4 +1017,16 @@
     <string name="scruple_token_change_emoji">Change emoji</string>
     <string name="scruple_token_share_nostr">Post on Nostr</string>
     <string name="scruple_token_share_app">Share to another app</string>
+
+    <!-- Sent eCash tokens -->
+    <string name="scruple_sent_token">Sent token</string>
+    <string name="scruple_token_unclaimed">Not claimed yet</string>
+    <string name="scruple_token_claimed">Claimed</string>
+    <string name="scruple_token_taken_back">Taken back</string>
+    <string name="scruple_token_claimed_note">This token has been claimed.</string>
+    <string name="scruple_token_taken_back_note">You took this token back.</string>
+    <string name="scruple_token_missing">This token isn\'t saved on this device.</string>
+    <string name="scruple_token_take_back">Take back</string>
+    <string name="scruple_token_take_back_note">Puts the eCash back in your wallet, minus the mint\'s fee. The token you shared stops working.</string>
+    <string name="scruple_token_delete_note">You also have %1$s in sent tokens nobody has claimed. Take them back first, or you won\'t be able to.</string>
 </resources>

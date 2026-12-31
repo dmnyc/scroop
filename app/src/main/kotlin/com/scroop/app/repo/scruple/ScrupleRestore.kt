@@ -268,7 +268,7 @@ internal fun mergeRestoredTransactions(
     maxEntries: Int = ScrupleTxHistory.MAX_ENTRIES,
     swapFeeGrains: (federationId: String) -> Long = { 0L },
 ): Pair<List<ScrupleTx>, Int> {
-    if (restored.isEmpty()) return existing.take(maxEntries) to 0
+    if (restored.isEmpty()) return capped(existing, maxEntries) to 0
 
     val existingIds = existing.mapTo(HashSet()) { it.id }
     existing.mapNotNullTo(existingIds) { it.restoredNoteId }
@@ -305,13 +305,13 @@ internal fun mergeRestoredTransactions(
     val combined = hideNotesAlreadyListed(corrected + added) { isNoteScan || it.id in restoredById }
     val combinedIds = combined.mapTo(HashSet()) { it.id }
     val addedCount = added.count { it.id in combinedIds }
-    if (combined == existing) return existing.take(maxEntries) to 0
+    if (combined == existing) return capped(existing, maxEntries) to 0
 
     val dated = combined
         .filter { it.timestampSec > 0L }
         .sortedByDescending { it.timestampSec }
     val undated = combined.filter { it.timestampSec <= 0L }
-    val merged = (dated + undated).take(maxEntries)
+    val merged = capped(dated + undated, maxEntries)
     return merged to addedCount
 }
 
