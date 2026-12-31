@@ -6,6 +6,7 @@ import android.net.Uri
 import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.scroop.app.media.uploadErrorText
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
 import com.scroop.app.nostr.LocalSigner
@@ -121,6 +122,7 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun uploadImage(contentResolver: ContentResolver, uri: Uri, target: ImageTarget, signer: NostrSigner? = null) {
+        _error.value = null
         viewModelScope.launch {
             try {
                 _uploading.value = when (target) {
@@ -142,7 +144,7 @@ class ProfileViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 _uploading.value = null
             } catch (e: Exception) {
-                _error.value = "Upload failed: ${e.message}"
+                _error.value = uploadErrorText(getApplication(), e)
                 _uploading.value = null
             }
         }

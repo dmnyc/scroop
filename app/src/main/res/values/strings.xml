@@ -108,6 +108,10 @@
     <string name="btn_remove">Remove</string>
     <string name="btn_close">Close</string>
     <string name="btn_ok">OK</string>
+    <string name="upload_failed">Upload failed: %s</string>
+    <string name="upload_photo_not_clean">Location data couldn\'t be removed from this photo, so it wasn\'t uploaded. Try another photo, or a screenshot of this one.</string>
+    <string name="upload_video_not_clean">Location data couldn\'t be removed from this video, so it wasn\'t uploaded. Try another video.</string>
+    <string name="upload_video_format">Videos can be MP4 or MOV. Try another one.</string>
     <string name="btn_retry">Retry</string>
     <string name="btn_go_to_social_graph">Go to Social Graph</string>
     <string name="btn_go_to_wallet">Go to Wallet</string>

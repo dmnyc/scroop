@@ -62,6 +62,15 @@ internal fun capped(entries: List<ScrupleTx>, max: Int): List<ScrupleTx> =
     }
 
 /**
+ * Newest first by the time each entry shows. Entries without a time, which are notes recovered
+ * from a mint, go last. Entries with the same time keep their order.
+ */
+internal fun newestFirst(entries: List<ScrupleTx>): List<ScrupleTx> {
+    val (dated, undated) = entries.partition { it.timestampSec > 0L }
+    return dated.sortedByDescending { it.timestampSec } + undated
+}
+
+/**
  * App-side transaction log for the Scruple wallet.
  *
  * The SDK exposes no history API (notes carry no timestamps and swaps make the
@@ -94,7 +103,10 @@ class ScrupleTxHistory(private val context: Context) {
         load()
     }
 
-    /** Prepend one entry and persist. Thread-safe across IO and Main callers. */
+    /**
+     * Add one entry in date order and persist. A tip carries the time it was sent, which can be
+     * well before it was claimed. Thread-safe across IO and Main callers.
+     */
     @Synchronized
     fun record(
         kind: ScrupleTxKind,
@@ -119,7 +131,7 @@ class ScrupleTxHistory(private val context: Context) {
             tokenState = SentTokenState.UNCLAIMED.takeIf { sentNotes.isNotEmpty() },
             sentNotes = sentNotes,
         )
-        val updated = capped(listOf(tx) + _entries.value, MAX_ENTRIES)
+        val updated = capped(newestFirst(listOf(tx) + _entries.value), MAX_ENTRIES)
         _entries.value = updated
         persist(updated)
     }
@@ -140,15 +152,17 @@ class ScrupleTxHistory(private val context: Context) {
         return addedCount
     }
 
+    /** The unclaimed tokens and tips that hold any of [notes]. */
+    fun unclaimedWith(notes: Set<SentNote>): List<ScrupleTx> = _entries.value
+        .filter { tx -> tx.tokenState == SentTokenState.UNCLAIMED && tx.sentNotes.any { it in notes } }
+
     /**
      * Mark the unclaimed tokens that hold any of [spent]. A token's notes are always claimed
      * together. Returns the ids of the entries that changed.
      */
     @Synchronized
     fun settleSentTokens(spent: Set<SentNote>, state: SentTokenState): List<String> {
-        val changed = _entries.value
-            .filter { tx -> tx.tokenState == SentTokenState.UNCLAIMED && tx.sentNotes.any { it in spent } }
-            .map { it.id }
+        val changed = unclaimedWith(spent).map { it.id }
         if (changed.isNotEmpty()) {
             val updated = _entries.value.map { if (it.id in changed) it.copy(tokenState = state) else it }
             _entries.value = updated
@@ -171,9 +185,11 @@ class ScrupleTxHistory(private val context: Context) {
 
     private fun load() {
         val raw = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).getString(KEY, null)
-        _entries.value = raw?.let {
+        val saved = raw?.let {
             runCatching { json.decodeFromString<List<ScrupleTx>>(it) }.getOrNull()
         } ?: emptyList()
+        // Earlier versions saved tips in the order they were claimed.
+        _entries.value = newestFirst(saved)
     }
 
     private fun persist(entries: List<ScrupleTx>) {
