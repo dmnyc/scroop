@@ -9,6 +9,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import com.scroop.app.media.MediaNotCleanException
+import com.scroop.app.media.uploadErrorText
+import com.scroop.app.ui.component.UploadProblemDialog
 import com.scroop.app.ui.screen.BroadcastStatusBar
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
@@ -338,6 +341,10 @@ fun WispNavHost(
     var quoteTarget by remember { mutableStateOf<NostrEvent?>(null) }
     var scrollToTopTrigger by remember { mutableStateOf(0) }
     var addToListEventId by remember { mutableStateOf<String?>(null) }
+
+    // Why a photo or video wasn't uploaded, where the screen has no place of its own for it.
+    var uploadProblem by rememberSaveable { mutableStateOf<String?>(null) }
+    uploadProblem?.let { UploadProblemDialog(it, onDismiss = { uploadProblem = null }) }
 
     // Multi-account state
     val accounts by authViewModel.accountsFlow.collectAsState()
@@ -2014,6 +2021,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 groupRoomViewModel.appendToText(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) { }
                         }
                         groupRoomUploadProgress = null
@@ -2053,6 +2062,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 onUrl(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) { }
                         }
                         groupRoomUploadProgress = null
@@ -2178,6 +2189,9 @@ fun WispNavHost(
                         val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "jpg"
                         val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                         callback(url)
+                    } catch (e: MediaNotCleanException) {
+                        uploadProblem = uploadErrorText(context, e)
+                        callback("")
                     } catch (_: Exception) { callback("") }
                 }
             }
@@ -3173,6 +3187,9 @@ fun WispNavHost(
                             val ext = mimeType.substringAfter("/", "png")
                             val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, feedViewModel.signer)
                             onResult(url)
+                        } catch (e: MediaNotCleanException) {
+                            uploadProblem = uploadErrorText(context, e)
+                            onResult("")
                         } catch (e: Exception) {
                             android.util.Log.e("CustomEmoji", "Upload failed: ${e.message}")
                             onResult("")
@@ -3834,6 +3851,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 onUrl(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) {}
                         }
                     }

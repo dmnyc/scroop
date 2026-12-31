@@ -7,6 +7,7 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.scroop.app.media.uploadErrorText
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
 import com.scroop.app.nostr.Keys
@@ -136,6 +137,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     fun updateAbout(value: String) { _about.value = value }
 
     fun uploadImage(contentResolver: ContentResolver, uri: Uri, signer: NostrSigner? = null) {
+        _error.value = null
         viewModelScope.launch {
             try {
                 _uploading.value = "Uploading..."
@@ -147,7 +149,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 _picture.value = url
                 _uploading.value = null
             } catch (e: Exception) {
-                _error.value = "Upload failed: ${e.message}"
+                _error.value = uploadErrorText(getApplication(), e)
                 _uploading.value = null
             }
         }
