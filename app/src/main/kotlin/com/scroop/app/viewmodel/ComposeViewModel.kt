@@ -10,6 +10,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import com.scroop.app.media.MediaNotCleanException
+import com.scroop.app.media.uploadErrorText
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Keys
 import com.scroop.app.nostr.Nip10
@@ -351,6 +353,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     }
 
     fun uploadMedia(uris: List<Uri>, contentResolver: ContentResolver, signer: NostrSigner? = null) {
+        _error.value = null
         viewModelScope.launch {
             val total = uris.size
             for ((index, uri) in uris.withIndex()) {
@@ -390,8 +393,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     val url = blossomRepo.uploadMedia(bytes, mime, ext, signer)
                     val item = ComposerMedia(url, probed.mimeType, probed.dim, probed.thumbhash, probed.blurhash)
                     setMedia(_media.value + item)
+                } catch (e: MediaNotCleanException) {
+                    // Keep going: the others can still be uploaded.
+                    _error.value = uploadErrorText(getApplication(), e)
                 } catch (e: Exception) {
-                    _error.value = "Upload failed: ${e.message}"
+                    _error.value = uploadErrorText(getApplication(), e)
                     break
                 }
             }
