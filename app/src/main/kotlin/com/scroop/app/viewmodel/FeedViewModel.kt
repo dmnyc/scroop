@@ -693,28 +693,41 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun publishBookmarkList(s: com.scroop.app.nostr.NostrSigner) {
-        // The change is kept, and published once the account's list has been read.
-        if (!bookmarkRepo.canPublish) return
-        val ids = bookmarkRepo.getBookmarkedIds()
-        val hints = eventRepo.getRelayHintsForEvents(ids)
-        val tags = com.scroop.app.nostr.Nip51.buildBookmarkListTags(
-            ids,
-            bookmarkRepo.getCoordinates(),
-            bookmarkRepo.getHashtags(),
-            relayHints = hints
-        )
-        val privateContent = bookmarkRepo.getPrivateContent()
+        val session = bookmarkRepo.session
         accountScope.launch {
-            val event = s.signEvent(
-                kind = com.scroop.app.nostr.Nip51.KIND_BOOKMARK_LIST,
-                content = privateContent,
-                tags = tags
-            )
-            bookmarkRepo.markPublished(event)
-            eventRepo.cacheEvent(event)
-            relayPool.sendToWriteRelays(com.scroop.app.nostr.ClientMessage.event(event))
+            try {
+                bookmarkPublisher.run(
+                    // Null until the account's list has been read. The change is kept, and published then.
+                    draft = { bookmarkRepo.draft(session) },
+                    sign = { draft ->
+                        val tags = com.scroop.app.nostr.Nip51.buildBookmarkListTags(
+                            draft.ids,
+                            draft.coordinates,
+                            draft.hashtags,
+                            relayHints = eventRepo.getRelayHintsForEvents(draft.ids)
+                        )
+                        s.signEvent(com.scroop.app.nostr.Nip51.KIND_BOOKMARK_LIST, draft.privateContent, tags, draft.createdAt)
+                    },
+                    publish = { draft, event ->
+                        bookmarkRepo.markPublished(event, draft).also { isCurrent ->
+                            if (isCurrent) {
+                                eventRepo.cacheEvent(event)
+                                relayPool.sendToWriteRelays(com.scroop.app.nostr.ClientMessage.event(event))
+                            }
+                        }
+                    }
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The signer declined or didn't answer. The change goes out with the next one.
+                android.util.Log.w("FeedViewModel", "Bookmarks not published: ${e.message}")
+            }
         }
     }
+
+    private val bookmarkPublisher = com.scroop.app.repo.ListPublisher<com.scroop.app.repo.BookmarkRepository.Draft>()
+
     fun createEmojiSet(name: String, emojis: List<com.scroop.app.nostr.CustomEmoji>) = listCrud.createEmojiSet(name, emojis)
     fun updateEmojiSet(dTag: String, title: String, emojis: List<com.scroop.app.nostr.CustomEmoji>) = listCrud.updateEmojiSet(dTag, title, emojis)
     fun deleteEmojiSet(dTag: String) = listCrud.deleteEmojiSet(dTag)

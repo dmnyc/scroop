@@ -174,7 +174,8 @@ class PrivateListPreservationTest {
         val repo = muteRepo()
         repo.onFetched()
         repo.blockUser("aa")
-        repo.markPublished(mutes(10))
+        assertTrue(repo.markPublished(mutes(10), repo.draft(repo.session)!!))
+        assertNull("nothing left to publish", repo.draft(repo.session))
         repo.loadFromEvent(mutes(10, "secret"), fails)
         assertEquals(0, fails.asked)
         assertTrue(repo.canPublish.value)
@@ -242,7 +243,7 @@ class PrivateListPreservationTest {
         assertEquals(1, published)
 
         // Once published, muting them again in another app applies.
-        restarted.markPublished(mutes(30))
+        assertTrue(restarted.markPublished(mutes(30), restarted.draft(restarted.session)!!))
         restarted.loadFromEvent(mutes(40, """[["p","aa"],["p","bb"]]"""), reads)
         assertEquals(setOf("aa", "bb"), restarted.getBlockedPubkeys())
     }
@@ -334,5 +335,86 @@ class PrivateListPreservationTest {
         mutes.loadFromEvent(mutes(10, """[["p","aa"]]"""), reads)
         assertEquals(setOf("one"), bookmarks.getBookmarkedIds())
         assertEquals(setOf("aa"), mutes.getBlockedPubkeys())
+    }
+
+    /** Publishes the way the app does. [whileSigning] runs before the signer answers each time. */
+    private suspend fun publish(repo: MuteRepository, sent: MutableList<MuteList>, whileSigning: suspend (Int) -> Unit) {
+        val session = repo.session
+        var signed = 0
+        ListPublisher<MuteRepository.Draft>().run(
+            draft = { repo.draft(session) },
+            sign = { draft -> whileSigning(++signed); mutes(draft.createdAt) },
+            publish = { draft, event -> repo.markPublished(event, draft).also { if (it) sent += draft.privateMutes } }
+        )
+    }
+
+    @Test
+    fun aListThatArrivesWhileSigningIsNotOverwritten() = runBlocking {
+        val repo = muteRepo()
+        repo.loadFromEvent(mutes(10, """[["p","aa"]]"""), reads)
+        repo.blockUser("mine")
+        val sent = mutableListOf<MuteList>()
+        publish(repo, sent) { if (it == 1) repo.loadFromEvent(mutes(20, """[["p","aa"],["p","theirs"],["t","nsfw"]]"""), reads) }
+        assertEquals(listOf(MuteList(setOf("aa", "theirs", "mine"), emptySet(), listOf(listOf("t", "nsfw")))), sent)
+    }
+
+    @Test
+    fun aListThatCannotBeReadStopsPublishingEvenWhileSigning() = runBlocking {
+        val repo = muteRepo()
+        repo.onFetched()
+        repo.blockUser("mine")
+        val sent = mutableListOf<MuteList>()
+        publish(repo, sent) { repo.loadFromEvent(mutes(20, "secret"), fails) }
+        assertTrue(sent.isEmpty())
+        // The edit is kept until the list can be read.
+        repo.retryUnread(FakeSigner { """[["p","aa"]]""" }, askAgain = true)
+        assertEquals(setOf("aa", "mine"), repo.getBlockedPubkeys())
+    }
+
+    @Test
+    fun anEditMadeWhileSigningIsPublishedToo() = runBlocking {
+        val repo = muteRepo()
+        repo.onFetched()
+        repo.blockUser("one")
+        val sent = mutableListOf<MuteList>()
+        publish(repo, sent) { if (it == 1) repo.blockUser("two") }
+        assertEquals(listOf(setOf("one", "two")), sent.map { it.pubkeys })
+    }
+
+    @Test
+    fun switchingAccountsWhileSigningStopsPublishing() = runBlocking {
+        val repo = muteRepo()
+        repo.onFetched()
+        repo.blockUser("mine")
+        val sent = mutableListOf<MuteList>()
+        publish(repo, sent) { repo.reload("other"); repo.onFetched(); repo.blockUser("theirs") }
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun aDeclinedSignatureKeepsTheEdit() = runBlocking {
+        val repo = muteRepo()
+        repo.onFetched()
+        repo.blockUser("mine")
+        assertTrue(runCatching { publish(repo, mutableListOf()) { error("declined") } }.isFailure)
+        val restarted = muteRepo()
+        restarted.loadFromEvent(mutes(20, """[["p","aa"]]"""), reads)
+        assertEquals(setOf("aa", "mine"), restarted.getBlockedPubkeys())
+    }
+
+    @Test
+    fun aBookmarkListThatArrivesWhileSigningIsNotOverwritten() {
+        val repo = bookmarkRepo()
+        repo.loadFromEvent(bookmarks(10, "secret", "one"))
+        repo.addBookmark("mine")
+        val old = repo.draft(repo.session)!!
+        repo.loadFromEvent(bookmarks(20, "secret2", "one", "theirs"))
+        assertFalse(repo.markPublished(bookmarks(30, "secret"), old))
+        val current = repo.draft(repo.session, now = 5)!!
+        assertEquals(setOf("one", "theirs", "mine"), current.ids)
+        assertEquals("secret2", current.privateContent)
+        assertEquals("later than the list it replaces", 21L, current.createdAt)
+        assertTrue(repo.markPublished(bookmarks(30, "secret2"), current))
+        assertNull(repo.draft(repo.session))
     }
 }
