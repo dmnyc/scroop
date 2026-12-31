@@ -141,6 +141,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
@@ -477,13 +478,14 @@ fun WalletScreen(
                                 BitcoinWalletConnectingContent(
                                     walletMode = walletMode,
                                     statusLines = viewModel.statusLines.collectAsState().value,
+                                    phraseNotSaved = phraseNotSaved,
                                     onDisconnect = { viewModel.disconnectWallet() }
                                 )
                             }
                             walletMode != WalletMode.NONE && walletState is WalletState.Error -> {
                                 BitcoinWalletErrorContent(
                                     walletMode = walletMode,
-                                    message = (walletState as WalletState.Error).message,
+                                    message = phraseNotSaved ?: (walletState as WalletState.Error).message,
                                     onRetry = { viewModel.refreshBitcoinState() },
                                     onDisconnect = { viewModel.disconnectWallet() }
                                 )
@@ -528,7 +530,7 @@ fun WalletScreen(
                             is WalletPage.SparkSetup -> SparkSetupContent(
                                 walletState = walletState,
                                 statusLines = viewModel.statusLines.collectAsState().value,
-                                hasPreviousWallet = remember(walletState) { viewModel.hasPreviousSparkWallet() },
+                                hasPreviousWallet = viewModel.hasPreviousSparkWallet.collectAsState().value,
                                 phraseNotSaved = phraseNotSaved,
                                 onClose = { viewModel.navigateHome() },
                                 onUsePreviousWallet = { viewModel.usePreviousSparkWallet() },
@@ -3716,6 +3718,7 @@ private fun TxDetailRow(
 private fun BitcoinWalletConnectingContent(
     walletMode: WalletMode,
     statusLines: List<String>,
+    phraseNotSaved: String?,
     onDisconnect: () -> Unit
 ) {
     val label = if (walletMode == WalletMode.SPARK) "Spark" else "NWC"
@@ -3740,6 +3743,15 @@ private fun BitcoinWalletConnectingContent(
                 statusLines.last(),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+        if (phraseNotSaved != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                phraseNotSaved,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
                 textAlign = TextAlign.Center
             )
         }
@@ -4029,13 +4041,15 @@ private fun SparkOptionRow(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     title: String,
     subtitle: String,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val accent = WispThemeColors.zapColor
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick),
+            .alpha(if (enabled) 1f else 0.5f)
+            .clickable(enabled = enabled, onClick = onClick),
         color = MaterialTheme.colorScheme.surfaceVariant,
         shape = RoundedCornerShape(14.dp)
     ) {
@@ -4190,9 +4204,10 @@ private fun SparkSetupContent(
             Column {
                 if (hasPreviousWallet) {
                     SparkOptionRow(
-                        icon = Icons.Outlined.History,
+                        icon = Icons.Outlined.AccountBalanceWallet,
                         title = stringResource(R.string.wallet_previous_title),
                         subtitle = stringResource(R.string.wallet_previous_subtitle),
+                        enabled = !isConnecting,
                         onClick = onUsePreviousWallet
                     )
                     Spacer(Modifier.height(12.dp))
@@ -4201,6 +4216,7 @@ private fun SparkSetupContent(
                     icon = Icons.Outlined.Add,
                     title = stringResource(R.string.wallet_create_title),
                     subtitle = stringResource(R.string.wallet_create_subtitle),
+                    enabled = !isConnecting,
                     onClick = onCreateWallet
                 )
                 Spacer(Modifier.height(12.dp))
@@ -4208,6 +4224,7 @@ private fun SparkSetupContent(
                     icon = Icons.Outlined.History,
                     title = stringResource(R.string.wallet_restore_seed_title),
                     subtitle = stringResource(R.string.wallet_restore_seed_subtitle),
+                    enabled = !isConnecting,
                     onClick = onRestoreFromSeed
                 )
                 Spacer(Modifier.height(12.dp))
@@ -4215,6 +4232,7 @@ private fun SparkSetupContent(
                     icon = Icons.Outlined.CloudDownload,
                     title = stringResource(R.string.wallet_restore_relays_title),
                     subtitle = stringResource(R.string.wallet_restore_relays_subtitle),
+                    enabled = !isConnecting,
                     onClick = onRestoreFromRelay
                 )
             }

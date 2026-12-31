@@ -307,7 +307,7 @@ class WalletViewModel(
     private val _restoreMnemonic = MutableStateFlow("")
     val restoreMnemonic: StateFlow<String> = _restoreMnemonic
 
-    /** The last create or restore couldn't save its phrase, so nothing was changed. */
+    /** The last create, restore or disconnect couldn't save the phrase, so nothing was changed. */
     private val _phraseNotSaved = MutableStateFlow(false)
     val phraseNotSaved: StateFlow<Boolean> = _phraseNotSaved
 
@@ -1052,7 +1052,7 @@ class WalletViewModel(
     }
 
     /** Whether [usePreviousSparkWallet] has a wallet to go back to. */
-    fun hasPreviousSparkWallet(): Boolean = sparkRepo.previousMnemonic() != null
+    val hasPreviousSparkWallet: StateFlow<Boolean> = sparkRepo.hasPreviousMnemonic
 
     /** Go back to the Spark wallet used before this one. Its phrase is still on this phone. */
     fun usePreviousSparkWallet() {
@@ -2189,7 +2189,11 @@ class WalletViewModel(
      */
     fun disconnectWallet() {
         // If the phrase can't be kept, leave everything as it is.
-        if (_walletMode.value == WalletMode.SPARK && !sparkRepo.setAsideMnemonic()) return
+        if (_walletMode.value == WalletMode.SPARK) {
+            val saved = sparkRepo.setAsideMnemonic()
+            _phraseNotSaved.value = !saved
+            if (!saved) return
+        }
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()

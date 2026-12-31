@@ -64,13 +64,13 @@ import java.security.SecureRandom
 private const val KEY_MNEMONIC = "spark_mnemonic"
 private const val KEY_SEED_ACKED = "seed_backup_acked"
 
-/** Phrases that were current before, oldest first, one per line. In the same file as the current one. */
+/** Phrases that were current before, one per line, the next to go back to last. In the same file as the current one. */
 private const val KEY_KEPT_PHRASES = "spark_kept_mnemonics"
 
 private fun normalizePhrase(phrase: String): String =
     phrase.trim().lowercase().replace(Regex("\\s+"), " ")
 
-/** Phrases that were current before, oldest first. Empty if they can't be read. */
+/** Phrases that were current before, the next to go back to last. Empty if they can't be read. */
 internal fun keptPhrases(prefs: SharedPreferences): List<String> =
     runCatching { prefs.getString(KEY_KEPT_PHRASES, null) }.getOrNull().orEmpty().lines().filter { it.isNotBlank() }
 
@@ -78,6 +78,9 @@ internal fun keptPhrases(prefs: SharedPreferences): List<String> =
  * Make [mnemonic] the current phrase, or null to have none. A different phrase already stored may
  * be the only copy of a wallet's money, so it is kept, in the same write. The backup ack was for
  * the old phrase, so it goes.
+ *
+ * Going back to the last kept phrase puts the old one first instead of last, so that going back
+ * again reaches every kept phrase in turn.
  *
  * False if the old phrase can't be read or either one can't be saved. Then nothing has changed.
  */
@@ -93,7 +96,10 @@ internal fun replacePhrase(prefs: SharedPreferences, mnemonic: String?): Boolean
         return false // stored, but it can't be decrypted
     }
     val current = mnemonic?.let(::normalizePhrase)
-    val kept = (oldKept.orEmpty().lines() + listOfNotNull(old).map(::normalizePhrase))
+    val before = oldKept.orEmpty().lines().filter { it.isNotBlank() }
+    val replaced = listOfNotNull(old).map(::normalizePhrase)
+    val goingBack = current != null && before.lastOrNull() == current
+    val kept = (if (goingBack) replaced + before else before + replaced)
         .filter { it.isNotBlank() && it != current }
         .distinct()
         .joinToString("\n")
@@ -112,10 +118,20 @@ internal fun replacePhrase(prefs: SharedPreferences, mnemonic: String?): Boolean
         false
     }
 
-    if (write(mnemonic, kept, acked = false)) return true
+    if (write(current, kept, acked = false)) return true
     // A commit that fails has still changed the copy in memory, so put that back.
     write(old, oldKept, oldAcked)
     return false
+}
+
+/**
+ * Delete the current phrase, and with [kept] also the ones kept by [replacePhrase]. False if that
+ * didn't reach the disk.
+ */
+internal fun deletePhrases(prefs: SharedPreferences, kept: Boolean): Boolean {
+    val edit = prefs.edit().remove(KEY_MNEMONIC).remove(KEY_SEED_ACKED)
+    if (kept) edit.remove(KEY_KEPT_PHRASES)
+    return edit.commit()
 }
 
 private fun SharedPreferences.Editor.putOrRemove(key: String, value: String?): SharedPreferences.Editor =
@@ -159,6 +175,7 @@ class SparkRepository(
         check(scope == null && sdk == null) { "Disconnect Spark before reloading account credentials" }
         encPrefs = createEncPrefs(pubkeyHex)
         ownerPubkey = pubkeyHex
+        updateHasPrevious()
         _balance.value = null
         _synced.value = false
         _stablecoins.value = emptyList()
@@ -187,6 +204,14 @@ class SparkRepository(
     /** False until the first sync after connecting finishes. */
     private val _synced = MutableStateFlow(false)
     val synced: StateFlow<Boolean> = _synced
+
+    private val _hasPreviousMnemonic = MutableStateFlow(previousMnemonic() != null)
+    /** Whether [previousMnemonic] has a phrase to return. */
+    val hasPreviousMnemonic: StateFlow<Boolean> = _hasPreviousMnemonic
+
+    private fun updateHasPrevious() {
+        _hasPreviousMnemonic.value = previousMnemonic() != null
+    }
 
     private val _isConnected = MutableStateFlow(false)
     override val isConnected: StateFlow<Boolean> = _isConnected
@@ -309,6 +334,7 @@ class SparkRepository(
      */
     fun saveMnemonic(mnemonic: String): Boolean {
         if (!replacePhrase(encPrefs, mnemonic)) return false
+        updateHasPrevious()
         disconnect()
         return true
     }
@@ -319,6 +345,7 @@ class SparkRepository(
      */
     fun setAsideMnemonic(): Boolean {
         if (!replacePhrase(encPrefs, null)) return false
+        updateHasPrevious()
         disconnect()
         return true
     }
@@ -329,11 +356,17 @@ class SparkRepository(
     fun getMnemonic(): String? = encPrefs.getString(KEY_MNEMONIC, null)
 
     /** Delete the current phrase. Phrases kept by [saveMnemonic] and [setAsideMnemonic] stay. */
-    fun clearMnemonic() {
-        encPrefs.edit()
-            .remove(KEY_MNEMONIC)
-            .remove(KEY_SEED_ACKED)
-            .apply()
+    fun clearMnemonic() = deleteMnemonics(kept = false)
+
+    /**
+     * Delete every phrase of this account, for logging out. Anyone can sign in again with just the
+     * public key, and must not find a wallet to spend from.
+     */
+    fun clearAllMnemonics() = deleteMnemonics(kept = true)
+
+    private fun deleteMnemonics(kept: Boolean) {
+        if (!deletePhrases(encPrefs, kept)) Log.e(TAG, "could not delete the recovery phrase")
+        updateHasPrevious()
         _balance.value = null
         _synced.value = false
         _stablecoins.value = emptyList()

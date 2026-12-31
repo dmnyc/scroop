@@ -126,6 +126,46 @@ class SparkPhraseTest {
     }
 
     @Test
+    fun `going back again and again reaches every kept phrase`() {
+        for (phrase in listOf("first phrase", "second phrase", "third phrase")) replacePhrase(prefs, phrase)
+
+        val seen = List(3) {
+            replacePhrase(prefs, keptPhrases(prefs).last())
+            current
+        }
+
+        assertEquals(listOf("second phrase", "first phrase", "third phrase"), seen)
+        assertEquals(listOf("first phrase", "second phrase"), kept.sorted())
+    }
+
+    @Test
+    fun `deleting a wallet deletes only its phrase`() {
+        for (phrase in listOf("first phrase", "second phrase")) replacePhrase(prefs, phrase)
+
+        assertTrue(deletePhrases(prefs, kept = false))
+
+        assertEquals(null, current)
+        assertEquals(listOf("first phrase"), keptPhrases(prefs))
+    }
+
+    @Test
+    fun `logging out leaves no phrase to go back to`() {
+        for (phrase in listOf("first phrase", "second phrase")) replacePhrase(prefs, phrase)
+        prefs.edit().putBoolean("seed_backup_acked", true).apply()
+
+        assertTrue(deletePhrases(prefs, kept = true))
+
+        assertTrue(prefs.values.isEmpty())
+    }
+
+    @Test
+    fun `phrases that couldn't be deleted are reported`() {
+        replacePhrase(prefs, "first phrase")
+
+        assertFalse(deletePhrases(FullDisk(prefs), kept = true))
+    }
+
+    @Test
     fun `setting aside nothing changes nothing`() {
         assertTrue(replacePhrase(prefs, null))
 
