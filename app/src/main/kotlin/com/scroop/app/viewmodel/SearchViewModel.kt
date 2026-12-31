@@ -504,7 +504,8 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
             if (event.kind == 0 && event.pubkey == pubkey && event.created_at > newest) {
                 newest = event.created_at
                 eventRepo.cacheEvent(event)
-                ProfileData.fromEvent(event)?.let { profile ->
+                // The saved one, which stays if this event is older.
+                (eventRepo.getProfileData(pubkey) ?: ProfileData.fromEvent(event))?.let { profile ->
                     _directMatch.value = _directMatch.value?.copy(profile = profile)
                 }
             }
@@ -571,10 +572,13 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
             // A relay may answer with a different addressable event of the same kind.
             if (author != null && event.pubkey != author) return@fetchDirect false
             if (event.tags.none { it.size >= 2 && it[0] == "d" && it[1] == ref.dTag }) return@fetchDirect false
-            if (found == null || event.created_at > found!!.created_at) found = event
+            if (found == null || event.created_at > found!!.created_at) {
+                found = event
+                eventRepo.cacheEvent(event)
+                _directMatch.value = _directMatch.value?.copy(event = event, isLoading = false)
+            }
             false
         }
-        found?.let { eventRepo.cacheEvent(it) }
         _directMatch.value = _directMatch.value?.copy(event = found, isLoading = false)
         found?.let { fetchAuthorProfile(it.pubkey, ref.relays, "$subId-p", relayPool, eventRepo) }
     }
@@ -588,6 +592,11 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
         eventRepo.getEvent(target.hex)?.let { cached ->
             _directMatch.value = DirectMatch(target, isLoading = false, event = cached,
                 pubkey = cached.pubkey, route = "thread/${cached.id}")
+            return
+        }
+        eventRepo.getProfileData(target.hex)?.let { cached ->
+            _directMatch.value = DirectMatch(target, isLoading = false, pubkey = target.hex,
+                profile = cached, route = "profile/${target.hex}")
             return
         }
         _directMatch.value = DirectMatch(target)
@@ -655,31 +664,34 @@ class SearchViewModel(app: Application) : AndroidViewModel(app) {
             RelayOption.ALL_RELAYS -> effectiveSearchRelays()
             RelayOption.INDIVIDUAL -> listOfNotNull(_selectedRelayUrl.value)
         }
-        val targets = (hints.take(MAX_HINT_RELAYS) + relayPool.getReadRelayUrls() + searchRelays)
+        val targets = (safeRelayHints(hints, MAX_HINT_RELAYS) + relayPool.getReadRelayUrls() + searchRelays)
             .map { it.trim().trimEnd('/') }
             .distinct()
         val req = ClientMessage.req(subId, filters)
         val done = CompletableDeferred<Unit>()
-        coroutineScope {
-            // Subscribe before sending so a fast relay can't answer ahead of the collector.
-            var sentCount = Int.MAX_VALUE
-            val eventJob = launch(start = CoroutineStart.UNDISPATCHED) {
-                relayPool.relayEvents.collect { relayEvent ->
-                    if (relayEvent.subscriptionId == subId && onEvent(relayEvent.event)) done.complete(Unit)
+        try {
+            coroutineScope {
+                // Subscribe before sending so a fast relay can't answer ahead of the collector.
+                var sentCount = Int.MAX_VALUE
+                val eventJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                    relayPool.relayEvents.collect { relayEvent ->
+                        if (relayEvent.subscriptionId == subId && onEvent(relayEvent.event)) done.complete(Unit)
+                    }
                 }
-            }
-            val eoseJob = launch(start = CoroutineStart.UNDISPATCHED) {
-                var eoseCount = 0
-                relayPool.eoseSignals.collect { id ->
-                    if (id == subId && ++eoseCount >= sentCount) done.complete(Unit)
+                val eoseJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                    var eoseCount = 0
+                    relayPool.eoseSignals.collect { id ->
+                        if (id == subId && ++eoseCount >= sentCount) done.complete(Unit)
+                    }
                 }
+                sentCount = targets.count { relayPool.sendToRelayOrEphemeral(it, req) }
+                if (sentCount > 0) withTimeoutOrNull(DIRECT_TIMEOUT_MS) { done.await() }
+                eventJob.cancel()
+                eoseJob.cancel()
             }
-            sentCount = targets.count { relayPool.sendToRelayOrEphemeral(it, req) }
-            if (sentCount > 0) withTimeoutOrNull(DIRECT_TIMEOUT_MS) { done.await() }
-            eventJob.cancel()
-            eoseJob.cancel()
+        } finally {
+            relayPool.closeOnAllRelays(subId)
         }
-        relayPool.closeOnAllRelays(subId)
     }
 
     private fun findMatchingFollows(

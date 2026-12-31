@@ -2,6 +2,7 @@ package com.scroop.app.viewmodel
 
 import com.scroop.app.nostr.Nip19
 import com.scroop.app.nostr.NostrUriData
+import com.scroop.app.relay.RelayConfig
 
 /**
  * Something a search query points at directly, rather than text to send to a
@@ -29,15 +30,24 @@ object SearchQueryParser {
      */
     fun parse(query: String): DirectTarget? {
         val trimmed = query.trim()
-        if (trimmed.isEmpty() || trimmed.contains(' ')) return null
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
 
-        BECH32_ENTITY.find(trimmed)?.let { match ->
-            val decoded = Nip19.decodeNostrUri("nostr:${match.value.lowercase()}")
-            if (decoded != null) return DirectTarget.Entity(decoded)
-        }
-        val bare = trimmed.removePrefix("nostr:")
+        BECH32_ENTITY.findAll(trimmed)
+            .firstNotNullOfOrNull { Nip19.decodeNostrUri("nostr:${it.value.lowercase()}") }
+            ?.let { return DirectTarget.Entity(it) }
+        val bare = if (trimmed.startsWith("nostr:", ignoreCase = true)) trimmed.substring(6) else trimmed
         if (HEX_64.matches(bare)) return DirectTarget.Hex(bare.lowercase())
         if (NIP05.matches(bare)) return DirectTarget.Nip05Address(bare.lowercase())
         return null
     }
 }
+
+/**
+ * The relay [hints] of a pasted reference that are safe to connect to, at most [max]. Whoever made
+ * the reference chose them, so they must not reach this phone's own network or skip encryption.
+ */
+internal fun safeRelayHints(hints: List<String>, max: Int): List<String> = hints
+    .map { it.trim().trimEnd('/') }
+    .filter { RelayConfig.isValidUrl(it) }
+    .distinct()
+    .take(max)

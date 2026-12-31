@@ -1023,6 +1023,7 @@
     <string name="search_direct_note_not_found">Couldn\'t find this note on your relays</string>
     <string name="search_direct_profile_not_found">No profile found for this key</string>
     <string name="search_direct_nip05_not_found">Couldn\'t resolve %1$s</string>
+    <string name="search_direct_hex_not_found">Couldn\'t find a note or profile with this ID</string>
     <string name="search_direct_unsupported">Scroop can\'t open this kind of event yet</string>
     <string name="search_direct_open_profile">Open profile</string>
     <string name="search_direct_open_note">Open note</string>

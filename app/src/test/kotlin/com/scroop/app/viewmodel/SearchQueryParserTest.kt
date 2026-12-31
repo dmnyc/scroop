@@ -190,4 +190,41 @@ class SearchQueryParserTest {
         assertNull(SearchQueryParser.parse("g".repeat(64)))
         assertNull(SearchQueryParser.parse(pubkeyHex.dropLast(1) + "g"))
     }
+
+    @Test
+    fun `a broken entity before a real one is skipped`() {
+        val note = "https://example.com/note1qqqxx/"
+        val npub = com.scroop.app.nostr.Nip19.npubEncode(pubkeyBytes)
+        assertEquals(SearchQueryParser.parse(npub), SearchQueryParser.parse(note + npub))
+    }
+
+    @Test
+    fun `the nostr prefix can be in capitals and any space makes it a text search`() {
+        assertEquals(DirectTarget.Hex(pubkeyHex), SearchQueryParser.parse("NOSTR:$pubkeyHex"))
+        assertNull(SearchQueryParser.parse("alice@example.com\tbob"))
+        assertNull(SearchQueryParser.parse("alice@example.com\nbob"))
+    }
+
+    @Test
+    fun `only encrypted relays on the internet are used as hints`() {
+        val bad = listOf(
+            "ws://127.0.0.1:8080/x", "ws://192.168.1.1:80", "ws://attacker.example:8080", "wss://localhost",
+            "wss://10.0.0.1", "http://example.com", ""
+        )
+        assertEquals(emptyList<String>(), safeRelayHints(bad, 4))
+        assertEquals(
+            listOf("wss://a.example.com", "wss://b.example.com"),
+            safeRelayHints(bad + listOf("wss://a.example.com/", " wss://a.example.com", "wss://b.example.com", "wss://c.example.com"), 2)
+        )
+    }
+
+    @Test
+    fun `an article's name survives the trip through its route`() {
+        for (dTag in listOf("2025/01/post", "", "100%-btc", "a+b c", "what?#x&y=z", "käse", "🌾")) {
+            val route = com.scroop.app.articleRoute(30023, pubkeyHex, dTag)
+            val url = okhttp3.HttpUrl.Builder().scheme("https").host("example.com").build().resolve("/$route")!!
+            assertEquals(dTag, url.queryParameter("dTag"))
+            assertEquals(listOf("article", "30023", pubkeyHex), url.pathSegments)
+        }
+    }
 }

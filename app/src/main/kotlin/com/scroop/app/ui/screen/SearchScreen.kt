@@ -462,7 +462,7 @@ private fun DirectMatchItem(
                 pubkey?.let { runCatching { it.toNpub() }.getOrNull() }
             }
             val title = when {
-                event != null -> event.tags.firstOrNull { it.size > 1 && it[0] == "title" }?.get(1)
+                event != null -> event.tags.firstOrNull { it.size > 1 && it[0] == "title" }?.get(1)?.ifBlank { null }
                     ?: event.content.take(120).ifBlank { null }
                     ?: stringResource(R.string.search_direct_open_note)
                 match.profile != null -> match.profile.displayString
@@ -470,6 +470,8 @@ private fun DirectMatchItem(
                     ?: stringResource(R.string.search_direct_open_profile)
                 match.target is DirectTarget.Nip05Address && !match.isLoading ->
                     stringResource(R.string.search_direct_nip05_not_found, match.target.identifier)
+                match.target is DirectTarget.Hex && !match.isLoading ->
+                    stringResource(R.string.search_direct_hex_not_found)
                 else -> null
             }
             val subtitle = when {
