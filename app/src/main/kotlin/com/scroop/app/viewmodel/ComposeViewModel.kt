@@ -15,6 +15,7 @@ import com.scroop.app.nostr.Keys
 import com.scroop.app.nostr.Nip10
 import com.scroop.app.nostr.Nip30
 import com.scroop.app.nostr.Nip18
+import com.scroop.app.nostr.Nip22
 import com.scroop.app.nostr.Nip19
 import com.scroop.app.nostr.Nip37
 import com.scroop.app.nostr.Nip68
@@ -778,9 +779,15 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         if (_explicit.value) {
             tags.add(listOf("content-warning", ""))
         }
+        // Null unless this is a public text reply to a comment. Private replies are always
+        // kind 1, and polls and gallery posts have their own kinds.
+        var commentTags: List<List<String>>? = null
         if (replyTo != null) {
             val hint = outboxRouter?.getRelayHint(replyTo.pubkey) ?: ""
-            tags.addAll(Nip10.buildReplyTags(replyTo, hint))
+            if (!_privateReply.value && !_galleryMode.value && !_pollEnabled.value) {
+                commentTags = Nip22.buildReplyTags(replyTo, hint)
+            }
+            tags.addAll(commentTags ?: Nip10.buildReplyTags(replyTo, hint))
         }
 
         val (mentionedPubkeys, _) = extractNostrRefs(content)
@@ -864,7 +871,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                 eventKind = Nip88.KIND_POLL
             }
         } else {
-            eventKind = 1
+            eventKind = if (commentTags != null) Nip22.KIND_COMMENT else 1
         }
 
         if (!_galleryMode.value) tags.addAll(imetaTags(_media.value))

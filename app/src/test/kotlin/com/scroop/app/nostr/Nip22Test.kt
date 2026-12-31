@@ -95,4 +95,42 @@ class Nip22Test {
         assertEquals(null, Nip22.getRootScopeId(note))
         assertTrue(Nip22.referencesRoot(note, rootId))
     }
+
+    @Test
+    fun replyToACommentCarriesTheRootScopeAndPointsAtTheComment() {
+        assertEquals(
+            listOf(
+                listOf("E", rootId, "", rootAuthor),
+                listOf("K", "1"),
+                listOf("P", rootAuthor),
+                listOf("e", "test-id", "wss://relay.example.com", "test-pubkey"),
+                listOf("k", "1111"),
+                listOf("p", "test-pubkey")
+            ),
+            Nip22.buildReplyTags(nestedReply, "wss://relay.example.com")
+        )
+    }
+
+    @Test
+    fun replyToACommentOnAWebPageKeepsThePageAsRoot() {
+        val url = "https://example.com/post"
+        val comment = event(
+            kind = Nip22.KIND_COMMENT,
+            tags = listOf(listOf("I", url), listOf("K", "web"), listOf("i", url), listOf("k", "web"))
+        )
+        assertEquals(
+            listOf(
+                listOf("I", url), listOf("K", "web"),
+                listOf("e", "test-id", "", "test-pubkey"), listOf("k", "1111"), listOf("p", "test-pubkey")
+            ),
+            Nip22.buildReplyTags(comment)
+        )
+    }
+
+    /** These replies stay kind 1. */
+    @Test
+    fun noCommentTagsForANoteOrACommentWithoutARoot() {
+        assertEquals(null, Nip22.buildReplyTags(event(kind = 1, tags = listOf(listOf("E", rootId)))))
+        assertEquals(null, Nip22.buildReplyTags(event(kind = Nip22.KIND_COMMENT, tags = listOf(listOf("e", rootId)))))
+    }
 }

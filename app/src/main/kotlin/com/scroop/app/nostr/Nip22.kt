@@ -3,12 +3,9 @@ package com.scroop.app.nostr
 /**
  * NIP-22 comments (kind 1111).
  *
- * Partial: enough to *read* comment threads. A comment is scoped to a root by
- * uppercase `E`/`A`/`I` tags, with lowercase tags naming the immediate parent.
- *
- * Composing replies is not handled here. NIP-22 forbids answering a comment with
- * a kind 1, so a reply to a comment must itself be kind 1111 — until that's
- * wired up, replies to comments are still built as NIP-10 kind-1 events.
+ * A comment is scoped to a root by uppercase `E`/`A`/`I` tags, with lowercase
+ * tags naming the immediate parent. NIP-22 forbids answering a comment with a
+ * kind 1, so a public reply to a comment is itself a comment; see [buildReplyTags].
  */
 object Nip22 {
     const val KIND_COMMENT = 1111
@@ -29,4 +26,27 @@ object Nip22 {
      */
     fun referencesRoot(event: NostrEvent, rootId: String): Boolean =
         event.tags.any { it.size >= 2 && (it[0] == "e" || it[0] == "E") && it[1] == rootId }
+
+    /**
+     * Tags for a comment answering [parent], itself a comment: the root scope
+     * (`E`/`A`/`I`, `K`, `P`) copied from [parent] as it stands, and the lowercase
+     * tags pointing at [parent].
+     *
+     * Null when [parent] isn't a comment, or names no root. The reply is then a
+     * kind 1 with [Nip10.buildReplyTags].
+     */
+    fun buildReplyTags(parent: NostrEvent, relayHint: String = ""): List<List<String>>? {
+        if (!isComment(parent)) return null
+        val rootScope = parent.tags
+            .filter { it.size >= 2 && it[0] in ROOT_SCOPE_TAGS && it[1].isNotEmpty() }
+            .distinctBy { it[0] }
+        if (rootScope.none { it[0] == "E" || it[0] == "A" || it[0] == "I" }) return null
+        return rootScope + listOf(
+            listOf("e", parent.id, relayHint, parent.pubkey),
+            listOf("k", KIND_COMMENT.toString()),
+            listOf("p", parent.pubkey)
+        )
+    }
+
+    private val ROOT_SCOPE_TAGS = setOf("E", "A", "I", "K", "P")
 }

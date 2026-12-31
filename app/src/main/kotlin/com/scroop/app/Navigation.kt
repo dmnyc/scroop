@@ -3691,13 +3691,18 @@ fun WispNavHost(
                     val signer = activeSigner ?: return@NotificationsScreen
                     notifReplyScope.launch {
                         val hint = feedViewModel.outboxRouter?.getRelayHint(replyToEvent.pubkey) ?: ""
-                        val tags = com.scroop.app.nostr.Nip10.buildReplyTags(replyToEvent, hint) +
+                        val isPrivate = feedViewModel.eventRepo.isPrivate(replyToEvent.id)
+                        // A public reply to a comment is itself a comment. Private replies are always kind 1.
+                        val commentTags = if (isPrivate) null
+                            else com.scroop.app.nostr.Nip22.buildReplyTags(replyToEvent, hint)
+                        val replyKind = if (commentTags != null) com.scroop.app.nostr.Nip22.KIND_COMMENT else 1
+                        val tags = (commentTags ?: com.scroop.app.nostr.Nip10.buildReplyTags(replyToEvent, hint)) +
                             com.scroop.app.nostr.Nip30.buildEmojiTagsForContent(content, notifResolvedEmojis) +
                             if (notifInterfacePrefs.isClientTagEnabled()) listOf(listOf("client", "Scroop")) else emptyList()
 
                         // If the parent is a private reply we received, keep the thread encrypted
                         // by gift-wrapping this reply too. Otherwise fall through to the public path.
-                        if (feedViewModel.eventRepo.isPrivate(replyToEvent.id)) {
+                        if (isPrivate) {
                             val difficulty = if (feedViewModel.powPrefs.isNotePowEnabled()) feedViewModel.powPrefs.getNoteDifficulty() else 0
                             com.scroop.app.repo.PrivateReplyPublisher.send(
                                 signer = signer,
@@ -3718,7 +3723,7 @@ fun WispNavHost(
                                 signer = signer,
                                 content = content,
                                 tags = tags,
-                                kind = 1,
+                                kind = replyKind,
                                 replyToPubkey = replyToEvent.pubkey,
                                 onPublished = {
                                     feedViewModel.eventRepo.addReplyCount(replyToEvent.id, "pow-pending")
@@ -3729,7 +3734,7 @@ fun WispNavHost(
                                 }
                             )
                         } else {
-                            val event = signer.signEvent(kind = 1, content = content, tags = tags)
+                            val event = signer.signEvent(kind = replyKind, content = content, tags = tags)
                             val msg = com.scroop.app.nostr.ClientMessage.event(event)
                             if (feedViewModel.outboxRouter != null) {
                                 feedViewModel.outboxRouter!!.publishToInbox(msg, replyToEvent.pubkey)
