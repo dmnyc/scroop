@@ -1319,7 +1319,13 @@ fun WispNavHost(
             WalletScreen(
                 viewModel = walletViewModel,
                 onBack = { navController.popBackStack() },
-                onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") }
+                onProfileClick = { pubkey -> navController.navigate("profile/$pubkey") },
+                onPostToNostr = { ecash ->
+                    replyTarget = null
+                    quoteTarget = null
+                    composeViewModel.startWithEcash(ecash)
+                    navController.navigate(Routes.COMPOSE)
+                }
             )
         }
 

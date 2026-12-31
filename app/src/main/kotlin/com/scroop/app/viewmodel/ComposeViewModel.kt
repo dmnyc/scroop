@@ -1170,6 +1170,16 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         if (dTag != null) onDraftPublished?.invoke(dTag, relayPool, signer)
     }
 
+    /**
+     * A new post holding [ecash], a token as text or hidden in an emoji. Text gets an empty line on
+     * each side to write on, since anything typed right next to a token would break it.
+     */
+    fun startWithEcash(ecash: String) {
+        clear()
+        val text = if (ecash.startsWith("scashA")) "\n$ecash\n" else ecash
+        replaceContent(TextFieldValue(text, TextRange(text.length)))
+    }
+
     fun clear() {
         currentDraftId = null
         replaceContent(TextFieldValue())

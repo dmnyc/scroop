@@ -1008,4 +1008,13 @@
     <string name="alt_editor_clear">Clear description</string>
 
     <string name="btn_undo_repost">Undo repost</string>
+
+    <!-- eCash hidden in an emoji -->
+    <string name="scruple_token_hidden_in_emoji">Hidden in an emoji</string>
+    <string name="scruple_token_hide_in_emoji">Hide in an emoji</string>
+    <string name="scruple_token_hide_in_emoji_note">Paste the emoji into a post or message. It looks like any other, but whoever claims the eCash inside first keeps it.</string>
+    <string name="scruple_token_copy_emoji">Copy emoji</string>
+    <string name="scruple_token_change_emoji">Change emoji</string>
+    <string name="scruple_token_share_nostr">Post on Nostr</string>
+    <string name="scruple_token_share_app">Share to another app</string>
 </resources>
