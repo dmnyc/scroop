@@ -481,7 +481,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             else -> range.first
         }
         val text = value.text.removeRange(range)
-        replaceContent(TextFieldValue(text, TextRange(moved(value.selection.start), moved(value.selection.end))))
+        val updated = TextFieldValue(text, TextRange(moved(value.selection.start), moved(value.selection.end)))
+        replaceContent(updated)
+        detectMentionQuery(updated)
         detectHashtags(text)
     }
 
@@ -505,7 +507,10 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             selection = TextRange(moved(selection.start), moved(selection.end))
         }
         if (text == value.text) return
-        replaceContent(TextFieldValue(text, selection))
+        val updated = TextFieldValue(text, selection)
+        replaceContent(updated)
+        // The list of people to mention may be open, and its @ may have moved.
+        detectMentionQuery(updated)
         detectHashtags(text)
     }
 

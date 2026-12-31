@@ -216,7 +216,8 @@ fun CleanLinksOffer(count: Int, onClean: () -> Unit, onDismiss: () -> Unit, modi
         pluralStringResource(R.plurals.compose_clean_links, count, count),
         onClean,
         modifier,
-        onDismiss
+        dismissLabel = stringResource(R.string.compose_clean_links_dismiss),
+        onDismiss = onDismiss
     )
 
 @Composable
@@ -225,6 +226,7 @@ private fun ComposerOffer(
     text: String,
     onAccept: () -> Unit,
     modifier: Modifier = Modifier,
+    dismissLabel: String? = null,
     onDismiss: (() -> Unit)? = null
 ) {
     Surface(
@@ -259,7 +261,7 @@ private fun ComposerOffer(
                 IconButton(onClick = onDismiss) {
                     Icon(
                         Icons.Outlined.Close,
-                        contentDescription = stringResource(R.string.compose_clean_links_dismiss),
+                        contentDescription = dismissLabel,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )

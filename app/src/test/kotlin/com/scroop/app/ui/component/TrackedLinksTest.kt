@@ -43,6 +43,9 @@ class TrackedLinksTest {
         cleans("https://youtu.be/dQw4w9WgXcQ?si=xyz&t=43", "https://youtu.be/dQw4w9WgXcQ?t=43")
         cleans("https://open.spotify.com/track/1?si=abc", "https://open.spotify.com/track/1")
         cleans("https://www.reddit.com/r/a/comments/1?share_id=q", "https://www.reddit.com/r/a/comments/1")
+        cleans("https://www.tiktok.com/@a/video/1?is_from_webapp=1&sender_device=pc", "https://www.tiktok.com/@a/video/1")
+        cleans("https://www.linkedin.com/posts/a?trk=public_post&trackingId=x", "https://www.linkedin.com/posts/a")
+        stays("https://open.spotify.com/track/1?nd=1")
         stays("https://example.com/search?s=20&t=AbCd&si=1")
         stays("https://notx.com/search?s=20&t=AbCd")
         stays("https://example.com/?u=https://x.com/a&s=1")
@@ -69,5 +72,27 @@ class TrackedLinksTest {
         val emoji = HiddenEcash.hide("scashA" + "0123456789".repeat(4), "\uD83C\uDF3E")
         val link = trackedLinks("https://example.com/a?utm_source=x$emoji").single()
         assertEquals("https://example.com/a?utm_source=x", link.url)
+    }
+
+    @Test
+    fun `every kind of emoji after a link stays, and so does the eCash in it`() {
+        for (emoji in listOf("⚡", "☕", "✨", "⭐", "✅", "❤️", "❤", "↔️", "‼️", "1️⃣", "⌚", "\uD83D\uDC69\u200D\uD83C\uDF3E")) {
+            for (after in listOf(emoji, HiddenEcash.hide("scashA" + "0123456789".repeat(4), emoji))) {
+                val link = trackedLinks("https://example.com/a?utm_source=x$after").single()
+                assertEquals(emoji, "https://example.com/a?utm_source=x", link.url)
+            }
+        }
+    }
+
+    @Test
+    fun `quotes, dashes and full-width punctuation after a link stay`() {
+        for (after in listOf("”", "’", "—and", "…", "。", "）", "、")) {
+            assertEquals(after, "https://example.com/a?utm_source=x", trackedLinks("https://example.com/a?utm_source=x$after").single().url)
+        }
+    }
+
+    @Test
+    fun `only known Matomo codes go`() {
+        cleans("https://example.com/?pk_campaign=x&pk_id=7", "https://example.com/?pk_id=7")
     }
 }

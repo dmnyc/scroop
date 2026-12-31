@@ -695,14 +695,15 @@ fun ComposeScreen(
                         AttachLinkOffer(onAttach = { viewModel.attachPastedUrl() })
                     }
 
-                    val trackedUrls = remember(content.text) { trackedLinks(content.text).map { it.url }.toSet() }
+                    val tracked = remember(content.text) { trackedLinks(content.text).map { it.url } }
+                    val trackedUrls = remember(tracked) { tracked.toSet() }
                     // Asked once for each link. One that is taken out and pasted again is asked about again.
                     var keptTrackedUrls by rememberSaveable { mutableStateOf(emptyList<String>()) }
                     LaunchedEffect(trackedUrls) { keptTrackedUrls = keptTrackedUrls.filter { it in trackedUrls } }
                     val offeredUrls = trackedUrls - keptTrackedUrls.toSet()
                     if (enabled && offeredUrls.isNotEmpty()) {
                         CleanLinksOffer(
-                            count = offeredUrls.size,
+                            count = tracked.count { it in offeredUrls },
                             onClean = { viewModel.cleanTrackedLinks(offeredUrls) },
                             onDismiss = { keptTrackedUrls = trackedUrls.toList() }
                         )

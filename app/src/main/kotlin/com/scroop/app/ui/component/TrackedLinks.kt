@@ -8,7 +8,7 @@ import java.net.URLDecoder
  *
  * This is a list of known codes on purpose. For many sites the query is the page, so anything
  * unclear stays, like `ref`. Amazon's `tag` stays too: it's an affiliate code, which can be why
- * the link was shared. The same list is used in Zap Cooking.
+ * the link was shared. Mostly the same list as in Zap Cooking.
  */
 private val trackingParams = setOf(
     // ad clicks
@@ -19,17 +19,18 @@ private val trackingParams = setOf(
     // analytics and where the visitor came from
     "_ga", "_openstat", "ref_src", "ref_url", "ncid", "spm", "scm", "at_medium", "at_campaign",
     "guccounter", "guce_referrer", "guce_referrer_sig",
+    "pk_campaign", "pk_kwd", "pk_source", "pk_medium", "pk_content", "pk_cid",
     // Facebook shares
     "fb_action_ids", "fb_action_types", "fb_ref", "fb_source", "action_object_map", "action_type_map", "action_ref_map"
 )
 
-private val trackingPrefixes = listOf("utm_", "pk_", "piwik_", "mtm_", "hsa_")
+private val trackingPrefixes = listOf("utm_", "piwik_", "mtm_", "hsa_")
 
 /** Codes that mean something else on other sites, so they only go on these. */
 private val siteTrackingParams = listOf(
     listOf("youtube.com", "youtu.be", "youtube-nocookie.com") to setOf("si", "pp", "feature", "kw"),
     listOf("x.com", "twitter.com") to setOf("s", "t"),
-    listOf("spotify.com") to setOf("si", "nd", "nd_lfid"),
+    listOf("spotify.com") to setOf("si", "nd_lfid"),
     listOf("tiktok.com") to setOf("is_from_webapp", "sender_device", "_r", "_t"),
     listOf("reddit.com") to setOf("share_id", "rdt", "correlation_id", "ref_source", "ref_campaign"),
     listOf("linkedin.com") to setOf("trk", "trackingid")
@@ -63,12 +64,30 @@ internal fun stripTrackingParams(url: String): String {
 /** A link in a draft that has tracking codes, and what it becomes without them. */
 internal data class TrackedLink(val range: IntRange, val url: String, val clean: String)
 
-/** Stops at an emoji, which can sit right against a link and may have eCash hidden in it. */
-private val draftLinkRegex = Regex("""https?://[^\s<>"'`\x{FE00}-\x{FE0F}\x{1F000}-\x{1FAFF}\x{E0100}-\x{E01EF}]+""", RegexOption.IGNORE_CASE)
+/** Codes that change how the character before them looks. eCash is hidden in a row of them. */
+private const val VARIATION_SELECTORS = """\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}"""
+
+/**
+ * Stops at an emoji, which can sit right against a link and may have eCash hidden in it, and at
+ * punctuation that is only used in sentences.
+ */
+private val draftLinkRegex = Regex(
+    """https?://[^\s<>"'`$VARIATION_SELECTORS\p{So}\x{200D}\x{20E3}\x{1F000}-\x{1FAFF}“”„‘’«»—…。，、；：！？（）「」『』【】]+""",
+    RegexOption.IGNORE_CASE
+)
+
+/** The link in [match] without a last character that is an emoji like `1️⃣`, made by the code after it. */
+private fun withoutEmojiStart(text: String, match: MatchResult): String {
+    val end = match.range.last + 1
+    if (end >= text.length || !variationSelector.matches(String(Character.toChars(text.codePointAt(end))))) return match.value
+    return match.value.dropLast(Character.charCount(text.codePointBefore(end)))
+}
+
+private val variationSelector = Regex("[$VARIATION_SELECTORS]")
 
 /** Every link in [text] with tracking codes, in the order they appear. */
 internal fun trackedLinks(text: String): List<TrackedLink> = draftLinkRegex.findAll(text).mapNotNull { match ->
-    val url = withoutSentenceEnd(match.value)
+    val url = withoutSentenceEnd(withoutEmojiStart(text, match))
     val clean = stripTrackingParams(url)
     if (clean == url) null else TrackedLink(match.range.first until match.range.first + url.length, url, clean)
 }.toList()
