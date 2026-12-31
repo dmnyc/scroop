@@ -5,12 +5,14 @@ import com.scroop.app.nostr.MuteList
 import com.scroop.app.nostr.Nip51
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.nostr.NostrSigner
+import com.scroop.app.repo.MuteRepository.Unreadable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.lang.reflect.Proxy
@@ -62,7 +64,12 @@ class PrivateListPreservationTest {
     private fun mutes(at: Long, content: String = "", tags: List<List<String>> = emptyList()) =
         event(Nip51.KIND_MUTE_LIST, at, content, tags)
 
+    private fun bookmarks(at: Long, content: String, vararg ids: String) =
+        event(Nip51.KIND_BOOKMARK_LIST, at, content, ids.map { listOf("e", it) })
+
     private fun muteRepo() = MuteRepository("me", ::prefs)
+
+    private fun bookmarkRepo() = BookmarkRepository("me", ::prefs)
 
     @Test
     fun otherAppsMuteTagsAreRepublished() = runBlocking {
@@ -91,7 +98,7 @@ class PrivateListPreservationTest {
         repo.loadFromEvent(mutes(20, "secret"), fails)
 
         assertEquals("asked once, not once per relay", 1, fails.asked)
-        assertTrue(repo.unreadable.value)
+        assertEquals(Unreadable.FAILED, repo.unreadable.value)
         assertFalse(repo.canPublish.value)
         assertEquals(setOf("aa", "public"), repo.getBlockedPubkeys())
         // An older copy from a slow relay doesn't make it safe.
@@ -103,14 +110,15 @@ class PrivateListPreservationTest {
         assertFalse(restarted.canPublish.value)
         restarted.loadFromEvent(mutes(20, """[["p","theirs"]]"""), reads)
         assertTrue(restarted.canPublish.value)
-        assertEquals(setOf("aa", "public", "mine", "theirs"), restarted.getBlockedPubkeys())
+        // Only the change made here is added: "aa" was unmuted in another app.
+        assertEquals(setOf("mine", "theirs"), restarted.getBlockedPubkeys())
     }
 
     @Test
     fun contentThatIsNotAListCountsAsUnreadable() = runBlocking {
         val repo = muteRepo()
         repo.loadFromEvent(mutes(10, "garbage"), reads)
-        assertTrue(repo.unreadable.value)
+        assertEquals(Unreadable.FAILED, repo.unreadable.value)
         assertFalse(repo.canPublish.value)
     }
 
@@ -122,7 +130,7 @@ class PrivateListPreservationTest {
         repo.loadFromEvent(mutes(10, """[["p","aa"]]"""), null)
         assertEquals(0, anon.asked)
         assertFalse(repo.canPublish.value)
-        assertFalse(repo.unreadable.value)
+        assertNull(repo.unreadable.value)
         repo.loadFromEvent(mutes(10, """[["p","aa"]]"""), reads)
         assertTrue(repo.canPublish.value)
         assertEquals(setOf("aa"), repo.getBlockedPubkeys())
@@ -134,7 +142,7 @@ class PrivateListPreservationTest {
         val answer = CompletableDeferred<String>()
         val load = launch(start = CoroutineStart.UNDISPATCHED) { repo.loadFromEvent(mutes(10, "secret"), FakeSigner { answer.await() }) }
         assertFalse(repo.canPublish.value)
-        assertFalse(repo.unreadable.value)
+        assertNull(repo.unreadable.value)
         repo.addMutedWord("spam")
         answer.complete("""[["word","ads"]]""")
         load.join()
@@ -151,7 +159,6 @@ class PrivateListPreservationTest {
         answer.complete("""[["p","aa"]]""")
         load.join()
         assertTrue(repo.getBlockedPubkeys().isEmpty())
-        assertTrue(repo.canPublish.value)
     }
 
     @Test
@@ -165,6 +172,7 @@ class PrivateListPreservationTest {
     @Test
     fun ownPublishedListIsNotDecryptedAgain() = runBlocking {
         val repo = muteRepo()
+        repo.onFetched()
         repo.blockUser("aa")
         repo.markPublished(mutes(10))
         repo.loadFromEvent(mutes(10, "secret"), fails)
@@ -194,5 +202,137 @@ class PrivateListPreservationTest {
         val bookmarks = BookmarkRepository("me", ::prefs)
         bookmarks.loadFromEvent(event(Nip51.KIND_BOOKMARK_LIST, 10, "secret"))
         assertEquals("secret", bookmarks.getPrivateContent())
+    }
+
+    @Test
+    fun aListThatArrivesBeforeTheSignerKeepsMutesAndIsReadLater() = runBlocking {
+        val repo = muteRepo()
+        repo.loadFromEvent(mutes(10, """[["p","private"]]""", listOf(listOf("p", "pub1"))), reads)
+        repo.loadFromEvent(mutes(20, """[["p","private2"]]""", listOf(listOf("p", "pub2"))), null)
+        assertEquals(setOf("pub1", "private", "pub2"), repo.getBlockedPubkeys())
+        assertFalse(repo.canPublish.value)
+
+        var published = 0
+        repo.onEditsReady = { published++ }
+        repo.blockUser("mine")
+        repo.retryUnread(reads)
+        assertEquals(setOf("pub2", "private2", "mine"), repo.getBlockedPubkeys())
+        assertTrue(repo.canPublish.value)
+        assertEquals(1, published)
+    }
+
+    @Test
+    fun removalsMadeWhileUnreadableAreKept() = runBlocking {
+        val repo = muteRepo()
+        repo.loadFromEvent(mutes(10, """[["p","aa"],["p","bb"],["word","spam"],["word","ads"]]"""), reads)
+        repo.loadFromEvent(mutes(20, "secret"), fails)
+        repo.unblockUser("aa")
+        repo.removeMutedWord("Spam")
+        // Changing one's mind counts too.
+        repo.unblockUser("bb")
+        repo.blockUser("bb")
+
+        val restarted = muteRepo()
+        var published = 0
+        restarted.onEditsReady = { published++ }
+        val list = mutes(20, """[["p","aa"],["p","bb"],["word","spam"],["word","ads"]]""", listOf(listOf("p", "pub")))
+        restarted.loadFromEvent(list, reads)
+        assertEquals(setOf("bb", "pub"), restarted.getBlockedPubkeys())
+        assertEquals(setOf("ads"), restarted.getMutedWords())
+        assertEquals(1, published)
+
+        // Once published, muting them again in another app applies.
+        restarted.markPublished(mutes(30))
+        restarted.loadFromEvent(mutes(40, """[["p","aa"],["p","bb"]]"""), reads)
+        assertEquals(setOf("aa", "bb"), restarted.getBlockedPubkeys())
+    }
+
+    @Test
+    fun aDeclinedRequestCanBeRetried() = runBlocking {
+        val repo = muteRepo()
+        repo.loadFromEvent(mutes(10, """[["p","aa"]]"""), fails)
+        repo.retryUnread(reads)
+        assertEquals("not asked again by itself", 0, reads.asked)
+        repo.retryUnread(reads, askAgain = true)
+        assertNull(repo.unreadable.value)
+        assertEquals(setOf("aa"), repo.getBlockedPubkeys())
+    }
+
+    @Test
+    fun aListInTheOldEncryptionIsNotSentToTheSigner() = runBlocking {
+        val repo = muteRepo()
+        repo.loadFromEvent(mutes(10, "c2VjcmV0?iv=aXY="), reads)
+        assertEquals(0, reads.asked)
+        assertEquals(Unreadable.OLD_ENCRYPTION, repo.unreadable.value)
+        assertFalse(repo.canPublish.value)
+    }
+
+    @Test
+    fun aMuteMadeBeforeTheListArrivesWaitsForIt() = runBlocking {
+        val repo = muteRepo()
+        var published = 0
+        repo.onEditsReady = { published++ }
+        repo.blockUser("mine")
+        assertFalse(repo.canPublish.value)
+        repo.loadFromEvent(mutes(10, """[["p","aa"],["t","nsfw"]]"""), reads)
+        assertEquals(1, published)
+        assertEquals(MuteList(setOf("aa", "mine"), emptySet(), listOf(listOf("t", "nsfw"))), repo.getPrivateMutes())
+
+        // Nor may the relays' answer unlock a list that is there but unread.
+        val unread = MuteRepository("other", ::prefs)
+        unread.loadFromEvent(mutes(20, "secret"), null)
+        unread.onFetched()
+        assertFalse(unread.canPublish.value)
+    }
+
+    @Test
+    fun aBookmarkMadeBeforeTheListArrivesWaitsForIt() {
+        // Upgraded from a version that didn't keep private bookmarks.
+        files["wisp_bookmarks_me"] = mutableMapOf("bookmark_updated" to 10L, "bookmark_ids" to setOf("one", "two"))
+        val repo = bookmarkRepo()
+        repo.addBookmark("three")
+        repo.removeBookmark("one")
+        assertFalse(repo.canPublish)
+
+        val restarted = bookmarkRepo()
+        var published = 0
+        restarted.onEditsReady = { published++ }
+        restarted.loadFromEvent(bookmarks(10, "secret", "one", "two"))
+        assertTrue(restarted.canPublish)
+        assertEquals(1, published)
+        assertEquals("secret", restarted.getPrivateContent())
+        assertEquals(setOf("two", "three"), restarted.getBookmarkedIds())
+    }
+
+    @Test
+    fun anAccountWithoutListsCanPublishOnceRelaysAnswer() {
+        val repo = bookmarkRepo()
+        var published = 0
+        repo.onEditsReady = { published++ }
+        repo.onFetched()
+        assertEquals("nothing to send", 0, published)
+        repo.reload("me")
+        repo.addBookmark("one")
+        assertFalse(repo.canPublish)
+        repo.onFetched()
+        assertEquals(1, published)
+    }
+
+    @Test
+    fun editsMadeInAPrivateSessionStayOutOfTheAccount() = runBlocking {
+        val bookmarks = bookmarkRepo()
+        val mutes = muteRepo()
+        bookmarks.clear()
+        mutes.clear()
+        bookmarks.addBookmark("anon")
+        mutes.blockUser("anon")
+        assertTrue(bookmarks.canPublish && mutes.canPublish.value)
+
+        bookmarks.reload("me")
+        mutes.reload("me")
+        bookmarks.loadFromEvent(bookmarks(10, "", "one"))
+        mutes.loadFromEvent(mutes(10, """[["p","aa"]]"""), reads)
+        assertEquals(setOf("one"), bookmarks.getBookmarkedIds())
+        assertEquals(setOf("aa"), mutes.getBlockedPubkeys())
     }
 }

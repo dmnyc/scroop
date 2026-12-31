@@ -149,9 +149,24 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
         if (_accountSwitching.value) return
         // Anon sessions sign with an ephemeral key that differs from the stored account pubkey.
         if (_anonMode.value == null && s.pubkeyHex != getUserPubkey()) return
+        val changed = signer?.pubkeyHex != s.pubkeyHex
         signer = s
         zapSender.signer = s
         registerAuthSigner()
+        if (changed && s.pubkeyHex == getUserPubkey()) {
+            accountScope.launch(processingDispatcher) {
+                bookmarkRepo.sendWaitingEdits()
+                // In this order, because reading the list sends the edits that waited for it.
+                muteRepo.sendWaitingEdits()
+                muteRepo.retryUnread(s)
+            }
+        }
+    }
+
+    /** Asks the signer again to read a mute list that it failed to read. */
+    fun retryMuteList() {
+        val s = signer ?: return
+        accountScope.launch(processingDispatcher) { muteRepo.retryUnread(s, askAgain = true) }
     }
 
     fun clearSigner() {
@@ -227,7 +242,9 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     val notifRepo = NotificationRepository(app, pubkeyHex, muteRepo, eventRepo)
     val relayListRepo = RelayListRepository(app)
     val paymentTargetRepo = PaymentTargetRepository(app)
-    val bookmarkRepo = BookmarkRepository(app, pubkeyHex)
+    val bookmarkRepo = BookmarkRepository(app, pubkeyHex).also {
+        it.onEditsReady = { signer?.let(::publishBookmarkList) }
+    }
     val bookmarkSetRepo = BookmarkSetRepository(app, pubkeyHex)
     val relaySetRepo = RelaySetRepository(app, pubkeyHex)
     val pinRepo = PinRepository(app, pubkeyHex)
@@ -676,6 +693,8 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun publishBookmarkList(s: com.scroop.app.nostr.NostrSigner) {
+        // The change is kept, and published once the account's list has been read.
+        if (!bookmarkRepo.canPublish) return
         val ids = bookmarkRepo.getBookmarkedIds()
         val hints = eventRepo.getRelayHintsForEvents(ids)
         val tags = com.scroop.app.nostr.Nip51.buildBookmarkListTags(
@@ -691,6 +710,7 @@ class FeedViewModel(app: Application) : AndroidViewModel(app) {
                 content = privateContent,
                 tags = tags
             )
+            bookmarkRepo.markPublished(event)
             eventRepo.cacheEvent(event)
             relayPool.sendToWriteRelays(com.scroop.app.nostr.ClientMessage.event(event))
         }

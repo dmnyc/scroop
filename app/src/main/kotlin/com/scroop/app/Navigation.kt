@@ -3098,6 +3098,7 @@ fun WispNavHost(
                 fetchProfile = { feedViewModel.forceProfileFetch(it) },
                 onBack = { navController.popBackStack() },
                 onChanged = { feedViewModel.updateMutedWords() },
+                onRetryMuteList = { feedViewModel.retryMuteList() },
                 safetyPrefs = feedViewModel.safetyPrefs,
                 cachedNetwork = feedViewModel.extendedNetworkRepo.cachedNetwork,
                 isNetworkReady = { feedViewModel.extendedNetworkRepo.isNetworkReady() },

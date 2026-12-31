@@ -694,7 +694,8 @@
     <string name="qr_hex">Hex</string>
 
     <!-- Safety -->
-    <string name="safety_mute_list_unreadable">Your signer couldn\'t read the private part of your mute list. Changes stay on this device so they don\'t erase it. Restart the app to try again.</string>
+    <string name="safety_mute_list_unreadable">Your signer couldn\'t read the private part of your mute list. Changes stay on this device so they don\'t erase it.</string>
+    <string name="safety_mute_list_old_encryption">The private part of your mute list uses an older encryption that Scroop can\'t read. Changes stay on this device so they don\'t erase it. To fix this, save the list again in an app that uses the newer encryption (NIP-44).</string>
     <string name="safety_hide_until_restart">Hide until app restart</string>
     <string name="safety_hide_forever">Hide forever</string>
 

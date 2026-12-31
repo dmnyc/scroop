@@ -37,17 +37,30 @@ class MuteRepository internal constructor(
 
     /** created_at of a newer list whose private part hasn't been read; 0 when there is none. */
     private var unreadAt: Long = 0
+    private var unreadEvent: NostrEvent? = null
     private var attemptedId: String? = null
 
-    /** Mutes were changed while the list couldn't be published, so they exist only on this device. */
-    private var unpublishedEdits = false
+    private val pubkeyEdits = PendingEdits("mute_pubkeys")
+    private val wordEdits = PendingEdits("mute_words")
 
-    private val _canPublish = MutableStateFlow(true)
+    /** This session has seen the account's list, or found that it has none. */
+    private var synced = false
+
+    /** False in a private session, whose mutes must not end up in the account's list. */
+    private var attached = true
+
+    /** False while publishing could erase mutes that haven't been read yet. */
+    private val _canPublish = MutableStateFlow(false)
     val canPublish: StateFlow<Boolean> = _canPublish
 
-    /** True when the signer failed to read the list, unlike when it hasn't answered yet. */
-    private val _unreadable = MutableStateFlow(false)
-    val unreadable: StateFlow<Boolean> = _unreadable
+    enum class Unreadable { FAILED, OLD_ENCRYPTION }
+
+    /** Why the list can't be read. Null when it can, or when the signer hasn't answered yet. */
+    private val _unreadable = MutableStateFlow<Unreadable?>(null)
+    val unreadable: StateFlow<Unreadable?> = _unreadable
+
+    /** Called when edits that had to wait can be published. */
+    var onEditsReady: () -> Unit = {}
 
     init {
         loadFromPrefs()
@@ -58,24 +71,25 @@ class MuteRepository internal constructor(
      * kept and [canPublish] turns false, because publishing would erase what couldn't be read.
      */
     suspend fun loadFromEvent(event: NostrEvent, signer: NostrSigner?) {
-        if (event.kind != Nip51.KIND_MUTE_LIST) return
+        if (event.kind != Nip51.KIND_MUTE_LIST || !attached) return
+        if (event.created_at == lastUpdated) onFetched()
         if (event.created_at <= lastUpdated || event.created_at < unreadAt) return
         val publicMutes = Nip51.parseMuteList(event)
         if (event.content.isBlank()) {
             applyMutes(event.created_at, publicMutes, MuteList())
             return
         }
-        // Anon mode signs with another key, which can't read this account's list.
-        if (signer == null || signer.pubkeyHex != event.pubkey) {
-            markUnread(event.created_at)
-            setMutes(publicMutes, keepCurrent = unpublishedEdits)
-            return
-        }
         // Several relays send the same event. Ask the signer once per session.
         if (event.id == attemptedId) return
-        attemptedId = event.id
         // Set before decrypting, which can take a while with a remote signer.
-        markUnread(event.created_at)
+        markUnread(event, publicMutes)
+        // Anon mode signs with another key, which can't read this account's list.
+        if (signer == null || signer.pubkeyHex != event.pubkey) return
+        attemptedId = event.id
+        if ("?iv=" in event.content) {
+            _unreadable.value = Unreadable.OLD_ENCRYPTION
+            return
+        }
         val account = prefs
         val privateTags = try {
             Nip51.parsePrivateTagsOrNull(signer.nip44Decrypt(event.content, signer.pubkeyHex))
@@ -86,49 +100,82 @@ class MuteRepository internal constructor(
             null
         }
         // The account was switched, or a newer list arrived, while decrypting.
-        if (prefs !== account || event.created_at <= lastUpdated || event.created_at < unreadAt) return
+        if (prefs !== account || !attached || event.created_at <= lastUpdated || event.created_at < unreadAt) return
         if (privateTags == null) {
-            setMutes(publicMutes, keepCurrent = true)
-            _unreadable.value = true
+            _unreadable.value = Unreadable.FAILED
         } else {
             applyMutes(event.created_at, publicMutes, Nip51.parseMuteTags(privateTags))
         }
     }
 
-    private fun markUnread(createdAt: Long) {
-        unreadAt = createdAt
+    /**
+     * Reads a list that arrived before the signer was ready. With [askAgain], also one that the
+     * signer already failed to read.
+     */
+    suspend fun retryUnread(signer: NostrSigner, askAgain: Boolean = false) {
+        val event = unreadEvent ?: return
+        if (askAgain) attemptedId = null
+        loadFromEvent(event, signer)
+    }
+
+    /** The relays have answered. If none sent a list, there is none to protect. */
+    fun onFetched() {
+        if (!attached || synced) return
+        synced = true
+        updateCanPublish()
+    }
+
+    /** Publishes edits that had to wait, if there are any and it's safe. */
+    fun sendWaitingEdits() {
+        if (_canPublish.value && !(pubkeyEdits.isEmpty() && wordEdits.isEmpty())) onEditsReady()
+    }
+
+    private fun updateCanPublish() {
+        _canPublish.value = synced && unreadAt == 0L
+        sendWaitingEdits()
+    }
+
+    /** Until the private part is read, the mutes already here stay and the public ones are added. */
+    @Synchronized
+    private fun markUnread(event: NostrEvent, publicMutes: MuteList) {
+        unreadAt = event.created_at
+        unreadEvent = event
+        _unreadable.value = null
         _canPublish.value = false
-        saveToPrefs()
+        setMutes(blockedSet + publicMutes.pubkeys, wordSet + publicMutes.words)
     }
 
     private fun applyMutes(createdAt: Long, publicMutes: MuteList, privateMutes: MuteList) {
-        publicTags = publicMutes.otherTags
-        privateTags = privateMutes.otherTags
-        lastUpdated = createdAt
-        unreadAt = 0
-        val keepCurrent = unpublishedEdits
-        unpublishedEdits = false
-        setMutes(
-            MuteList(publicMutes.pubkeys + privateMutes.pubkeys, publicMutes.words + privateMutes.words),
-            keepCurrent
-        )
-        _unreadable.value = false
-        // Last, because a publish may be waiting for it.
-        _canPublish.value = true
+        synchronized(this) {
+            publicTags = publicMutes.otherTags
+            privateTags = privateMutes.otherTags
+            lastUpdated = createdAt
+            unreadAt = 0
+            unreadEvent = null
+            synced = true
+            setMutes(publicMutes.pubkeys + privateMutes.pubkeys, publicMutes.words + privateMutes.words)
+        }
+        _unreadable.value = null
+        // Last, because it publishes the edits that were waiting.
+        updateCanPublish()
     }
 
-    private fun setMutes(mutes: MuteList, keepCurrent: Boolean) {
-        blockedSet = HashSet(if (keepCurrent) blockedSet + mutes.pubkeys else mutes.pubkeys)
-        wordSet = HashSet(if (keepCurrent) wordSet + mutes.words else mutes.words)
+    /** Edits that haven't been published are applied on top of [pubkeys] and [words]. */
+    private fun setMutes(pubkeys: Set<String>, words: Set<String>) {
+        blockedSet = HashSet(pubkeyEdits.applyTo(pubkeys))
+        wordSet = HashSet(wordEdits.applyTo(words))
         _blockedPubkeys.value = blockedSet.toSet()
         _mutedWords.value = wordSet.toSet()
         saveToPrefs()
     }
 
     /** Relays send the list back after publishing. It came from here, so it needn't be decrypted. */
+    @Synchronized
     fun markPublished(event: NostrEvent) {
-        if (!_canPublish.value || event.created_at <= lastUpdated) return
-        lastUpdated = event.created_at
+        if (!attached || !_canPublish.value) return
+        lastUpdated = maxOf(lastUpdated, event.created_at)
+        pubkeyEdits.clear()
+        wordEdits.clear()
         saveToPrefs()
     }
 
@@ -138,36 +185,36 @@ class MuteRepository internal constructor(
     /** Public tags the app doesn't use, to republish with the list. */
     fun getPublicTags(): List<List<String>> = publicTags
 
-    private fun noteEdit() {
-        if (!_canPublish.value) unpublishedEdits = true
-    }
-
+    @Synchronized
     fun blockUser(pubkey: String) {
         blockedSet.add(pubkey)
-        noteEdit()
+        if (attached) pubkeyEdits.add(pubkey)
         _blockedPubkeys.value = blockedSet.toSet()
         saveToPrefs()
     }
 
+    @Synchronized
     fun unblockUser(pubkey: String) {
         blockedSet.remove(pubkey)
-        noteEdit()
+        if (attached) pubkeyEdits.remove(pubkey)
         _blockedPubkeys.value = blockedSet.toSet()
         saveToPrefs()
     }
 
     fun isBlocked(pubkey: String): Boolean = blockedSet.contains(pubkey)
 
+    @Synchronized
     fun addMutedWord(word: String) {
         wordSet.add(word.lowercase())
-        noteEdit()
+        if (attached) wordEdits.add(word.lowercase())
         _mutedWords.value = wordSet.toSet()
         saveToPrefs()
     }
 
+    @Synchronized
     fun removeMutedWord(word: String) {
         wordSet.remove(word.lowercase())
-        noteEdit()
+        if (attached) wordEdits.remove(word.lowercase())
         _mutedWords.value = wordSet.toSet()
         saveToPrefs()
     }
@@ -235,9 +282,13 @@ class MuteRepository internal constructor(
         privateTags = emptyList()
         lastUpdated = 0
         unreadAt = 0
+        unreadEvent = null
         attemptedId = null
-        unpublishedEdits = false
-        _unreadable.value = false
+        pubkeyEdits.clear()
+        wordEdits.clear()
+        synced = false
+        attached = false
+        _unreadable.value = null
         _canPublish.value = true
         if (clearPersisted) prefs.edit().clear().apply()
     }
@@ -245,11 +296,15 @@ class MuteRepository internal constructor(
     fun reload(pubkeyHex: String?) {
         clear(clearPersisted = false)
         prefs = openPrefs(prefsName(pubkeyHex))
+        attached = true
+        _canPublish.value = false
         loadFromPrefs()
     }
 
     private fun saveToPrefs() {
+        if (!attached) return
         prefs.edit()
+            .also { pubkeyEdits.save(it); wordEdits.save(it) }
             .putStringSet("blocked_pubkeys", blockedSet.toSet())
             .putStringSet("muted_words", wordSet.toSet())
             .putStringSet("muted_threads", threadSet.toSet())
@@ -257,7 +312,6 @@ class MuteRepository internal constructor(
             .putString("mute_private_tags", Nip51.buildPrivateContent(privateTags))
             .putLong("mute_updated", lastUpdated)
             .putLong("mute_unread", unreadAt)
-            .putBoolean("mute_unpublished", unpublishedEdits)
             .apply()
     }
 
@@ -268,8 +322,8 @@ class MuteRepository internal constructor(
         publicTags = Nip51.parsePrivateTagsGeneric(prefs.getString("mute_public_tags", null).orEmpty())
         privateTags = Nip51.parsePrivateTagsGeneric(prefs.getString("mute_private_tags", null).orEmpty())
         unreadAt = prefs.getLong("mute_unread", 0)
-        unpublishedEdits = prefs.getBoolean("mute_unpublished", false)
-        _canPublish.value = unreadAt == 0L
+        pubkeyEdits.load(prefs)
+        wordEdits.load(prefs)
         val pubkeys = prefs.getStringSet("blocked_pubkeys", null)
         if (pubkeys != null) {
             blockedSet = HashSet(pubkeys)

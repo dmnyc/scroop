@@ -31,7 +31,6 @@ import com.scroop.app.repo.InterfacePreferences
 import com.scroop.app.repo.PowPreferences
 import com.scroop.app.repo.ZapSender
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -215,17 +214,12 @@ class SocialActionManager(
         publishMuteList()
     }
 
-    private var waitingMutePublish: Job? = null
-
     private fun publishMuteList() {
         val s = getSigner() ?: return
-        // One waiting publish is enough: it sends every change made until then.
-        if (waitingMutePublish?.isActive == true) return
-        val publish = scope.launch(start = CoroutineStart.LAZY) {
-            // Publishing over a list that couldn't be read would erase its private mutes.
-            muteRepo.canPublish.first { it }
-            waitingMutePublish = null
-            if (getSigner()?.pubkeyHex != s.pubkeyHex) return@launch
+        // Publishing over a list that couldn't be read would erase its private mutes. The change is
+        // kept, and published once the list has been read.
+        if (!muteRepo.canPublish.value) return
+        scope.launch {
             val publicTags = muteRepo.getPublicTags()
             val privateJson = Nip51.buildMuteListContent(muteRepo.getPrivateMutes())
             val encrypted = s.nip44Encrypt(privateJson, s.pubkeyHex)
@@ -233,8 +227,10 @@ class SocialActionManager(
             muteRepo.markPublished(event)
             relayPool.sendToWriteRelays(ClientMessage.event(event))
         }
-        waitingMutePublish = publish
-        publish.start()
+    }
+
+    init {
+        muteRepo.onEditsReady = ::publishMuteList
     }
 
     /**

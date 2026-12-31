@@ -451,7 +451,11 @@ class EventRouter(
             if (event.kind == Nip51.KIND_MUTE_LIST) {
                 val myPubkey = getUserPubkey()
                 val s = getSigner()
-                if (myPubkey != null && event.pubkey == myPubkey) muteRepo.loadFromEvent(event, s)
+                if (myPubkey != null && event.pubkey == myPubkey) {
+                    muteRepo.loadFromEvent(event, s)
+                    // The signer may have become ready while the list was being stored.
+                    if (s == null) getSigner()?.let { muteRepo.retryUnread(it) }
+                }
             }
             if (event.kind == Nip51.KIND_BOOKMARK_LIST) {
                 val myPubkey = getUserPubkey()
