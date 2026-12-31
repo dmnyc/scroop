@@ -115,6 +115,8 @@ dependencies {
     testImplementation(libs.kotlinx.serialization.json)
     testImplementation("junit:junit:4.13.2")
     testImplementation(libs.okhttp.mockwebserver)
+    // Real keys and signatures in JVM tests; the Android build of it only loads on a phone.
+    testImplementation(libs.secp256k1.kmp.jni.jvm)
 
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

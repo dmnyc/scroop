@@ -38,6 +38,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -65,7 +66,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.scroop.app.R
-import com.scroop.app.nostr.Bolt11
 import com.scroop.app.nostr.NofferData
 import com.scroop.app.nostr.NofferException
 import com.scroop.app.nostr.NofferPricing
@@ -78,10 +78,15 @@ import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.KeyRepository
 import com.scroop.app.repo.NofferClient
 import com.scroop.app.repo.SigningMode
-import com.scroop.app.repo.ZapSender
+import com.scroop.app.repo.OfferInvoice
+import com.scroop.app.repo.OfferStep
+import com.scroop.app.repo.formatMsatsAsSats
+import com.scroop.app.repo.payOffer
+import com.scroop.app.repo.payOfferInvoice
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.ui.util.AmountFormatter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -236,10 +241,12 @@ fun NofferPaySheet(
     var inFlight by remember { mutableStateOf(false) }
     var didPay by remember { mutableStateOf(false) }
     var showExternal by remember { mutableStateOf(false) }
+    // An invoice for another amount than the offer showed, waiting for the user's answer.
+    var asking by remember(noffer.raw) { mutableStateOf<OfferInvoice?>(null) }
 
     val recipientName = recipientProfile?.displayString ?: shortNpub(noffer.pubkey)
     val amountSats = amountText.filter { it.isDigit() }.toLongOrNull()?.takeIf { it > 0 }
-    val canPay = onPayInvoice != null && !inFlight && (!needsAmountField || amountSats != null)
+    val canPay = onPayInvoice != null && asking == null && !inFlight && (!needsAmountField || amountSats != null)
 
     fun pay() {
         val payInvoice = onPayInvoice ?: return
@@ -268,20 +275,16 @@ fun NofferPaySheet(
                     status = "Sign in to pay an offer."
                     return@launch
                 }
-                val bolt11 = NofferClient.requestInvoice(
-                    noffer = noffer,
-                    signer = signer,
-                    amountSats = if (needsAmountField) amountSats else null
+                val typedSats = if (needsAmountField) amountSats ?: return@launch else null
+                val step = payOffer(
+                    offer = noffer,
+                    typedSats = typedSats,
+                    requestInvoice = { NofferClient.requestInvoice(noffer, signer, typedSats) },
+                    payInvoice = payInvoice
                 )
-                // Map the payment hash to the offer's service pubkey so the
-                // wallet transaction history resolves the payee, same as zaps.
-                Bolt11.decode(bolt11)?.paymentHash?.let {
-                    ZapSender.persistRecipient(it, noffer.pubkey)
-                }
-                if (payInvoice(bolt11)) {
-                    didPay = true
-                } else {
-                    status = "Payment failed."
+                when (step) {
+                    is OfferStep.Ask -> asking = step.invoice
+                    is OfferStep.Paid -> if (step.success) didPay = true else status = "Payment failed."
                 }
             } catch (err: NofferException) {
                 status = if (err.code == 5 && err.rangeMin != null && err.rangeMax != null) {
@@ -291,6 +294,23 @@ fun NofferPaySheet(
                 }
             } catch (err: Exception) {
                 status = err.message ?: "The offer request failed."
+            } finally {
+                inFlight = false
+            }
+        }
+    }
+
+    fun payAsked(invoice: OfferInvoice) {
+        val payInvoice = onPayInvoice ?: return
+        asking = null
+        inFlight = true
+        status = null
+        scope.launch {
+            try {
+                if (payOfferInvoice(noffer, invoice, payInvoice)) didPay = true
+                else status = "Payment failed."
+            } catch (err: Exception) {
+                status = err.message ?: "Payment failed."
             } finally {
                 inFlight = false
             }
@@ -419,23 +439,33 @@ fun NofferPaySheet(
 
                 Spacer(Modifier.height(16.dp))
 
-                Button(
-                    onClick = { pay() },
-                    enabled = canPay,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = zapColor,
-                        contentColor = Color.White
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (inFlight) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp,
-                            color = Color.White
-                        )
-                    } else {
-                        Text(if (onPayInvoice == null) "Connect a wallet to pay" else "Pay")
+                val question = asking
+                if (question != null) {
+                    OfferAmountQuestion(
+                        shownPrice = noffer.price?.takeIf { it > 0 }?.let { priceLabel(it, noffer.currency) },
+                        msats = question.msats,
+                        onCancel = { asking = null },
+                        onPay = { payAsked(question) }
+                    )
+                } else {
+                    Button(
+                        onClick = { pay() },
+                        enabled = canPay,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = zapColor,
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (inFlight) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                        } else {
+                            Text(if (onPayInvoice == null) "Connect a wallet to pay" else "Pay")
+                        }
                     }
                 }
 
@@ -493,5 +523,47 @@ fun NofferPaySheet(
                 }
             }
         }
+    }
+}
+
+/** How long "Pay" waits before it can be tapped: a tap meant for the button before it may be on its way. */
+private const val AGREE_WAIT_MS = 1000L
+
+/** Asked once, when the invoice is for another amount than the offer showed. */
+@Composable
+private fun OfferAmountQuestion(
+    shownPrice: String?,
+    msats: Long,
+    onCancel: () -> Unit,
+    onPay: () -> Unit
+) {
+    val sats = formatMsatsAsSats(msats)
+    var ready by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(AGREE_WAIT_MS)
+        ready = true
+    }
+
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+        Text("Pay $sats sats?", style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            if (shownPrice == null) "The offer didn't show a price. This is what the invoice asks for."
+            else "The offer showed $shownPrice, but the invoice is for $sats sats.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = onPay,
+            enabled = ready,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = WispThemeColors.zapColor,
+                contentColor = Color.White
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Pay $sats sats", maxLines = 1) }
+        OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
     }
 }

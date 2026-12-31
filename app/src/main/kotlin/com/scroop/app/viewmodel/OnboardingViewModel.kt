@@ -7,6 +7,7 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.scroop.app.media.uploadErrorText
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Filter
 import com.scroop.app.nostr.Keys
@@ -29,8 +30,12 @@ import com.scroop.app.repo.KeyRepository
 import com.scroop.app.repo.SparkRepository
 import com.scroop.app.repo.WalletMode
 import com.scroop.app.repo.WalletModeRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -93,6 +98,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     val selectedPubkeys: StateFlow<Set<String>> = _selectedPubkeys
 
     private var suggestionsJob: Job? = null
+    private var discoveryJob: Job? = null
 
     companion object {
         private const val TAG = "OnboardingSuggestions"
@@ -131,6 +137,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     fun updateAbout(value: String) { _about.value = value }
 
     fun uploadImage(contentResolver: ContentResolver, uri: Uri, signer: NostrSigner? = null) {
+        _error.value = null
         viewModelScope.launch {
             try {
                 _uploading.value = "Uploading..."
@@ -142,7 +149,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                 _picture.value = url
                 _uploading.value = null
             } catch (e: Exception) {
-                _error.value = "Upload failed: ${e.message}"
+                _error.value = uploadErrorText(getApplication(), e)
                 _uploading.value = null
             }
         }
@@ -184,7 +191,8 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             scrupleRepo.reload(pubHex)
         }
 
-        viewModelScope.launch {
+        discoveryJob?.cancel()
+        discoveryJob = viewModelScope.launch {
             val relays = RelayProber.discoverAndSelect(
                 keypair = keypair,
                 onPhase = { phase -> _phase.value = phase },
@@ -219,6 +227,16 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * Stop the work [startDiscovery] began. It ends by opening the new account's wallets,
+     * which must not happen once another account is active.
+     */
+    suspend fun stopDiscovery() {
+        discoveryJob?.cancelAndJoin()
+        discoveryJob = null
+        _probingUrl.value = null
+    }
+
+    /**
      * Finish profile step: save relays, init relay pool, set up wallet, publish kind 0.
      * Returns true if successful.
      */
@@ -236,6 +254,9 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
         return try {
             _publishing.value = true
 
+            // From here on the account exists outside this phone (a lightning address, a relay
+            // list, a profile), so Back must no longer remove its key.
+            keyRepo.keepSignUpKey()
             keyRepo.saveRelays(relays)
             relayPool.updateRelays(relays)
 
@@ -260,8 +281,13 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                                 }
                             }
                         }
+                        // The wallet calls above return failures instead of throwing, so check
+                        // here: after Back, walletModeRepo belongs to another account.
+                        currentCoroutineContext().ensureActive()
                         walletModeRepo?.setMode(WalletMode.SPARK)
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Wallet setup failed: ${e.message}")
                 }
@@ -275,6 +301,7 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
             if (scrupleRepo != null) {
                 try {
                     scrupleRepo.openOrCreate()
+                    currentCoroutineContext().ensureActive()
                     scruplePk = scrupleRepo.sqisignPubkeyHex
                     if (scruplePk != null) {
                         walletModeRepo?.setMode(WalletMode.SCRUPLE)
@@ -284,6 +311,8 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
                             scrupleMints = scrupleRepo.advertisedMints
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Scruple wallet setup failed: ${e.message}")
                 }
@@ -364,6 +393,9 @@ class OnboardingViewModel(app: Application) : AndroidViewModel(app) {
 
             _publishing.value = false
             true
+        } catch (e: CancellationException) {
+            _publishing.value = false
+            throw e
         } catch (e: Exception) {
             _error.value = "Failed: ${e.message}"
             _publishing.value = false
