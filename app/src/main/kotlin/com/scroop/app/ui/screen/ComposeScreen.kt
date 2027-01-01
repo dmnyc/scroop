@@ -52,6 +52,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
@@ -132,6 +133,7 @@ import com.scroop.app.ui.component.AltChip
 import com.scroop.app.ui.component.AltTextEditorDialog
 import com.scroop.app.ui.component.AttachLinkOffer
 import com.scroop.app.ui.component.AttachmentStrip
+import com.scroop.app.ui.component.CleanLinksOffer
 import com.scroop.app.ui.component.ComposerMedia
 import com.scroop.app.ui.component.EmojiShortcodePopup
 import com.scroop.app.ui.component.EmojiVisualTransformation
@@ -153,6 +155,7 @@ import com.scroop.app.ui.component.detectEmojiAutocomplete
 import com.scroop.app.ui.component.imetaTags
 import com.scroop.app.ui.component.insertEmojiShortcode
 import com.scroop.app.ui.component.parseImetaTags
+import com.scroop.app.ui.component.trackedLinks
 import com.scroop.app.ui.theme.WispThemeColors
 import com.scroop.app.viewmodel.ComposeViewModel
 import com.scroop.app.viewmodel.PowManager
@@ -704,6 +707,20 @@ fun ComposeScreen(
                     // Kept above the icon row so the keyboard can't push them out of view.
                     if (enabled && remember(content.text) { attachableUrls(content.text).isNotEmpty() }) {
                         AttachLinkOffer(onAttach = { viewModel.attachPastedUrl() })
+                    }
+
+                    val tracked = remember(content.text) { trackedLinks(content.text).map { it.url } }
+                    val trackedUrls = remember(tracked) { tracked.toSet() }
+                    // Asked once for each link. One that is taken out and pasted again is asked about again.
+                    var keptTrackedUrls by rememberSaveable { mutableStateOf(emptyList<String>()) }
+                    LaunchedEffect(trackedUrls) { keptTrackedUrls = keptTrackedUrls.filter { it in trackedUrls } }
+                    val offeredUrls = trackedUrls - keptTrackedUrls.toSet()
+                    if (enabled && offeredUrls.isNotEmpty()) {
+                        CleanLinksOffer(
+                            count = tracked.count { it in offeredUrls },
+                            onClean = { viewModel.cleanTrackedLinks(offeredUrls) },
+                            onDismiss = { keptTrackedUrls = trackedUrls.toList() }
+                        )
                     }
 
                     if (lookingUpQuote) {
