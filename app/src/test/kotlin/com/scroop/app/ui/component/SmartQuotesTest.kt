@@ -56,9 +56,17 @@ class SmartQuotesTest {
         "a 9\" pan" to "a 9\" pan",
         "5'10\" tall" to "5'10\" tall",
         "\"in 1999\"" to "“in 1999”",
+        // Empty and nested quotes
+        "\"\"" to "“”",
+        "''" to "‘’",
+        "\"'hi'\"" to "“‘hi’”",
+        "'\"hi\"'" to "‘“hi”’",
         // Links and code
         "https://a.com/?q='x' it's" to "https://a.com/?q='x' it’s",
         "\"https://a.com\"" to "“https://a.com”",
+        "(\"https://a.com\")" to "(“https://a.com”)",
+        "*\"https://a.com\"*" to "*“https://a.com”*",
+        "(\"https://a.com/?q='x'\")" to "(“https://a.com/?q='x'”)",
         "`say \"hi\"` \"hi\"" to "`say \"hi\"` “hi”",
         "```\nit's\n```\nit's" to "```\nit's\n```\nit’s",
     )
@@ -89,6 +97,41 @@ class SmartQuotesTest {
         val state = TextFieldState("I dont")
         state.input { replace(2, 6, "don't ") }
         assertEquals("I don’t ", state.text.toString())
+    }
+
+    @Test
+    fun `swiped and predicted contractions with a leading space curl`() {
+        for ((word, expected) in listOf(
+            " don't" to " don’t",
+            " I'm" to " I’m",
+            " can't" to " can’t",
+            " it's" to " it’s",
+            " you're" to " you’re",
+            " don't " to " don’t ",
+        )) {
+            val state = TextFieldState("Hello")
+            state.input { append(word) }
+            assertEquals("Hello$expected", state.text.toString())
+        }
+        val pasted = TextFieldState("Hello")
+        pasted.input { append(" don't can't") }
+        assertEquals("Hello don't can't", pasted.text.toString())
+    }
+
+    @Test
+    fun `autocorrects that keep trailing letters curl`() {
+        for ((before, after, expected) in listOf(
+            Triple("im", "I'm", "I’m"),
+            Triple("ive", "I've", "I’ve"),
+            Triple("ill", "I'll", "I’ll"),
+            Triple("dont", "Don't", "Don’t"),
+            Triple("cant", "Can't", "Can’t"),
+            Triple("dnot", "don't", "don’t"),
+        )) {
+            val state = TextFieldState(before)
+            state.input { replace(0, length, after) }
+            assertEquals(expected, state.text.toString())
+        }
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.scroop.app.repo
 import com.scroop.app.db.EventPersistence
 import com.scroop.app.nostr.ProfileData
 import com.scroop.app.relay.RelayPool
+import com.scroop.app.ui.component.straightenQuotes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,14 +33,15 @@ class MentionSearchRepository(
             return
         }
 
-        val lowerQuery = query.lowercase()
+        val normalizedQuery = straightenQuotes(query)
+        val lowerQuery = normalizedQuery.lowercase()
         val followPubkeys = contactRepo.getFollowList().map { it.pubkey }.toSet()
 
         // First: search contacts only via ProfileRepository
         val contactResults = followPubkeys.mapNotNull { pubkey ->
             val profile = profileRepo.get(pubkey) ?: return@mapNotNull null
-            val nameMatch = profile.name?.lowercase()?.contains(lowerQuery) == true
-            val displayMatch = profile.displayName?.lowercase()?.contains(lowerQuery) == true
+            val nameMatch = profile.name?.let { straightenQuotes(it).lowercase().contains(lowerQuery) } == true
+            val displayMatch = profile.displayName?.let { straightenQuotes(it).lowercase().contains(lowerQuery) } == true
             if (!nameMatch && !displayMatch) return@mapNotNull null
             MentionCandidate(profile, isContact = true)
         }.take(5)
@@ -58,12 +60,18 @@ class MentionSearchRepository(
 
         val seenPubkeys = contactResults.map { it.profile.pubkey }.toMutableSet()
         val remaining = 5 - contactResults.size
-        val events = persistence.searchProfiles(query, limit = 500)
+        val curlyQuery = normalizedQuery.replace('\'', '\u2019')
+        val events = if (curlyQuery != normalizedQuery) {
+            persistence.searchProfiles(normalizedQuery, limit = 500) +
+                persistence.searchProfiles(curlyQuery, limit = 500)
+        } else {
+            persistence.searchProfiles(normalizedQuery, limit = 500)
+        }
         val dbResults = events.mapNotNull { event ->
             if (!seenPubkeys.add(event.pubkey)) return@mapNotNull null
             val profile = ProfileData.fromEvent(event) ?: return@mapNotNull null
-            val nameMatch = profile.name?.lowercase()?.contains(lowerQuery) == true
-            val displayMatch = profile.displayName?.lowercase()?.contains(lowerQuery) == true
+            val nameMatch = profile.name?.let { straightenQuotes(it).lowercase().contains(lowerQuery) } == true
+            val displayMatch = profile.displayName?.let { straightenQuotes(it).lowercase().contains(lowerQuery) } == true
             if (!nameMatch && !displayMatch) return@mapNotNull null
             MentionCandidate(profile, isContact = false)
         }.take(remaining)

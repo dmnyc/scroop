@@ -15,7 +15,7 @@ private val CURLY_QUOTE_LANGUAGES = setOf("en", "es", "hi", "id", "in", "it", "k
 private val ELISIONS = setOf("bout", "cause", "em", "n", "round", "til", "tis", "twas")
 
 private val EMPHASIS = setOf('*', '_', '~')
-private const val OPENERS = "([{<-/\u2013\u2014\u201C\u2018"
+private const val OPENERS = "([{<-/\u2013\u2014"
 
 private fun isQuote(c: Char) = c == '"' || c == '\''
 
@@ -31,8 +31,10 @@ internal fun straightenQuotes(text: String): String = String(CharArray(text.leng
 /** Whether [at] is in a link, a Nostr reference or code, where a quote has to stay as typed. */
 private fun isLiteral(text: CharSequence, at: Int): Boolean {
     val token = text.substring(text.lastIndexOfWhitespace(at) + 1, at)
-    val closesQuote = token.startsWith(if (text[at] == '"') '\u201C' else '\u2018')
-    if (!closesQuote && ("://" in token || token.startsWith("www.", true) || token.startsWith("nostr:", true))) return true
+    val otherOpen = if (text[at] == '"') '\u2018' else '\u201C'
+    val stripped = token.trimStart { it in OPENERS || it in EMPHASIS || it == otherOpen }
+    val closesQuote = stripped.startsWith(if (text[at] == '"') '\u201C' else '\u2018')
+    if (!closesQuote && ("://" in stripped || stripped.startsWith("www.", true) || stripped.startsWith("nostr:", true))) return true
     val before = text.substring(0, at)
     if (before.split("```").size % 2 == 0) return true
     return before.substringAfterLast("```").substringAfterLast('\n').count { it == '`' } % 2 == 1
@@ -53,7 +55,8 @@ private fun curly(text: CharSequence, at: Int, quoteMarks: Boolean): Char? {
     var i = at - 1
     while (i >= 0 && text[i] in EMPHASIS) i--
     val before = text.getOrNull(i)
-    val opens = before == null || before.isWhitespace() || before in OPENERS
+    val otherOpen = if (text[at] == '"') '\u2018' else '\u201C'
+    val opens = before == null || before.isWhitespace() || before in OPENERS || before == otherOpen
     // 9" and 5' are measurements, unless there is a quote to close.
     val afterDigit = before?.isDigit() == true
     return if (text[at] == '"') when {
@@ -83,7 +86,9 @@ internal fun smartQuotes(
     removed: CharSequence,
     quoteMarks: Boolean
 ): Map<Int, Char> {
-    if (start >= end || (start until end - 1).any { text[it].isWhitespace() }) return emptyMap()
+    if (start >= end) return emptyMap()
+    val bodyStart = if (text[start] == ' ') start + 1 else start
+    if ((bodyStart until end - 1).any { text[it].isWhitespace() }) return emptyMap()
     val result = StringBuilder(text)
 
     // The keyboard remembers the straight quote it typed, and sends it again with the next letter.
@@ -95,7 +100,7 @@ internal fun smartQuotes(
     for (i in start + kept until end) {
         if (!isQuote(result[i])) continue
         val inWord = result[i] == '\'' && result.getOrNull(i - 1)?.isLetter() == true &&
-            i + 1 < end && result[i + 1].isLetter()
+            result.getOrNull(i + 1)?.isLetter() == true
         if (i == end - 1 && i == start + kept || inWord) curly(result, i, quoteMarks)?.let { result[i] = it }
     }
 
@@ -142,7 +147,8 @@ internal fun smartQuotesInputTransformation(quoteMarks: Boolean) = InputTransfor
 @Composable
 fun rememberWithSmartQuotes(transformation: InputTransformation): InputTransformation {
     val context = LocalContext.current
-    val language = LocalConfiguration.current.locales[0].language
+    val locales = LocalConfiguration.current.locales
+    val language = if (locales.isEmpty) "" else locales[0]?.language ?: ""
     return remember(transformation, language) {
         if (!InterfacePreferences(context).isSmartQuotesEnabled()) return@remember transformation
         val smart = smartQuotesInputTransformation(language in CURLY_QUOTE_LANGUAGES)
