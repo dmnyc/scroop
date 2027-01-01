@@ -24,6 +24,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import kotlin.concurrent.thread
 
 class SplashViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -153,9 +154,11 @@ class SplashViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         fetchJob?.cancel()
-        okHttpClient?.let {
-            it.dispatcher.cancelAll()
-            it.connectionPool.evictAll()
+        // Closing TLS connections writes to the network, which crashes on the main thread.
+        okHttpClient?.let { client ->
+            thread(name = "splash-client-shutdown") {
+                runCatching { HttpClientFactory.safeShutdownClient(client) }
+            }
         }
     }
 }
