@@ -176,7 +176,9 @@ object HttpClientFactory {
         return synchronized(this) {
             nip05Client ?: createHttpClient(
                 connectTimeoutSeconds = 5,
-                readTimeoutSeconds = 10
+                readTimeoutSeconds = 10,
+                // NIP-05 says to ignore redirects. One could lead to a name someone else controls.
+                followRedirects = false
             ).also { nip05Client = it }
         }
     }

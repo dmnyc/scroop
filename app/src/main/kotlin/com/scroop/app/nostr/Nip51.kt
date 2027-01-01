@@ -8,7 +8,9 @@ import kotlinx.serialization.json.jsonPrimitive
 
 data class MuteList(
     val pubkeys: Set<String> = emptySet(),
-    val words: Set<String> = emptySet()
+    val words: Set<String> = emptySet(),
+    /** Tags the app doesn't use, such as threads and hashtags muted in other apps, kept for republishing. */
+    val otherTags: List<List<String>> = emptyList()
 )
 
 data class FollowSet(
@@ -120,54 +122,20 @@ object Nip51 {
         return tags
     }
 
-    fun parseMuteList(event: NostrEvent): MuteList {
-        val pubkeys = mutableSetOf<String>()
-        val words = mutableSetOf<String>()
-        for (tag in event.tags) {
-            if (tag.size < 2) continue
-            when (tag[0]) {
-                "p" -> pubkeys.add(tag[1])
-                "word" -> words.add(tag[1])
-            }
-        }
-        return MuteList(pubkeys, words)
+    fun parseMuteList(event: NostrEvent): MuteList = parseMuteTags(event.tags)
+
+    fun parseMuteTags(tags: List<List<String>>): MuteList {
+        fun values(name: String) = tags.filter { it.size >= 2 && it[0] == name }.mapTo(LinkedHashSet()) { it[1] }
+        return MuteList(
+            pubkeys = values("p"),
+            words = values("word"),
+            otherTags = tags.filter { it.isNotEmpty() && it[0] != "p" && it[0] != "word" }
+        )
     }
 
-    fun parsePrivateTags(json: String): MuteList {
-        val pubkeys = mutableSetOf<String>()
-        val words = mutableSetOf<String>()
-        try {
-            val arr = kotlinx.serialization.json.Json.parseToJsonElement(json).jsonArray
-            for (element in arr) {
-                val tag = element.jsonArray
-                if (tag.size < 2) continue
-                when (tag[0].jsonPrimitive.content) {
-                    "p" -> pubkeys.add(tag[1].jsonPrimitive.content)
-                    "word" -> words.add(tag[1].jsonPrimitive.content)
-                }
-            }
-        } catch (_: Exception) {}
-        return MuteList(pubkeys, words)
-    }
-
-    fun buildMuteListContent(blockedPubkeys: Set<String>, mutedWords: Set<String>): String {
-        val arr = buildJsonArray {
-            for (pubkey in blockedPubkeys) {
-                add(buildJsonArray { add(JsonPrimitive("p")); add(JsonPrimitive(pubkey)) })
-            }
-            for (word in mutedWords) {
-                add(buildJsonArray { add(JsonPrimitive("word")); add(JsonPrimitive(word)) })
-            }
-        }
-        return arr.toString()
-    }
-
-    fun buildMuteListTags(blockedPubkeys: Set<String>, mutedWords: Set<String>): List<List<String>> {
-        val tags = mutableListOf<List<String>>()
-        for (pubkey in blockedPubkeys) tags.add(listOf("p", pubkey))
-        for (word in mutedWords) tags.add(listOf("word", word))
-        return tags
-    }
+    fun buildMuteListContent(mutes: MuteList): String = buildPrivateContent(
+        mutes.pubkeys.map { listOf("p", it) } + mutes.words.map { listOf("word", it) } + mutes.otherTags
+    )
 
     fun buildPrivateContent(tags: List<List<String>>): String {
         val arr = buildJsonArray {
@@ -178,13 +146,15 @@ object Nip51 {
         return arr.toString()
     }
 
-    fun parsePrivateTagsGeneric(json: String): List<List<String>> {
-        return try {
-            val arr = kotlinx.serialization.json.Json.parseToJsonElement(json).jsonArray
-            arr.map { element ->
-                element.jsonArray.map { it.jsonPrimitive.content }
-            }
-        } catch (_: Exception) { emptyList() }
+    fun parsePrivateTagsGeneric(json: String): List<List<String>> =
+        parsePrivateTagsOrNull(json) ?: emptyList()
+
+    /** Null when [json] isn't a list of tags, so that isn't mistaken for an empty list. */
+    fun parsePrivateTagsOrNull(json: String): List<List<String>>? = try {
+        kotlinx.serialization.json.Json.parseToJsonElement(json).jsonArray
+            .map { tag -> tag.jsonArray.map { it.jsonPrimitive.content } }
+    } catch (_: Exception) {
+        null
     }
 
     fun parseFollowSet(event: NostrEvent, decryptedContent: String? = null): FollowSet? {

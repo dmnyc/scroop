@@ -20,6 +20,7 @@ import com.scroop.app.repo.ContactRepository
 import com.scroop.app.repo.DmRepository
 import com.scroop.app.repo.EventRepository
 import com.scroop.app.repo.MuteRepository
+import com.scroop.app.repo.ListPublisher
 import com.scroop.app.repo.NotificationRepository
 import com.scroop.app.repo.PrivateReactionPublisher
 import com.scroop.app.repo.RelayListRepository
@@ -30,6 +31,7 @@ import com.scroop.app.repo.DeletedEventsRepository
 import com.scroop.app.repo.InterfacePreferences
 import com.scroop.app.repo.PowPreferences
 import com.scroop.app.repo.ZapSender
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -216,12 +218,36 @@ class SocialActionManager(
 
     private fun publishMuteList() {
         val s = getSigner() ?: return
+        val session = muteRepo.session
         scope.launch {
-            val privateJson = Nip51.buildMuteListContent(muteRepo.getBlockedPubkeys(), muteRepo.getMutedWords())
-            val encrypted = s.nip44Encrypt(privateJson, s.pubkeyHex)
-            val event = s.signEvent(kind = Nip51.KIND_MUTE_LIST, content = encrypted, tags = emptyList())
-            relayPool.sendToWriteRelays(ClientMessage.event(event))
+            try {
+                mutePublisher.run(
+                    // Null while a list couldn't be read, which publishing would erase. The change is
+                    // kept, and published once the list has been read.
+                    draft = { muteRepo.draft(session) },
+                    sign = { draft ->
+                        val encrypted = s.nip44Encrypt(Nip51.buildMuteListContent(draft.privateMutes), s.pubkeyHex)
+                        s.signEvent(Nip51.KIND_MUTE_LIST, encrypted, draft.publicTags, draft.createdAt)
+                    },
+                    publish = { draft, event ->
+                        muteRepo.markPublished(event, draft).also { isCurrent ->
+                            if (isCurrent) relayPool.sendToWriteRelays(ClientMessage.event(event))
+                        }
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The signer declined or didn't answer. The change goes out with the next one.
+                android.util.Log.w("SocialActionManager", "Mute list not published: ${e.message}")
+            }
         }
+    }
+
+    private val mutePublisher = ListPublisher<MuteRepository.Draft>()
+
+    init {
+        muteRepo.onEditsReady = ::publishMuteList
     }
 
     /**

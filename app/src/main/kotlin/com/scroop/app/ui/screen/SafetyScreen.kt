@@ -23,6 +23,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -56,6 +57,7 @@ fun SafetyScreen(
     fetchProfile: (String) -> Unit,
     onBack: () -> Unit,
     onChanged: () -> Unit = {},
+    onRetryMuteList: () -> Unit = {},
     safetyPrefs: SafetyPreferences? = null,
     cachedNetwork: StateFlow<ExtendedNetworkCache?>? = null,
     isNetworkReady: () -> Boolean = { false },
@@ -101,6 +103,24 @@ fun SafetyScreen(
                     onClick = { selectedTab = 2 },
                     text = { Text(stringResource(R.string.tab_muted_users)) }
                 )
+            }
+
+            val muteListUnreadable by muteRepo.unreadable.collectAsState()
+            if (muteListUnreadable != null && selectedTab != 0) {
+                val failed = muteListUnreadable == MuteRepository.Unreadable.FAILED
+                Text(
+                    text = stringResource(
+                        if (failed) R.string.safety_mute_list_unreadable else R.string.safety_mute_list_old_encryption
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)
+                )
+                if (failed) {
+                    TextButton(onClick = onRetryMuteList, modifier = Modifier.padding(horizontal = 4.dp)) {
+                        Text(stringResource(R.string.btn_retry))
+                    }
+                }
             }
 
             when (selectedTab) {
