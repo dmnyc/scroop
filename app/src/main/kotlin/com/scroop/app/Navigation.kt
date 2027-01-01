@@ -9,6 +9,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import com.scroop.app.media.MediaNotCleanException
+import com.scroop.app.media.uploadErrorText
+import com.scroop.app.ui.component.UploadProblemDialog
 import com.scroop.app.ui.screen.BroadcastStatusBar
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
@@ -46,6 +49,7 @@ import com.scroop.app.nostr.LocalSigner
 import com.scroop.app.nostr.RemoteSigner
 import com.scroop.app.nostr.SignerIntentBridge
 import com.scroop.app.nostr.SignResult
+import com.scroop.app.repo.SignUpExit
 import com.scroop.app.repo.SigningMode
 import android.content.Context
 import androidx.compose.runtime.rememberCoroutineScope
@@ -133,6 +137,8 @@ import com.scroop.app.viewmodel.PowStatus
 import com.scroop.app.viewmodel.SplashViewModel
 import com.scroop.app.viewmodel.LiveStreamViewModel
 import com.scroop.app.viewmodel.WalletViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -190,7 +196,7 @@ object Routes {
     const val POW_SETTINGS = "pow_settings"
     const val INTERFACE_SETTINGS = "interface_settings"
     const val RELAY_HEALTH = "relay_health"
-    const val ARTICLE = "article/{kind}/{author}/{dTag}"
+    const val ARTICLE = "article/{kind}/{author}?dTag={dTag}"
     const val LIVE_STREAM = "live_stream/{hostPubkey}/{dTag}?relayHint={relayHint}"
 }
 
@@ -210,8 +216,15 @@ fun NostrUriData.toRoute(): String? = when (this) {
     is NostrUriData.NoteRef -> "thread/$eventId"
     is NostrUriData.AddressRef ->
         if ((kind == 30023 || kind == com.scroop.app.nostr.CustomNip.KIND) && author != null)
-            "article/$kind/$author/$dTag" else null
+            articleRoute(kind, author, dTag) else null
 }
+
+/**
+ * The route of an article. Its [dTag] can hold any character or be empty, so it is encoded, and is
+ * not part of the path. Navigation decodes it.
+ */
+internal fun articleRoute(kind: Int, author: String, dTag: String): String =
+    "article/$kind/$author?dTag=" + java.net.URLEncoder.encode(dTag, "UTF-8").replace("+", "%20")
 
 @Composable
 fun WispNavHost(
@@ -335,6 +348,10 @@ fun WispNavHost(
     var quoteTarget by remember { mutableStateOf<NostrEvent?>(null) }
     var scrollToTopTrigger by remember { mutableStateOf(0) }
     var addToListEventId by remember { mutableStateOf<String?>(null) }
+
+    // Why a photo or video wasn't uploaded, where the screen has no place of its own for it.
+    var uploadProblem by rememberSaveable { mutableStateOf<String?>(null) }
+    uploadProblem?.let { UploadProblemDialog(it, onDismiss = { uploadProblem = null }) }
 
     // Multi-account state
     val accounts by authViewModel.accountsFlow.collectAsState()
@@ -1069,7 +1086,8 @@ fun WispNavHost(
                 onSwitchAccount = onSwitchAccount,
                 onAddAccount = onAddAccount,
                 onMoveAccount = { pubkeyHex, offset -> authViewModel.moveAccount(pubkeyHex, offset) },
-                hasEmbeddedWallet = bitcoinWalletMode == com.scroop.app.repo.WalletMode.SPARK,
+                hasEmbeddedWallet = bitcoinWalletMode == com.scroop.app.repo.WalletMode.SPARK ||
+                    walletViewModel.hasPreviousSparkWallet.collectAsState().value,
                 // Mini-wallet widget state (wisp-ios #474). The balance is
                 // null whenever it's unknown so the stripe shows "…" rather
                 // than a bogus "0".
@@ -1091,7 +1109,7 @@ fun WispNavHost(
                             groupListViewModel.reset()
                             walletViewModel.suspendForAccountSwitch()
                             walletViewModel.nwcRepo.clearConnection()
-                            walletViewModel.sparkRepo.clearMnemonic()
+                            walletViewModel.sparkRepo.clearAllMnemonics()
                             walletViewModel.walletModeRepo.setMode(com.scroop.app.repo.WalletMode.NONE)
                         },
                         swapKey = { hasRemaining = authViewModel.logOut() },
@@ -1178,7 +1196,7 @@ fun WispNavHost(
                     navController.navigate("hashtag_set/$encodedName/$encodedTags")
                 },
                 onArticleClick = { kind, author, dTag ->
-                    navController.navigate("article/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}")
+                    navController.navigate(articleRoute(kind, author, dTag))
                 },
                 onGroupRoom = { relayUrl, groupId ->
                     val encoded = android.util.Base64.encodeToString(
@@ -1444,7 +1462,7 @@ fun WispNavHost(
                 signer = activeSigner,
                 translationRepo = feedViewModel.translationRepo,
                 onArticleClick = { kind, articleAuthor, articleDTag ->
-                    navController.navigate("article/$kind/$articleAuthor/${java.net.URLEncoder.encode(articleDTag, "UTF-8")}")
+                    navController.navigate(articleRoute(kind, articleAuthor, articleDTag))
                 },
                 onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                 resolvedEmojis = profileResolvedEmojis,
@@ -1546,6 +1564,7 @@ fun WispNavHost(
                 viewModel = searchViewModel,
                 relayPool = feedViewModel.relayPool,
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                onOpenRoute = { route -> navController.navigate(route) },
                 eventRepo = feedViewModel.eventRepo,
                 muteRepo = feedViewModel.muteRepo,
                 contactRepo = feedViewModel.contactRepo,
@@ -2011,6 +2030,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 groupRoomViewModel.appendToText(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) { }
                         }
                         groupRoomUploadProgress = null
@@ -2050,6 +2071,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 onUrl(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) { }
                         }
                         groupRoomUploadProgress = null
@@ -2175,6 +2198,9 @@ fun WispNavHost(
                         val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "jpg"
                         val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                         callback(url)
+                    } catch (e: MediaNotCleanException) {
+                        uploadProblem = uploadErrorText(context, e)
+                        callback("")
                     } catch (_: Exception) { callback("") }
                 }
             }
@@ -2353,7 +2379,7 @@ fun WispNavHost(
                     navController.popBackStack(Routes.FEED, inclusive = false)
                 },
                 onArticleClick = { kind, author, dTag ->
-                    navController.navigate("article/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}")
+                    navController.navigate(articleRoute(kind, author, dTag))
                 },
                 translationRepo = feedViewModel.translationRepo,
                 resolvedEmojis = threadResolvedEmojis,
@@ -2509,7 +2535,7 @@ fun WispNavHost(
                         navController.popBackStack(Routes.FEED, inclusive = false)
                     },
                     onArticleClick = { kind, author, dTag ->
-                        navController.navigate("article/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}")
+                        navController.navigate(articleRoute(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
@@ -2675,7 +2701,7 @@ fun WispNavHost(
                         navController.popBackStack(Routes.FEED, inclusive = false)
                     },
                     onArticleClick = { kind, author, dTag ->
-                        navController.navigate("article/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}")
+                        navController.navigate(articleRoute(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
@@ -2734,14 +2760,12 @@ fun WispNavHost(
             arguments = listOf(
                 navArgument("kind") { type = NavType.IntType },
                 navArgument("author") { type = NavType.StringType },
-                navArgument("dTag") { type = NavType.StringType }
+                navArgument("dTag") { type = NavType.StringType; defaultValue = "" }
             )
         ) { backStackEntry ->
             val kind = backStackEntry.arguments?.getInt("kind") ?: return@composable
             val author = backStackEntry.arguments?.getString("author") ?: return@composable
-            val dTag = java.net.URLDecoder.decode(
-                backStackEntry.arguments?.getString("dTag") ?: return@composable, "UTF-8"
-            )
+            val dTag = backStackEntry.arguments?.getString("dTag").orEmpty()
             val articleViewModel: ArticleViewModel = viewModel()
             LaunchedEffect(kind, author, dTag) {
                 articleViewModel.loadArticle(kind, author, dTag, feedViewModel.eventRepo)
@@ -2850,7 +2874,7 @@ fun WispNavHost(
                         navController.navigate("hashtag/${java.net.URLEncoder.encode(tag, "UTF-8")}")
                     },
                     onArticleClick = { k, a, d ->
-                        navController.navigate("article/$k/$a/${java.net.URLEncoder.encode(d, "UTF-8")}")
+                        navController.navigate(articleRoute(k, a, d))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
@@ -3104,6 +3128,7 @@ fun WispNavHost(
                 fetchProfile = { feedViewModel.forceProfileFetch(it) },
                 onBack = { navController.popBackStack() },
                 onChanged = { feedViewModel.updateMutedWords() },
+                onRetryMuteList = { feedViewModel.retryMuteList() },
                 safetyPrefs = feedViewModel.safetyPrefs,
                 cachedNetwork = feedViewModel.extendedNetworkRepo.cachedNetwork,
                 isNetworkReady = { feedViewModel.extendedNetworkRepo.isNetworkReady() },
@@ -3170,6 +3195,9 @@ fun WispNavHost(
                             val ext = mimeType.substringAfter("/", "png")
                             val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, feedViewModel.signer)
                             onResult(url)
+                        } catch (e: MediaNotCleanException) {
+                            uploadProblem = uploadErrorText(context, e)
+                            onResult("")
                         } catch (e: Exception) {
                             android.util.Log.e("CustomEmoji", "Upload failed: ${e.message}")
                             onResult("")
@@ -3429,9 +3457,43 @@ fun WispNavHost(
         }
 
         composable(Routes.ONBOARDING_PROFILE) {
+            var finishJob by remember { mutableStateOf<Job?>(null) }
+            // beginAccountSwitch ignores a second Back while the first is still leaving.
             val onBack: () -> Unit = {
-                authViewModel.keyRepo.clearKeypair()
-                navController.popBackStack()
+                var exit = SignUpExit.KEPT
+                feedViewModel.beginAccountSwitch(
+                    beforeKeySwap = {
+                        finishJob?.cancelAndJoin()
+                        onboardingViewModel.stopDiscovery()
+                        groupListViewModel.reset()
+                        forumViewModel.reset()
+                        walletViewModel.suspendForAccountSwitch()
+                    },
+                    swapKey = { exit = authViewModel.leaveSignUp() }
+                ) {
+                    groupListInitKey++
+                    if (exit == SignUpExit.OTHER_ACCOUNT) {
+                        authViewModel.isAddingAccount = false
+                        authViewModel.previousAccountPubkey = null
+                        relayViewModel.reload()
+                        blossomServersViewModel.reload()
+                        composeViewModel.reloadBlossomRepo()
+                        walletViewModel.refreshState()
+                        // initRelays() is called by the LOADING composable's LaunchedEffect
+                        navController.navigate(Routes.LOADING) {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    } else {
+                        // If the key was kept, offer sign-in over it. Cancel there returns to it.
+                        val kept = exit == SignUpExit.KEPT
+                        authViewModel.isAddingAccount = kept
+                        authViewModel.previousAccountPubkey =
+                            if (kept) authViewModel.keyRepo.getPubkeyHex() else null
+                        navController.navigate(Routes.SPLASH) {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    }
+                }
             }
             val scope = rememberCoroutineScope()
             BackHandler(onBack = onBack)
@@ -3441,7 +3503,7 @@ fun WispNavHost(
             OnboardingScreen(
                 viewModel = onboardingViewModel,
                 onContinue = {
-                    scope.launch {
+                    finishJob = scope.launch {
                         if (onboardingViewModel.finishProfile(
                                 feedViewModel.relayPool,
                                 sparkRepo = feedViewModel.sparkRepo,
@@ -3797,6 +3859,8 @@ fun WispNavHost(
                                 val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType) ?: "bin"
                                 val url = feedViewModel.blossomRepo.uploadMedia(bytes, mimeType, ext, activeSigner)
                                 onUrl(url)
+                            } catch (e: MediaNotCleanException) {
+                                uploadProblem = uploadErrorText(context, e)
                             } catch (_: Exception) {}
                         }
                     }

@@ -849,6 +849,11 @@ class StartupCoordinator(
         scope.launch {
             delay(3_000)
             subManager.closeSubscription("self-data")
+            // One relay without a list proves little, so wait for most of them to say so.
+            if (eoseCount * 2 > selfDataRelays.size) {
+                muteRepo.onFetched()
+                bookmarkRepo.onFetched()
+            }
         }
 
         // Update account registry with display info for the drawer account picker

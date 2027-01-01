@@ -10,6 +10,8 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
+import com.scroop.app.media.MediaNotCleanException
+import com.scroop.app.media.uploadErrorText
 import com.scroop.app.nostr.ClientMessage
 import com.scroop.app.nostr.Keys
 import com.scroop.app.nostr.Nip10
@@ -27,6 +29,7 @@ import com.scroop.app.nostr.NostrUriData
 import com.scroop.app.nostr.toHex
 import com.scroop.app.relay.OutboxRouter
 import com.scroop.app.relay.RelayPool
+import com.scroop.app.repo.Gif
 import com.scroop.app.repo.BlossomRepository
 import com.scroop.app.repo.ContactRepository
 import com.scroop.app.repo.DmRepository
@@ -50,6 +53,7 @@ import com.scroop.app.ui.component.noteReferenceRange
 import com.scroop.app.ui.component.parseDraftMedia
 import com.scroop.app.ui.component.pastedNoteReference
 import com.scroop.app.ui.component.removalRange
+import com.scroop.app.ui.component.trackedLinks
 import com.scroop.app.ui.component.sanitizeAltText
 import com.scroop.app.ui.component.straightenQuotes
 import com.scroop.app.ui.component.toImetaEntry
@@ -352,6 +356,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
     }
 
     fun uploadMedia(uris: List<Uri>, contentResolver: ContentResolver, signer: NostrSigner? = null) {
+        _error.value = null
         viewModelScope.launch {
             val total = uris.size
             for ((index, uri) in uris.withIndex()) {
@@ -391,8 +396,11 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     val url = blossomRepo.uploadMedia(bytes, mime, ext, signer)
                     val item = ComposerMedia(url, probed.mimeType, probed.dim, probed.thumbhash, probed.blurhash)
                     setMedia(_media.value + item)
+                } catch (e: MediaNotCleanException) {
+                    // Keep going: the others can still be uploaded.
+                    _error.value = uploadErrorText(getApplication(), e)
                 } catch (e: Exception) {
-                    _error.value = "Upload failed: ${e.message}"
+                    _error.value = uploadErrorText(getApplication(), e)
                     break
                 }
             }
@@ -411,7 +419,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         setMedia(moveItem(_media.value, from, to))
     }
 
-    /** Pasted media still being read for its `imeta` details, by URL. */
+    /** Pasted media and GIFs still being read for its `imeta` details, by URL. */
     private val mediaLookups = mutableMapOf<String, Job>()
 
     /** Turns the first pasted image or video link still in the text into an attachment. */
@@ -421,14 +429,25 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val url = text.substring(range)
         setMedia(_media.value + ComposerMedia(url))
         removeFromText(range)
+        lookUpMedia(url)
+    }
+
+    /** Attaches a [gif] from the picker. It's already hosted, so nothing is uploaded. */
+    fun attachGif(gif: Gif) {
+        setMedia(_media.value + ComposerMedia(gif))
+        lookUpMedia(gif.url)
+    }
+
+    /** Reads what the `imeta` tag says about [url] from the file itself. */
+    private fun lookUpMedia(url: String) {
         if (mediaLookups[url]?.isActive == true) return
         mediaLookups[url] = viewModelScope.launch {
             val probed = MediaProbe.fetch(url, getApplication<Application>().cacheDir) ?: return@launch
             setMedia(_media.value.map {
-                if (it.url != url || it.mimeType != null) it
+                if (it.url != url || it.thumbhash != null || it.blurhash != null) it
                 else it.copy(
-                    mimeType = probed.mimeType,
-                    dim = probed.dim,
+                    mimeType = probed.mimeType ?: it.mimeType,
+                    dim = probed.dim ?: it.dim,
                     thumbhash = probed.thumbhash,
                     blurhash = probed.blurhash
                 )
@@ -481,7 +500,36 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             else -> range.first
         }
         val text = value.text.removeRange(range)
-        replaceContent(TextFieldValue(text, TextRange(moved(value.selection.start), moved(value.selection.end))))
+        val updated = TextFieldValue(text, TextRange(moved(value.selection.start), moved(value.selection.end)))
+        replaceContent(updated)
+        detectMentionQuery(updated)
+        detectHashtags(text)
+    }
+
+    /** Takes the tracking codes off these [urls] wherever they are in the text. */
+    fun cleanTrackedLinks(urls: Set<String>) {
+        val value = _content.value
+        var text = value.text
+        var selection = value.selection
+        // Last one first, so the earlier ones stay where they are.
+        for (link in trackedLinks(text).filter { it.url in urls }.asReversed()) {
+            val start = link.range.first
+            val end = link.range.last + 1
+            val delta = link.clean.length - link.url.length
+            fun moved(position: Int) = when {
+                position <= start -> position
+                position >= end -> position + delta
+                else -> minOf(position, start + link.clean.length)
+            }
+            shiftMentions(start, end, delta)
+            text = text.replaceRange(start, end, link.clean)
+            selection = TextRange(moved(selection.start), moved(selection.end))
+        }
+        if (text == value.text) return
+        val updated = TextFieldValue(text, selection)
+        replaceContent(updated)
+        // The list of people to mention may be open, and its @ may have moved.
+        detectMentionQuery(updated)
         detectHashtags(text)
     }
 

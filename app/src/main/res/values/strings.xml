@@ -91,8 +91,25 @@
     <string name="compose_publishing">Publishing…</string>
     <string name="compose_uploading">Uploading…</string>
     <string name="compose_attach_link">Attach the pasted link</string>
+    <plurals name="compose_clean_links">
+        <item quantity="one">Remove tracking from the link</item>
+        <item quantity="other">Remove tracking from %1$d links</item>
+    </plurals>
+    <string name="compose_clean_links_dismiss">Keep links as they are</string>
     <string name="compose_quote_looking_up">Looking up the note to quote…</string>
     <string name="compose_quote_not_found">Couldn\'t find that note, so it stays as a link.</string>
+    <string name="cd_add_gif">Add GIF</string>
+    <string name="cd_clear">Clear</string>
+    <string name="gif_picker_title">GIFs</string>
+    <string name="gif_search_placeholder">Search GIFs…</string>
+    <string name="gif_credit">GIFs from</string>
+    <string name="gif_credit_link">nostr.build</string>
+    <string name="gif_fallback_label">GIF</string>
+    <string name="gif_hint">Search or pick a topic.</string>
+    <string name="gif_no_results_for">No GIFs found for “%1$s”.</string>
+    <string name="gif_error_unavailable">GIF search isn\'t available right now.</string>
+    <string name="gif_error_rate_limited">Too many searches. Try again in a minute.</string>
+    <string name="gif_error_connection">Couldn\'t load GIFs. Check your connection and try again.</string>
     <string name="compose_mining">Mining in progress…</string>
     <string name="compose_scheduling">Scheduling…</string>
     <string name="compose_schedule_post">Schedule Post</string>
@@ -108,6 +125,10 @@
     <string name="btn_remove">Remove</string>
     <string name="btn_close">Close</string>
     <string name="btn_ok">OK</string>
+    <string name="upload_failed">Upload failed: %s</string>
+    <string name="upload_photo_not_clean">Location data couldn\'t be removed from this photo, so it wasn\'t uploaded. Try another photo, or a screenshot of this one.</string>
+    <string name="upload_video_not_clean">Location data couldn\'t be removed from this video, so it wasn\'t uploaded. Try another video.</string>
+    <string name="upload_video_format">Videos can be MP4 or MOV. Try another one.</string>
     <string name="btn_retry">Retry</string>
     <string name="btn_go_to_social_graph">Go to Social Graph</string>
     <string name="btn_go_to_wallet">Go to Wallet</string>
@@ -639,7 +660,7 @@
     <string name="error_relay_broadcast">Relay list broadcast</string>
     <string name="error_broadcast_failed">Failed to broadcast</string>
     <string name="error_no_results_found">No results found</string>
-    <string name="error_search_hint">Search for users and notes on relays</string>
+    <string name="error_search_hint">Search people and notes, or paste an npub, nevent, naddr, note ID or NIP-05 address</string>
     <string name="error_no_notifications">No notifications yet</string>
     <string name="error_no_messages">No messages yet</string>
     <string name="error_send_message_hint">Send a message from someone\'s profile</string>
@@ -696,6 +717,8 @@
     <string name="qr_hex">Hex</string>
 
     <!-- Safety -->
+    <string name="safety_mute_list_unreadable">Your signer couldn\'t read the private part of your mute list. Changes stay on this device so they don\'t erase it.</string>
+    <string name="safety_mute_list_old_encryption">The private part of your mute list uses an older encryption that Scroop can\'t read. Changes stay on this device so they don\'t erase it. To fix this, save the list again in an app that uses the newer encryption (NIP-44).</string>
     <string name="safety_hide_until_restart">Hide until app restart</string>
     <string name="safety_hide_forever">Hide forever</string>
 
@@ -812,6 +835,9 @@
     <string name="wallet_restore_seed_subtitle">12 words from a Spark-based wallet</string>
     <string name="wallet_restore_relays_title">Restore from relays</string>
     <string name="wallet_restore_relays_subtitle">Encrypted backup from another device</string>
+    <string name="wallet_previous_title">Use your previous wallet</string>
+    <string name="wallet_previous_subtitle">Its recovery phrase is still on this phone</string>
+    <string name="wallet_phrase_not_saved">This wallet couldn\'t be saved on your phone. Nothing was changed. Please try again.</string>
     <string name="wallet_close">Close</string>
     <string name="wallet_nwc_connection_string">NWC Connection String</string>
     <string name="wallet_connect">Connect</string>
@@ -1019,4 +1045,14 @@
     <string name="scruple_token_change_emoji">Change emoji</string>
     <string name="scruple_token_share_nostr">Post on Nostr</string>
     <string name="scruple_token_share_app">Share to another app</string>
+
+    <!-- Pasted identifiers in search -->
+    <string name="search_direct_looking_up">Looking it up…</string>
+    <string name="search_direct_note_not_found">Couldn\'t find this note on your relays</string>
+    <string name="search_direct_profile_not_found">No profile found for this key</string>
+    <string name="search_direct_nip05_not_found">Couldn\'t resolve %1$s</string>
+    <string name="search_direct_hex_not_found">Couldn\'t find a note or profile with this ID</string>
+    <string name="search_direct_unsupported">Scroop can\'t open this kind of event yet</string>
+    <string name="search_direct_open_profile">Open profile</string>
+    <string name="search_direct_open_note">Open note</string>
 </resources>
