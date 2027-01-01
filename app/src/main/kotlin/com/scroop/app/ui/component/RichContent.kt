@@ -128,12 +128,23 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PlayArrow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
 
 // Tag used by Compose's InlineTextContent system to identify inline content placeholders
 private const val INLINE_CONTENT_TAG = "androidx.compose.foundation.text.inlineContent"
@@ -3438,96 +3449,93 @@ private const val OG_RETRY_DELAY_MS = 5 * 60 * 1000L
 private val httpClient
     get() = com.scroop.app.relay.HttpClientFactory.getShortTimeoutClient()
 
-private val ogTagRegex = Regex(
-    """<meta[^>]+property\s*=\s*["']og:(\w+)["'][^>]+content\s*=\s*["']([^"']*)["'][^>]*/?>|<meta[^>]+content\s*=\s*["']([^"']*)["'][^>]+property\s*=\s*["']og:(\w+)["'][^>]*/?>""",
-    RegexOption.IGNORE_CASE
-)
-
-private val titleTagRegex = Regex("""<title[^>]*>([^<]+)</title>""", RegexOption.IGNORE_CASE)
-
 private val youtubeRegex = Regex(
-    """(?:https?://)?(?:www\.)?(?:youtube\.com/(?:watch\?.*v=|shorts/|embed/|live/)|youtu\.be/)([a-zA-Z0-9_-]{11})""",
+    """^(?:https?://)?(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?.*v=|shorts/|embed/|live/)|youtu\.be/)([a-zA-Z0-9_-]{11})""",
     RegexOption.IGNORE_CASE
 )
 
-private suspend fun fetchYoutubeOembed(url: String): OgData? = withContext(Dispatchers.IO) {
-    try {
-        val encoded = URLEncoder.encode(url, "UTF-8")
-        val request = Request.Builder()
-            .url("https://www.youtube.com/oembed?url=$encoded&format=json")
-            .build()
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return@withContext null
-            val body = response.body?.string() ?: return@withContext null
-            val json = JSONObject(body)
-            val videoId = youtubeRegex.find(url)?.groupValues?.get(1)
-            OgData(
-                title = json.optString("title").ifEmpty { null },
-                description = json.optString("author_name").ifEmpty { null },
-                image = videoId?.let { "https://img.youtube.com/vi/$it/hqdefault.jpg" }
-                    ?: json.optString("thumbnail_url").ifEmpty { null },
-                siteName = "YouTube"
-            )
-        }
-    } catch (_: Exception) {
-        null
+private const val OG_TIMEOUT_SECONDS = 15L
+
+/** Previews load by themselves as posts scroll by, so only a few pages at a time. */
+private val ogSlots = Semaphore(6)
+
+/** One per link being loaded, so posts sharing a link load it once. */
+private val ogLoading = ConcurrentHashMap<String, Mutex>()
+
+/** GETs [url] and reads the answer in OkHttp's own thread. Null if that fails. Canceling stops it. */
+private suspend fun <T : Any> getForPreview(url: String, read: (Response) -> T?): T? {
+    val request = Request.Builder()
+        .url(url)
+        .header("User-Agent", "Mozilla/5.0 (compatible; Scroop/1.0)")
+        .build()
+    val call = httpClient.newCall(request)
+    call.timeout().timeout(OG_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+    return suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resume(null)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val answer = runCatching { response.use { if (it.isSuccessful) read(it) else null } }.getOrNull()
+                if (cont.isActive) cont.resume(answer)
+            }
+        })
     }
 }
 
-private suspend fun fetchOgData(url: String): OgData? = withContext(Dispatchers.IO) {
-    ogCache.get(url)?.let { return@withContext it }
-    val now = android.os.SystemClock.elapsedRealtime()
-    if ((ogRetryAfter.get(url) ?: 0L) > now) return@withContext null
-    // YouTube blocks bot User-Agents; use their oEmbed API instead
-    if (youtubeRegex.containsMatchIn(url)) {
-        val yt = fetchYoutubeOembed(url)
-        if (yt != null) { ogCache.put(url, yt); return@withContext yt }
+private suspend fun fetchYoutubeOembed(videoId: String): OgData? {
+    val video = URLEncoder.encode("https://www.youtube.com/watch?v=$videoId", "UTF-8")
+    return getForPreview("https://www.youtube.com/oembed?url=$video&format=json") { response ->
+        val json = JSONObject(response.body?.string().orEmpty())
+        OgData(
+            title = json.optString("title").ifEmpty { null },
+            description = json.optString("author_name").ifEmpty { null },
+            image = "https://img.youtube.com/vi/$videoId/hqdefault.jpg",
+            siteName = "YouTube"
+        )
     }
+}
+
+private suspend fun fetchPageOgData(url: String): OgData? = getForPreview(url) { response ->
+    val contentType = response.header("Content-Type") ?: ""
+    if (!contentType.contains("text/html", ignoreCase = true)) return@getForPreview null
+    val page = response.body?.source()?.let(::readLinkPreview) ?: return@getForPreview null
+    OgData(
+        title = (page.properties["title"] ?: page.title)?.let { unescapeHtml(it) },
+        description = page.properties["description"]?.let { unescapeHtml(it) },
+        image = page.properties["image"],
+        siteName = page.properties["site_name"]?.let { unescapeHtml(it) }
+    ).takeIf { it.title != null || it.image != null }
+}
+
+private suspend fun fetchOgData(url: String): OgData? = withContext(Dispatchers.IO) {
+    val lock = ogLoading.getOrPut(url) { Mutex() }
     try {
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0 (compatible; Scroop/1.0)")
-            .build()
-        httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return@withContext null
-            val contentType = response.header("Content-Type") ?: ""
-            if (!contentType.contains("text/html", ignoreCase = true)) return@withContext null
-            // Read only the first 32KB — OG tags are in <head>
-            val body = response.body?.source()?.let { source ->
-                source.request(32 * 1024)
-                source.buffer.snapshot().utf8()
-            } ?: return@withContext null
-
-            val ogProps = mutableMapOf<String, String>()
-            for (match in ogTagRegex.findAll(body)) {
-                val prop = (match.groupValues[1].ifEmpty { match.groupValues[4] }).lowercase()
-                val content = match.groupValues[2].ifEmpty { match.groupValues[3] }
-                if (prop.isNotEmpty() && content.isNotEmpty()) {
-                    ogProps.putIfAbsent(prop, content)
+        lock.withLock {
+            // Another post may have loaded it, or failed to, while this one waited.
+            ogCache.get(url)?.let { return@withContext it }
+            if ((ogRetryAfter.get(url) ?: 0L) > android.os.SystemClock.elapsedRealtime()) return@withContext null
+            val ogData = try {
+                ogSlots.withPermit {
+                    // YouTube blocks bot User-Agents; use their oEmbed API instead
+                    youtubeRegex.find(url)?.let { fetchYoutubeOembed(it.groupValues[1]) } ?: fetchPageOgData(url)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null // Not a valid URL.
             }
-
-            val title = ogProps["title"]
-                ?: titleTagRegex.find(body)?.groupValues?.get(1)?.trim()
-            val ogData = OgData(
-                title = title?.let { unescapeHtml(it) },
-                description = ogProps["description"]?.let { unescapeHtml(it) },
-                image = ogProps["image"],
-                siteName = ogProps["site_name"]?.let { unescapeHtml(it) }
-            )
-            if (ogData.title != null || ogData.image != null) {
+            if (ogData != null) {
                 ogCache.put(url, ogData)
-                ogData
-            } else null
+            } else {
+                ogRetryAfter.put(url, android.os.SystemClock.elapsedRealtime() + OG_RETRY_DELAY_MS)
+            }
+            ogData
         }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        null
     } finally {
-        if (isActive && ogCache.get(url) == null) {
-            ogRetryAfter.put(url, android.os.SystemClock.elapsedRealtime() + OG_RETRY_DELAY_MS)
-        }
+        ogLoading.remove(url, lock)
     }
 }
 
