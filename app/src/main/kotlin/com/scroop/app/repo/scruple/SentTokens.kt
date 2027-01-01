@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import money.scruple.ecash.TokenInfo
+import money.scruple.ecash.WalletNote
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -38,14 +39,60 @@ internal fun TokenInfo.sentNotes(): List<SentNote> =
 private fun isNullifier(value: String) = value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
 
 /**
- * What to make of a sent token that has been spent, or null if that isn't known yet. While this
- * wallet is taking it back, the one who spent it may be us.
+ * What to make of a sent token that has been spent, or null if this wallet still has a pending
+ * receive for it and has to ask the mint (or wait for recovery) to find out who spent it.
+ *
+ * Never infers [SentTokenState.TAKEN_BACK]: the SDK drops `pendingReceives` both when our swap
+ * landed and when conflict reconciliation confirms someone else claimed the token.
  */
-internal fun spentTokenState(takingBack: Boolean, swapPending: Boolean): SentTokenState? = when {
-    !takingBack -> SentTokenState.CLAIMED
-    // The SDK forgets a swap once the money is in the wallet.
-    !swapPending -> SentTokenState.TAKEN_BACK
-    else -> null
+internal fun spentTokenState(swapPending: Boolean): SentTokenState? =
+    if (swapPending) null else SentTokenState.CLAIMED
+
+/** A pending receive of one of our own sent tokens that disappeared during `recoverPending()`. */
+internal data class ResolvedOwnReceive(
+    val federationId: String,
+    val sentNotes: Set<SentNote>,
+    val expectedOutAmountGrains: Long,
+)
+
+/** How a resolved pending receive of one of our own sent tokens should be settled. */
+internal data class ReconciledOwnReceive(
+    val sentNotes: Set<SentNote>,
+    val state: SentTokenState,
+    val receivedAmountGrains: Long = 0L,
+    val federationId: String? = null,
+)
+
+/**
+ * Reconcile resolved pending receives of our own sent tokens against the notes actually recovered
+ * by `wallet.recoverPending()`. If a matching note was credited, settle as [SentTokenState.TAKEN_BACK];
+ * otherwise someone else claimed the token, so settle as [SentTokenState.CLAIMED].
+ */
+internal fun reconcileRecoveredOwnReceives(
+    resolvedOwnReceives: List<ResolvedOwnReceive>,
+    recoveredNotes: List<WalletNote>,
+): List<ReconciledOwnReceive> {
+    val remainingNotes = recoveredNotes.toMutableList()
+    return resolvedOwnReceives.map { pending ->
+        val matchIndex = remainingNotes.indexOfFirst { note ->
+            note.federationId.equals(pending.federationId, ignoreCase = true) &&
+                (pending.expectedOutAmountGrains <= 0L || note.amount.value == pending.expectedOutAmountGrains)
+        }
+        if (matchIndex >= 0) {
+            val note = remainingNotes.removeAt(matchIndex)
+            ReconciledOwnReceive(
+                sentNotes = pending.sentNotes,
+                state = SentTokenState.TAKEN_BACK,
+                receivedAmountGrains = note.amount.value,
+                federationId = note.federationId,
+            )
+        } else {
+            ReconciledOwnReceive(
+                sentNotes = pending.sentNotes,
+                state = SentTokenState.CLAIMED,
+            )
+        }
+    }
 }
 
 /** Asks a mint's guardians which notes have been spent. */
@@ -67,19 +114,20 @@ internal class SpentNoteChecker(
      * than [threshold] of them answer.
      */
     fun spent(guardianUrls: List<String>, threshold: Int, notes: Collection<SentNote>): Set<SentNote> {
+        val uniqueUrls = guardianUrls.map { it.trim().trimEnd('/') }.filter { it.isNotBlank() }.distinct()
         val needed = threshold.coerceAtLeast(1)
         val votes = HashMap<SentNote, Int>()
         var answers = 0
         var failure: IOException? = null
-        for (url in guardianUrls.shuffled(random)) {
+        for (url in uniqueUrls.shuffled(random)) {
             try {
                 spentAt(url, notes).forEach { votes[it] = (votes[it] ?: 0) + 1 }
                 answers++
             } catch (e: IOException) {
                 failure = e
             }
-            // They agree, so the rest can't change anything.
-            if (answers == needed && votes.values.all { it == needed }) break
+            // They agree, and the remaining guardians aren't enough to reach the threshold for any other note.
+            if (answers == needed && votes.values.all { it == needed } && uniqueUrls.size - answers < needed) break
         }
         if (answers < needed) throw IOException("Only $answers of the $needed guardians needed answered", failure)
         return votes.filterValues { it >= needed }.keys
@@ -160,23 +208,8 @@ internal class SentTokenStore(private val open: (pubkeyHex: String?) -> SharedPr
 
     fun remove(ids: Collection<String>) {
         if (ids.isEmpty()) return
-        prefs().edit().apply { ids.forEach { remove(it); remove(takingBackKey(it)) } }.apply()
+        prefs().edit().apply { ids.forEach { remove(it) } }.apply()
     }
-
-    /**
-     * Whether this wallet has started to take the token back. Saved before the mint is asked, so
-     * that it is still known if the answer never arrives or the app is closed.
-     */
-    fun isTakingBack(id: String): Boolean = prefs().getBoolean(takingBackKey(id), false)
-
-    fun setTakingBack(ids: Collection<String>, takingBack: Boolean) {
-        if (ids.isEmpty()) return
-        prefs().edit().apply {
-            ids.forEach { if (takingBack) putBoolean(takingBackKey(it), true) else remove(takingBackKey(it)) }
-        }.commit()
-    }
-
-    private fun takingBackKey(id: String) = "$id:taking-back"
 
     fun clear() = prefs().edit().clear().apply()
 }

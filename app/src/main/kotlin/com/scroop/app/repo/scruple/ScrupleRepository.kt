@@ -659,7 +659,7 @@ class ScrupleRepository(
             try {
                 val token = sentTokens.get(tx.id)
                 val swapPending = token != null && w.isReceiving(token)
-                val state = spentTokenState(sentTokens.isTakingBack(tx.id), swapPending)
+                val state = spentTokenState(swapPending)
                 if (state != null) {
                     settleSentTokens(notes, state)
                 } else if (token != null) {
@@ -691,10 +691,14 @@ class ScrupleRepository(
     private suspend fun spentNotes(federationId: String, notes: List<SentNote>): Set<SentNote>? {
         val federation = (wallet?.state?.value ?: _snapshot.value)?.federations
             ?.firstOrNull { it.federationId.equals(federationId, ignoreCase = true) } ?: return null
-        // One address per guardian, so that none of them is counted twice.
-        val guardians = federation.info.guardians.distinctBy { it.guardianId }.map { it.url }
-            .filter { it.isNotBlank() }.distinct()
-            .ifEmpty { federation.guardianUrls }
+        // One normalized address per guardian, so that none of them is counted twice.
+        val guardians = federation.info.guardians.distinctBy { it.guardianId }
+            .map { it.url.trim().trimEnd('/') }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .ifEmpty {
+                federation.guardianUrls.map { it.trim().trimEnd('/') }.filter { it.isNotBlank() }.distinct()
+            }
         return withContext(ioDispatcher) {
             try {
                 spentNoteChecker.spent(guardians, federation.info.threshold, notes)
@@ -705,14 +709,15 @@ class ScrupleRepository(
         }
     }
 
-    private suspend fun settleSentTokens(spent: Set<SentNote>, state: SentTokenState) = withContext(ioDispatcher) {
-        val settled = history.settleSentTokens(spent, state)
-        try {
-            sentTokens.remove(settled)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to remove settled tokens", e)
+    private suspend fun settleSentTokens(spent: Set<SentNote>, state: SentTokenState) =
+        withContext(kotlinx.coroutines.NonCancellable + ioDispatcher) {
+            val settled = history.settleSentTokens(spent, state)
+            try {
+                sentTokens.remove(settled)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to remove settled tokens", e)
+            }
         }
-    }
 
     /** Lock [amount] to a recipient SQIsign pubkey — the payment half of a Scruple Tip. */
     suspend fun sendP2pk(
@@ -786,36 +791,36 @@ class ScrupleRepository(
         // One of our own tokens, that nobody else has claimed yet as far as we know.
         val ownNotes = inspectToken(token)?.sentNotes().orEmpty().toSet()
         val own = history.unclaimedWith(ownNotes).map { it.id }
-        setTakingBack(own, true)
         try {
             val receipt = w.receive(token)
             Log.i(TAG, "receive ok: ${receipt.note.amount.value} grains (fed=${receipt.note.federationId.take(12)})")
-            history.record(
-                kind = if (isTip) ScrupleTxKind.TIP_RECEIVED else ScrupleTxKind.RECEIVED,
-                amountGrains = receipt.note.amount.value,
-                memo = historyMemo,
-                federationId = receipt.note.federationId,
-                counterpartyPubkey = if (isTip) tipperPubkey else null,
-                id = historyId,
-                timestampSec = timestampSec,
-            )
-            if (own.isNotEmpty()) settleSentTokens(ownNotes, SentTokenState.TAKEN_BACK)
+            withContext(kotlinx.coroutines.NonCancellable) {
+                history.record(
+                    kind = if (isTip) ScrupleTxKind.TIP_RECEIVED else ScrupleTxKind.RECEIVED,
+                    amountGrains = receipt.note.amount.value,
+                    memo = historyMemo,
+                    federationId = receipt.note.federationId,
+                    counterpartyPubkey = if (isTip) tipperPubkey else null,
+                    id = historyId,
+                    timestampSec = timestampSec,
+                )
+                if (own.isNotEmpty()) settleSentTokens(ownNotes, SentTokenState.TAKEN_BACK)
+            }
             return receipt
         } catch (e: Exception) {
             Log.e(TAG, "receive failed", e)
-            // It failed before the mint was asked to swap it, so it wasn't us if it gets spent.
-            if (own.isNotEmpty() && runCatching { w.refresh() }.isSuccess && !w.isReceiving(token)) {
-                setTakingBack(own, false)
+            if (own.isNotEmpty()) {
+                if (isAlreadySpent(e)) {
+                    // The mint returns 200 OK on an idempotent retry of our own swap, so 409/4002
+                    // means someone else claimed this token first.
+                    settleSentTokens(ownNotes, SentTokenState.CLAIMED)
+                } else {
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching { w.refresh() }.onSuccess { _snapshot.value = w.state.value }
+                    }
+                }
             }
             throw e
-        }
-    }
-
-    private fun setTakingBack(ids: List<String>, takingBack: Boolean) {
-        try {
-            sentTokens.setTakingBack(ids, takingBack)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to save that a token is being taken back", e)
         }
     }
 
@@ -947,6 +952,35 @@ class ScrupleRepository(
             val summary = w.recoverPending()
             val afterSnap = w.state.value
             _snapshot.value = afterSnap
+
+            val afterPendingTokens = afterSnap.pendingReceives.mapTo(HashSet()) { it.token.trim() }
+            val resolvedOwnReceives = beforeSnap.pendingReceives
+                .filter { it.token.trim() !in afterPendingTokens }
+                .mapNotNull { pending ->
+                    val info = inspectToken(pending.token) ?: return@mapNotNull null
+                    val notes = info.sentNotes().toSet()
+                    if (notes.isEmpty() || history.unclaimedWith(notes).isEmpty()) return@mapNotNull null
+                    ResolvedOwnReceive(
+                        federationId = info.federationId,
+                        sentNotes = notes,
+                        expectedOutAmountGrains = pending.outAmount.value,
+                    )
+                }
+            if (resolvedOwnReceives.isNotEmpty()) {
+                val recoveredIds = summary.recoveredReceives.toSet()
+                val recoveredNotes = afterSnap.notes.filter { it.id in recoveredIds }
+                for (outcome in reconcileRecoveredOwnReceives(resolvedOwnReceives, recoveredNotes)) {
+                    if (outcome.state == SentTokenState.TAKEN_BACK && outcome.receivedAmountGrains > 0L) {
+                        history.record(
+                            kind = ScrupleTxKind.RECEIVED,
+                            amountGrains = outcome.receivedAmountGrains,
+                            memo = context.getString(R.string.scruple_token_taken_back),
+                            federationId = outcome.federationId,
+                        )
+                    }
+                    settleSentTokens(outcome.sentNotes, outcome.state)
+                }
+            }
 
             if (summary.errors.isNotEmpty()) {
                 Log.w(TAG, "recoverPending errors: ${summary.errors.joinToString("; ")}")

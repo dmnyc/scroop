@@ -3,6 +3,8 @@ package com.scroop.app.repo
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import com.scroop.app.repo.scruple.ReconciledOwnReceive
+import com.scroop.app.repo.scruple.ResolvedOwnReceive
 import com.scroop.app.repo.scruple.ScrupleTxHistory
 import com.scroop.app.repo.scruple.ScrupleTxKind
 import com.scroop.app.repo.scruple.SentNote
@@ -10,13 +12,17 @@ import com.scroop.app.repo.scruple.SentTokenState
 import com.scroop.app.repo.scruple.SentTokenStore
 import com.scroop.app.repo.scruple.SpentNoteChecker
 import com.scroop.app.repo.scruple.isAlreadySpent
+import com.scroop.app.repo.scruple.reconcileRecoveredOwnReceives
 import com.scroop.app.repo.scruple.spentTokenState
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import money.scruple.ecash.Grains
+import money.scruple.ecash.NoteState
 import money.scruple.ecash.ScrupleError
+import money.scruple.ecash.WalletNote
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
@@ -201,29 +207,66 @@ class SentTokensTest {
     }
 
     @Test
-    fun `a spent token being taken back is only called claimed when the mint refuses it`() {
-        assertEquals(SentTokenState.CLAIMED, spentTokenState(takingBack = false, swapPending = false))
-        assertEquals(SentTokenState.TAKEN_BACK, spentTokenState(takingBack = true, swapPending = false))
-        assertNull(spentTokenState(takingBack = true, swapPending = true))
+    fun `non-BFT threshold does not stop early before remaining guardians can reach quorum`() {
+        val answers = mapOf(
+            "a" to emptySet(),
+            "b" to emptySet(),
+            "c" to setOf(note(1)),
+            "d" to setOf(note(1)),
+        )
+        repeat(20) {
+            assertEquals(setOf(note(1)), guardians(answers).ask(answers.keys, 2, note(1)))
+        }
+    }
+
+    @Test
+    fun `duplicate guardian URLs differing only by whitespace or slash are counted once`() {
+        val answers = mapOf("a" to setOf(note(1)))
+        assertThrows(IOException::class.java) {
+            guardians(answers).spent(listOf("https://a", " https://a/ "), 2, listOf(note(1)))
+        }
+    }
+
+    @Test
+    fun `a spent token is only deferred while the SDK still has a pending receive`() {
+        assertEquals(SentTokenState.CLAIMED, spentTokenState(swapPending = false))
+        assertNull(spentTokenState(swapPending = true))
         assertTrue(isAlreadySpent(ScrupleError.ApiError(409, 4002, "nullifier already spent")))
         assertFalse(isAlreadySpent(ScrupleError.TransportError("timeout")))
         assertFalse(isAlreadySpent(ScrupleError.ApiError(503, 5001, "unavailable")))
     }
 
     @Test
-    fun `taking a token back is remembered until it is settled or fails`() {
-        val file = FakeSharedPreferences()
-        val store = SentTokenStore { file }
-        store.save("a", "token")
-        store.setTakingBack(listOf("a"), true)
-        val reopened = SentTokenStore { file }
-        assertTrue(reopened.isTakingBack("a"))
-        assertFalse(reopened.isTakingBack("b"))
-        reopened.setTakingBack(listOf("a"), false)
-        assertFalse(reopened.isTakingBack("a"))
-        assertEquals("token", reopened.get("a"))
-        reopened.setTakingBack(listOf("a"), true)
-        reopened.remove(listOf("a"))
-        assertTrue(file.values.isEmpty())
+    fun `recovered pending receive is marked taken back only when a matching note was credited`() {
+        val ownNotesA = setOf(note(1))
+        val ownNotesB = setOf(note(2))
+        val resolved = listOf(
+            ResolvedOwnReceive("fed1", ownNotesA, expectedOutAmountGrains = 99L),
+            ResolvedOwnReceive("fed1", ownNotesB, expectedOutAmountGrains = 199L),
+        )
+        val recoveredNotes = listOf(
+            WalletNote("n1", "fed1", 0, 1L, Grains(99L), true, NoteState.Unspent),
+            // Unrelated note from another receive with a different amount must not satisfy B.
+            WalletNote("n2", "fed1", 0, 2L, Grains(500L), true, NoteState.Unspent),
+        )
+        assertEquals(
+            listOf(
+                ReconciledOwnReceive(ownNotesA, SentTokenState.TAKEN_BACK, receivedAmountGrains = 99L, federationId = "fed1"),
+                ReconciledOwnReceive(ownNotesB, SentTokenState.CLAIMED),
+            ),
+            reconcileRecoveredOwnReceives(resolved, recoveredNotes),
+        )
+    }
+
+    @Test
+    fun `conflicted pending receive with zero recovered notes is marked claimed`() {
+        val ownNotes = setOf(note(1))
+        assertEquals(
+            listOf(ReconciledOwnReceive(ownNotes, SentTokenState.CLAIMED)),
+            reconcileRecoveredOwnReceives(
+                listOf(ResolvedOwnReceive("fed1", ownNotes, expectedOutAmountGrains = 99L)),
+                emptyList(),
+            ),
+        )
     }
 }

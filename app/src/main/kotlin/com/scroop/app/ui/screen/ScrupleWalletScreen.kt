@@ -119,7 +119,6 @@ import com.scroop.app.repo.scruple.formatGrains
 import com.scroop.app.repo.scruple.formatMintErrorForUser
 import com.scroop.app.repo.scruple.formatRestoreSummaryMessage
 import com.scroop.app.repo.scruple.guardianHosts
-import com.scroop.app.repo.scruple.isAlreadySpent
 import com.scroop.app.repo.scruple.isPendingForUi
 import com.scroop.app.repo.scruple.joinResultMessage
 import com.scroop.app.repo.scruple.normalizeGuardianUrl
@@ -1526,8 +1525,6 @@ private fun SentTokenContent(
                         throw e
                     } catch (e: Exception) {
                         error = e.message ?: takeBackFailed
-                        // Someone claimed the token first, so show that instead.
-                        if (isAlreadySpent(e)) repo.refreshSentTokens()
                     }
                     busy = false
                 }
