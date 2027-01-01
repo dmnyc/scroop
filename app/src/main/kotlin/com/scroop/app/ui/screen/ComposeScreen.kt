@@ -65,6 +65,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.GifBox
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Schedule
@@ -122,6 +123,7 @@ import com.scroop.app.nostr.Nip88
 import com.scroop.app.nostr.NostrEvent
 import com.scroop.app.relay.RelayPool
 import com.scroop.app.repo.EventRepository
+import com.scroop.app.repo.GifSearchRepository
 import com.scroop.app.repo.MentionCandidate
 import com.scroop.app.repo.ProfileRepository
 import com.scroop.app.repo.PowPreferences
@@ -134,6 +136,7 @@ import com.scroop.app.ui.component.ComposerMedia
 import com.scroop.app.ui.component.EmojiShortcodePopup
 import com.scroop.app.ui.component.EmojiVisualTransformation
 import com.scroop.app.ui.component.CopyRawText
+import com.scroop.app.ui.component.GifPickerSheet
 import com.scroop.app.ui.component.InlineEmojiOverlay
 import com.scroop.app.ui.component.MentionOutputTransformation
 import com.scroop.app.ui.component.PostBarHeight
@@ -202,6 +205,17 @@ fun ComposeScreen(
     val galleryMode by viewModel.galleryMode.collectAsState()
     // Alt text (NIP-92 imeta) — per-image editor state
     var altEditorUrl by remember { mutableStateOf<String?>(null) }
+
+    var showGifPicker by remember { mutableStateOf(false) }
+    if (showGifPicker) {
+        GifPickerSheet(
+            onSelect = { gif ->
+                viewModel.attachGif(gif)
+                showGifPicker = false
+            },
+            onDismiss = { showGifPicker = false }
+        )
+    }
 
     altEditorUrl?.let { url ->
         AltTextEditorDialog(
@@ -703,84 +717,99 @@ fun ComposeScreen(
 
                     // Attach row with preview toggle
                     Spacer(Modifier.height(4.dp))
-                    Row(
+                    // Save draft moves to a line of its own where it doesn't fit beside the icons.
+                    val attachButton = Modifier.size(40.dp)
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        IconButton(
-                            onClick = {
-                                photoPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                                )
-                            },
-                            enabled = uploadProgress == null && countdownSeconds == null
-                        ) {
-                            Icon(Icons.Outlined.Image, contentDescription = "Attach media")
-                        }
-
-                        IconButton(onClick = {
-                            val nextState = !explicit
-                            viewModel.toggleExplicit()
-                            android.widget.Toast.makeText(context, "NSFW ${if (nextState) "ON" else "OFF"}", android.widget.Toast.LENGTH_SHORT).show()
-                        }) {
-                            Icon(
-                                Icons.Outlined.Warning,
-                                contentDescription = "Mark as explicit",
-                                tint = if (explicit) MaterialTheme.colorScheme.error
-                                       else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-
-                        IconButton(onClick = {
-                            val prefs = powPrefs
-                            if (prefs != null) {
-                                val nextState = !powEnabled
-                                viewModel.togglePow(prefs)
-                                android.widget.Toast.makeText(context, "Mining ${if (nextState) "ON" else "OFF"}", android.widget.Toast.LENGTH_SHORT).show()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                modifier = attachButton,
+                                onClick = {
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                    )
+                                },
+                                enabled = enabled && uploadProgress == null
+                            ) {
+                                Icon(Icons.Outlined.Image, contentDescription = "Attach media")
                             }
-                        }) {
-                            Icon(
-                                Icons.Outlined.Shield,
-                                contentDescription = "Proof of Work",
-                                tint = if (powEnabled) WispThemeColors.zapColor
-                                       else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
 
-                        IconButton(onClick = { viewModel.togglePoll() }) {
-                            Icon(
-                                Icons.Outlined.BarChart,
-                                contentDescription = "Add poll",
-                                tint = if (pollEnabled) MaterialTheme.colorScheme.primary
-                                       else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                            if (GifSearchRepository.isAvailable) {
+                                IconButton(
+                                    modifier = attachButton,
+                                    onClick = { showGifPicker = true },
+                                    enabled = enabled && uploadProgress == null
+                                ) {
+                                    Icon(Icons.Outlined.GifBox, contentDescription = stringResource(R.string.cd_add_gif))
+                                }
+                            }
 
-                        // Private reply toggle: only meaningful for replies in plain text mode
-                        // (private replies don't carry gallery/poll/quote payloads in v1).
-                        if (replyTo != null && quotedNote == null && !galleryMode && !pollEnabled) {
-                            IconButton(onClick = {
-                                // Locked toggles short-circuit in the VM, so the state stays ON.
-                                val nextState = if (privateReplyLocked) true else !privateReply
-                                viewModel.togglePrivateReply()
-                                android.widget.Toast.makeText(context, "Private Reply ${if (nextState) "ON" else "OFF"}", android.widget.Toast.LENGTH_SHORT).show()
+                            IconButton(modifier = attachButton, onClick = {
+                                val nextState = !explicit
+                                viewModel.toggleExplicit()
+                                android.widget.Toast.makeText(context, "NSFW ${if (nextState) "ON" else "OFF"}", android.widget.Toast.LENGTH_SHORT).show()
                             }) {
                                 Icon(
-                                    imageVector = Icons.Outlined.VisibilityOff,
-                                    contentDescription = "Private reply",
-                                    tint = if (privateReply) androidx.compose.ui.graphics.Color(0xFFFF8C00)
+                                    Icons.Outlined.Warning,
+                                    contentDescription = "Mark as explicit",
+                                    tint = if (explicit) MaterialTheme.colorScheme.error
                                            else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                        }
 
-                        Spacer(Modifier.weight(1f))
+                            IconButton(modifier = attachButton, onClick = {
+                                val prefs = powPrefs
+                                if (prefs != null) {
+                                    val nextState = !powEnabled
+                                    viewModel.togglePow(prefs)
+                                    android.widget.Toast.makeText(context, "Mining ${if (nextState) "ON" else "OFF"}", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            }) {
+                                Icon(
+                                    Icons.Outlined.Shield,
+                                    contentDescription = "Proof of Work",
+                                    tint = if (powEnabled) WispThemeColors.zapColor
+                                           else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            IconButton(modifier = attachButton, onClick = { viewModel.togglePoll() }) {
+                                Icon(
+                                    Icons.Outlined.BarChart,
+                                    contentDescription = "Add poll",
+                                    tint = if (pollEnabled) MaterialTheme.colorScheme.primary
+                                           else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            // Private reply toggle: only meaningful for replies in plain text mode
+                            // (private replies don't carry gallery/poll/quote payloads in v1).
+                            if (replyTo != null && quotedNote == null && !galleryMode && !pollEnabled) {
+                                IconButton(modifier = attachButton, onClick = {
+                                    // Locked toggles short-circuit in the VM, so the state stays ON.
+                                    val nextState = if (privateReplyLocked) true else !privateReply
+                                    viewModel.togglePrivateReply()
+                                    android.widget.Toast.makeText(context, "Private Reply ${if (nextState) "ON" else "OFF"}", android.widget.Toast.LENGTH_SHORT).show()
+                                }) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.VisibilityOff,
+                                        contentDescription = "Private reply",
+                                        tint = if (privateReply) androidx.compose.ui.graphics.Color(0xFFFF8C00)
+                                               else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
 
                         if (content.text.isNotBlank() || media.isNotEmpty() || pastedQuote != null) {
                             TextButton(
-                                onClick = onSaveDraft
+                                onClick = onSaveDraft,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                                contentPadding = PaddingValues(horizontal = 8.dp)
                             ) {
-                                Text(stringResource(R.string.btn_save_draft))
+                                Text(stringResource(R.string.btn_save_draft), maxLines = 1)
                             }
                         }
                     }

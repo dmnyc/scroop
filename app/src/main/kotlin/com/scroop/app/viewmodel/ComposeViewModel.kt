@@ -29,6 +29,7 @@ import com.scroop.app.nostr.NostrUriData
 import com.scroop.app.nostr.toHex
 import com.scroop.app.relay.OutboxRouter
 import com.scroop.app.relay.RelayPool
+import com.scroop.app.repo.Gif
 import com.scroop.app.repo.BlossomRepository
 import com.scroop.app.repo.ContactRepository
 import com.scroop.app.repo.DmRepository
@@ -416,7 +417,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         setMedia(moveItem(_media.value, from, to))
     }
 
-    /** Pasted media still being read for its `imeta` details, by URL. */
+    /** Pasted media and GIFs still being read for its `imeta` details, by URL. */
     private val mediaLookups = mutableMapOf<String, Job>()
 
     /** Turns the first pasted image or video link still in the text into an attachment. */
@@ -426,14 +427,25 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         val url = text.substring(range)
         setMedia(_media.value + ComposerMedia(url))
         removeFromText(range)
+        lookUpMedia(url)
+    }
+
+    /** Attaches a [gif] from the picker. It's already hosted, so nothing is uploaded. */
+    fun attachGif(gif: Gif) {
+        setMedia(_media.value + ComposerMedia(gif))
+        lookUpMedia(gif.url)
+    }
+
+    /** Reads what the `imeta` tag says about [url] from the file itself. */
+    private fun lookUpMedia(url: String) {
         if (mediaLookups[url]?.isActive == true) return
         mediaLookups[url] = viewModelScope.launch {
             val probed = MediaProbe.fetch(url, getApplication<Application>().cacheDir) ?: return@launch
             setMedia(_media.value.map {
-                if (it.url != url || it.mimeType != null) it
+                if (it.url != url || it.thumbhash != null || it.blurhash != null) it
                 else it.copy(
-                    mimeType = probed.mimeType,
-                    dim = probed.dim,
+                    mimeType = probed.mimeType ?: it.mimeType,
+                    dim = probed.dim ?: it.dim,
                     thumbhash = probed.thumbhash,
                     blurhash = probed.blurhash
                 )
