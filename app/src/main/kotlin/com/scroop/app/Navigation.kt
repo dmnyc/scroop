@@ -196,7 +196,7 @@ object Routes {
     const val POW_SETTINGS = "pow_settings"
     const val INTERFACE_SETTINGS = "interface_settings"
     const val RELAY_HEALTH = "relay_health"
-    const val ARTICLE = "article/{kind}/{author}/{dTag}"
+    const val ARTICLE = "article/{kind}/{author}?dTag={dTag}"
     const val LIVE_STREAM = "live_stream/{hostPubkey}/{dTag}?relayHint={relayHint}"
 }
 
@@ -216,8 +216,15 @@ fun NostrUriData.toRoute(): String? = when (this) {
     is NostrUriData.NoteRef -> "thread/$eventId"
     is NostrUriData.AddressRef ->
         if ((kind == 30023 || kind == com.scroop.app.nostr.CustomNip.KIND) && author != null)
-            "article/$kind/$author/$dTag" else null
+            articleRoute(kind, author, dTag) else null
 }
+
+/**
+ * The route of an article. Its [dTag] can hold any character or be empty, so it is encoded, and is
+ * not part of the path. Navigation decodes it.
+ */
+internal fun articleRoute(kind: Int, author: String, dTag: String): String =
+    "article/$kind/$author?dTag=" + java.net.URLEncoder.encode(dTag, "UTF-8").replace("+", "%20")
 
 @Composable
 fun WispNavHost(
@@ -1189,7 +1196,7 @@ fun WispNavHost(
                     navController.navigate("hashtag_set/$encodedName/$encodedTags")
                 },
                 onArticleClick = { kind, author, dTag ->
-                    navController.navigate("article/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}")
+                    navController.navigate(articleRoute(kind, author, dTag))
                 },
                 onGroupRoom = { relayUrl, groupId ->
                     val encoded = android.util.Base64.encodeToString(
@@ -1455,7 +1462,7 @@ fun WispNavHost(
                 signer = activeSigner,
                 translationRepo = feedViewModel.translationRepo,
                 onArticleClick = { kind, articleAuthor, articleDTag ->
-                    navController.navigate("article/$kind/$articleAuthor/${java.net.URLEncoder.encode(articleDTag, "UTF-8")}")
+                    navController.navigate(articleRoute(kind, articleAuthor, articleDTag))
                 },
                 onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
                 resolvedEmojis = profileResolvedEmojis,
@@ -1557,6 +1564,7 @@ fun WispNavHost(
                 viewModel = searchViewModel,
                 relayPool = feedViewModel.relayPool,
                 onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
+                onOpenRoute = { route -> navController.navigate(route) },
                 eventRepo = feedViewModel.eventRepo,
                 muteRepo = feedViewModel.muteRepo,
                 contactRepo = feedViewModel.contactRepo,
@@ -2371,7 +2379,7 @@ fun WispNavHost(
                     navController.popBackStack(Routes.FEED, inclusive = false)
                 },
                 onArticleClick = { kind, author, dTag ->
-                    navController.navigate("article/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}")
+                    navController.navigate(articleRoute(kind, author, dTag))
                 },
                 translationRepo = feedViewModel.translationRepo,
                 resolvedEmojis = threadResolvedEmojis,
@@ -2527,7 +2535,7 @@ fun WispNavHost(
                         navController.popBackStack(Routes.FEED, inclusive = false)
                     },
                     onArticleClick = { kind, author, dTag ->
-                        navController.navigate("article/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}")
+                        navController.navigate(articleRoute(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
@@ -2693,7 +2701,7 @@ fun WispNavHost(
                         navController.popBackStack(Routes.FEED, inclusive = false)
                     },
                     onArticleClick = { kind, author, dTag ->
-                        navController.navigate("article/$kind/$author/${java.net.URLEncoder.encode(dTag, "UTF-8")}")
+                        navController.navigate(articleRoute(kind, author, dTag))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
@@ -2752,14 +2760,12 @@ fun WispNavHost(
             arguments = listOf(
                 navArgument("kind") { type = NavType.IntType },
                 navArgument("author") { type = NavType.StringType },
-                navArgument("dTag") { type = NavType.StringType }
+                navArgument("dTag") { type = NavType.StringType; defaultValue = "" }
             )
         ) { backStackEntry ->
             val kind = backStackEntry.arguments?.getInt("kind") ?: return@composable
             val author = backStackEntry.arguments?.getString("author") ?: return@composable
-            val dTag = java.net.URLDecoder.decode(
-                backStackEntry.arguments?.getString("dTag") ?: return@composable, "UTF-8"
-            )
+            val dTag = backStackEntry.arguments?.getString("dTag").orEmpty()
             val articleViewModel: ArticleViewModel = viewModel()
             LaunchedEffect(kind, author, dTag) {
                 articleViewModel.loadArticle(kind, author, dTag, feedViewModel.eventRepo)
@@ -2868,7 +2874,7 @@ fun WispNavHost(
                         navController.navigate("hashtag/${java.net.URLEncoder.encode(tag, "UTF-8")}")
                     },
                     onArticleClick = { k, a, d ->
-                        navController.navigate("article/$k/$a/${java.net.URLEncoder.encode(d, "UTF-8")}")
+                        navController.navigate(articleRoute(k, a, d))
                     },
                     onPayInvoice = { bolt11 -> feedViewModel.payInvoice(bolt11) },
                     onPollVote = { pollId, optionIds -> feedViewModel.publishPollVote(pollId, optionIds) },
