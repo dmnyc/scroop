@@ -307,6 +307,10 @@ class WalletViewModel(
     private val _restoreMnemonic = MutableStateFlow("")
     val restoreMnemonic: StateFlow<String> = _restoreMnemonic
 
+    /** The last create, restore or disconnect couldn't save the phrase, so nothing was changed. */
+    private val _phraseNotSaved = MutableStateFlow(false)
+    val phraseNotSaved: StateFlow<Boolean> = _phraseNotSaved
+
     // Lightning address
     private val _lightningAddress = MutableStateFlow<String?>(null)
     val lightningAddress: StateFlow<String?> = _lightningAddress
@@ -679,6 +683,7 @@ class WalletViewModel(
     // --- Navigation ---
 
     fun navigateTo(page: WalletPage) {
+        _phraseNotSaved.value = false
         pageStack.add(page)
         _currentPage.value = page
         // Auto-check relay backup statuses when entering Settings.
@@ -693,6 +698,7 @@ class WalletViewModel(
 
     fun navigateBack(): Boolean {
         if (pageStack.size <= 1) return false
+        _phraseNotSaved.value = false
         val leaving = pageStack.removeAt(pageStack.lastIndex)
         if (leaving is WalletPage.SendConfirm) clearFeeState()
         _currentPage.value = pageStack.last()
@@ -707,6 +713,7 @@ class WalletViewModel(
         _sendInput.value = ""
         _sendAmount.value = ""
         _sendError.value = null
+        _phraseNotSaved.value = false
         _receiveAmount.value = ""
         _restoreMnemonic.value = ""
         _deleteConfirmText.value = ""
@@ -1019,34 +1026,57 @@ class WalletViewModel(
 
     // --- Spark Connection ---
 
-    fun generateSparkWallet() {
+    /**
+     * Save the phrase from [mnemonic] and connect its wallet. A different phrase already stored is
+     * kept. False if it couldn't be saved: nothing has changed, and [phraseNotSaved] says so.
+     */
+    private fun switchSparkWallet(mnemonic: () -> String): Boolean {
+        val saved = try {
+            sparkRepo.saveMnemonic(mnemonic())
+        } catch (e: Exception) {
+            Log.e("WalletVM", "could not make the phrase: ${e::class.simpleName}")
+            false
+        }
+        _sendError.value = null
+        _phraseNotSaved.value = !saved
+        if (!saved) return false
         clearWalletDisplayState()
-        val mnemonic = sparkRepo.newMnemonic()
-        sparkRepo.saveMnemonic(mnemonic)
         skipAutoCreate = false
         walletModeRepo.setAutoCreateSkipped(false)
         connectSparkWallet()
+        return true
+    }
+
+    fun generateSparkWallet() {
+        switchSparkWallet { sparkRepo.newMnemonic() }
+    }
+
+    /** Whether [usePreviousSparkWallet] has a wallet to go back to. */
+    val hasPreviousSparkWallet: StateFlow<Boolean> = sparkRepo.hasPreviousMnemonic
+
+    /** Go back to the Spark wallet used before this one. Its phrase is still on this phone. */
+    fun usePreviousSparkWallet() {
+        val previous = sparkRepo.previousMnemonic() ?: return
+        switchSparkWallet { previous }
     }
 
     fun updateRestoreMnemonic(value: String) {
         _restoreMnemonic.value = value
     }
 
-    fun restoreSparkWallet(mnemonic: String = _restoreMnemonic.value) {
+    /** False if the phrase isn't valid or couldn't be saved. The wallet is then unchanged. */
+    fun restoreSparkWallet(mnemonic: String = _restoreMnemonic.value): Boolean {
         val trimmed = mnemonic.trim().lowercase()
         Log.d("WalletBackup", "restoreSparkWallet: validating ${trimmed.split(" ").size} words")
         val validationError = sparkRepo.validateMnemonic(trimmed)
         if (validationError != null) {
             Log.e("WalletVM", "restoreSparkWallet: validation failed: $validationError")
+            _phraseNotSaved.value = false
             _sendError.value = validationError
-            return
+            return false
         }
         Log.d("WalletBackup", "restoreSparkWallet: saving and connecting")
-        clearWalletDisplayState()
-        sparkRepo.saveMnemonic(trimmed)
-        skipAutoCreate = false
-        walletModeRepo.setAutoCreateSkipped(false)
-        connectSparkWallet()
+        return switchSparkWallet { trimmed }
     }
 
     fun confirmSparkBackup() {
@@ -2144,8 +2174,26 @@ class WalletViewModel(
         _currentPage.value = WalletPage.Home
     }
 
-    /** Disconnect the configured Bitcoin wallet (Spark or NWC). Leaves Scruple untouched. */
+    /**
+     * Cancel on the NWC page. While a Spark wallet is still connecting the page offers Cancel for
+     * that too, so only leave the page then.
+     */
+    fun cancelNwcSetup() {
+        if (_walletMode.value == WalletMode.NWC) disconnectWallet() else navigateHome()
+    }
+
+    /**
+     * Stop using the configured Bitcoin wallet (Spark or NWC). Leaves Scruple untouched. Offered
+     * while a wallet can't connect, with no warning, so a Spark phrase is kept: it may be the
+     * only copy. [deleteWallet] is what deletes it.
+     */
     fun disconnectWallet() {
+        // If the phrase can't be kept, leave everything as it is.
+        if (_walletMode.value == WalletMode.SPARK) {
+            val saved = sparkRepo.setAsideMnemonic()
+            _phraseNotSaved.value = !saved
+            if (!saved) return
+        }
         connectJob?.cancel()
         statusCollectJob?.cancel()
         connectionMonitorJob?.cancel()
@@ -2156,11 +2204,7 @@ class WalletViewModel(
                 nwcRepo.disconnect()
                 nwcRepo.clearConnection()
             }
-            WalletMode.SPARK -> {
-                sparkRepo.disconnect()
-                sparkRepo.clearMnemonic()
-            }
-            WalletMode.SCRUPLE, WalletMode.NONE -> {}
+            WalletMode.SPARK, WalletMode.SCRUPLE, WalletMode.NONE -> {}
         }
 
         walletModeRepo.setBitcoinMode(WalletMode.NONE)
@@ -3076,7 +3120,7 @@ class WalletViewModel(
         Log.d("WalletBackup", "restoreFromRelayBackup: status=${status::class.simpleName}")
         if (status !is RestoreFromRelayStatus.Found) return
         Log.d("WalletBackup", "restoreFromRelayBackup: restoring wallet ${status.walletId}, ${status.mnemonic.split(" ").size} words")
-        restoreSparkWallet(status.mnemonic)
+        if (!restoreSparkWallet(status.mnemonic)) return // stay on the page, which shows why
         _restoreFromRelayStatus.value = RestoreFromRelayStatus.Idle
         navigateHome()
     }

@@ -1079,7 +1079,8 @@ fun WispNavHost(
                 onSwitchAccount = onSwitchAccount,
                 onAddAccount = onAddAccount,
                 onMoveAccount = { pubkeyHex, offset -> authViewModel.moveAccount(pubkeyHex, offset) },
-                hasEmbeddedWallet = bitcoinWalletMode == com.scroop.app.repo.WalletMode.SPARK,
+                hasEmbeddedWallet = bitcoinWalletMode == com.scroop.app.repo.WalletMode.SPARK ||
+                    walletViewModel.hasPreviousSparkWallet.collectAsState().value,
                 // Mini-wallet widget state (wisp-ios #474). The balance is
                 // null whenever it's unknown so the stripe shows "…" rather
                 // than a bogus "0".
@@ -1101,7 +1102,7 @@ fun WispNavHost(
                             groupListViewModel.reset()
                             walletViewModel.suspendForAccountSwitch()
                             walletViewModel.nwcRepo.clearConnection()
-                            walletViewModel.sparkRepo.clearMnemonic()
+                            walletViewModel.sparkRepo.clearAllMnemonics()
                             walletViewModel.walletModeRepo.setMode(com.scroop.app.repo.WalletMode.NONE)
                         },
                         swapKey = { hasRemaining = authViewModel.logOut() },
