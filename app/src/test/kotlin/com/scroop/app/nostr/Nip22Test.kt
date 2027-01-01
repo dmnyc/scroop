@@ -130,7 +130,121 @@ class Nip22Test {
     /** These replies stay kind 1. */
     @Test
     fun noCommentTagsForANoteOrACommentWithoutARoot() {
-        assertEquals(null, Nip22.buildReplyTags(event(kind = 1, tags = listOf(listOf("E", rootId)))))
+        assertEquals(null, Nip22.buildReplyTags(event(kind = 1, tags = listOf(listOf("E", rootId), listOf("K", "1")))))
         assertEquals(null, Nip22.buildReplyTags(event(kind = Nip22.KIND_COMMENT, tags = listOf(listOf("e", rootId)))))
+        assertEquals(null, Nip22.buildReplyTags(event(kind = Nip22.KIND_COMMENT, tags = listOf(listOf("E", "   "), listOf("K", "1")))))
+        // Nested comment missing K (cannot infer root kind safely).
+        assertEquals(
+            null,
+            Nip22.buildReplyTags(
+                event(
+                    kind = Nip22.KIND_COMMENT,
+                    tags = listOf(listOf("E", rootId), listOf("e", topCommentId), listOf("k", "1111"))
+                )
+            )
+        )
+    }
+
+    @Test
+    fun commentQuotingANoteIsNotAStandaloneQuote() {
+        val commentWithQuote = event(
+            kind = Nip22.KIND_COMMENT,
+            tags = listOf(
+                listOf("E", rootId, "", rootAuthor),
+                listOf("K", "1"),
+                listOf("P", rootAuthor),
+                listOf("e", topCommentId, "", topCommentAuthor),
+                listOf("k", "1111"),
+                listOf("p", topCommentAuthor),
+                listOf("q", "quoted-event-id", "wss://relay.example.com")
+            )
+        )
+        assertFalse(Nip10.isStandaloneQuote(commentWithQuote))
+
+        val kind1StandaloneQuote = event(
+            kind = 1,
+            tags = listOf(listOf("q", "quoted-event-id", "wss://relay.example.com"))
+        )
+        assertTrue(Nip10.isStandaloneQuote(kind1StandaloneQuote))
+    }
+
+    @Test
+    fun nestedCommentResolvesThreadRootFromUppercaseEBeforeNip10() {
+        // Bare Nip10.getRootId sees only lowercase e (the immediate parent comment).
+        assertEquals(topCommentId, Nip10.getRootId(nestedReply))
+        // Checking Nip22.getRootScopeId first resolves the true thread root.
+        assertEquals(rootId, Nip22.getRootScopeId(nestedReply) ?: Nip10.getRootId(nestedReply))
+        assertEquals(rootAuthor, Nip22.getRootAuthor(nestedReply))
+    }
+
+    @Test
+    fun replyToAnArticleCommentKeepsAAndInfersKWhenMissing() {
+        val coord = "30023:$rootAuthor:my-article"
+        val aOnlyComment = event(
+            kind = Nip22.KIND_COMMENT,
+            tags = listOf(
+                listOf("A", coord),
+                listOf("P", rootAuthor),
+                listOf("a", coord),
+                listOf("k", "30023")
+            )
+        )
+        assertEquals(
+            listOf(
+                listOf("A", coord),
+                listOf("P", rootAuthor),
+                listOf("K", "30023"),
+                listOf("e", "test-id", "", "test-pubkey"),
+                listOf("k", "1111"),
+                listOf("p", "test-pubkey")
+            ),
+            Nip22.buildReplyTags(aOnlyComment)
+        )
+
+        val aAndEComment = event(
+            kind = Nip22.KIND_COMMENT,
+            tags = listOf(
+                listOf("A", coord),
+                listOf("E", rootId),
+                listOf("K", "30023"),
+                listOf("P", rootAuthor),
+                listOf("e", topCommentId),
+                listOf("k", "1111")
+            )
+        )
+        assertEquals(
+            listOf(
+                listOf("A", coord),
+                listOf("E", rootId),
+                listOf("K", "30023"),
+                listOf("P", rootAuthor),
+                listOf("e", "test-id", "", "test-pubkey"),
+                listOf("k", "1111"),
+                listOf("p", "test-pubkey")
+            ),
+            Nip22.buildReplyTags(aAndEComment)
+        )
+    }
+
+    @Test
+    fun topLevelCommentMissingKInfersFromLowercaseK() {
+        val topMissingK = event(
+            kind = Nip22.KIND_COMMENT,
+            tags = listOf(
+                listOf("E", rootId),
+                listOf("e", rootId),
+                listOf("k", "1")
+            )
+        )
+        assertEquals(
+            listOf(
+                listOf("E", rootId),
+                listOf("K", "1"),
+                listOf("e", "test-id", "", "test-pubkey"),
+                listOf("k", "1111"),
+                listOf("p", "test-pubkey")
+            ),
+            Nip22.buildReplyTags(topMissingK)
+        )
     }
 }

@@ -81,6 +81,7 @@ object Nip10 {
      * `e` tags with root/reply markers). These should not appear in thread views.
      */
     fun isStandaloneQuote(event: NostrEvent): Boolean {
+        if (Nip22.isComment(event)) return false
         val hasQTag = event.tags.any { it.size >= 2 && it[0] == "q" }
         if (!hasQTag) return false
         val hasMarkedETag = event.tags.any {

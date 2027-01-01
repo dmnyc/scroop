@@ -935,6 +935,9 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
         // anyone mentioned in the content. Dedup happens inside OutboxRouter.publishToInbox.
         val inboxPubkeys = buildSet {
             replyTo?.pubkey?.let { add(it) }
+            if (commentTags != null) {
+                replyTo?.let { Nip22.getRootAuthor(it) }?.let { add(it) }
+            }
             addAll(mentionedPubkeys)
         }
 
@@ -952,7 +955,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
                     deleteDraftOnPublish(relayPool, signer, draftId)
                     if (replyTo != null) {
                         eventRepo?.addReplyCount(replyTo.id, "pow-pending")
-                        val rootId = Nip10.getRootId(replyTo)
+                        val rootId = Nip22.getRootScopeId(replyTo) ?: Nip10.getRootId(replyTo)
                         if (rootId != null && rootId != replyTo.id) {
                             eventRepo?.addReplyCount(rootId, "pow-pending")
                         }
@@ -1017,7 +1020,7 @@ class ComposeViewModel(app: Application, private val savedStateHandle: SavedStat
             // Increment on direct parent so the PostCard showing replyTo updates
             eventRepo?.addReplyCount(replyTo.id, event.id)
             // Also increment on root so the thread root PostCard updates
-            val rootId = Nip10.getRootId(replyTo)
+            val rootId = Nip22.getRootScopeId(replyTo) ?: Nip10.getRootId(replyTo)
             if (rootId != null && rootId != replyTo.id) {
                 eventRepo?.addReplyCount(rootId, event.id)
             }

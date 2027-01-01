@@ -3780,16 +3780,24 @@ fun WispNavHost(
                             return@launch
                         }
 
+                        val inboxPubkeys = buildSet {
+                            add(replyToEvent.pubkey)
+                            if (commentTags != null) {
+                                com.scroop.app.nostr.Nip22.getRootAuthor(replyToEvent)?.let { add(it) }
+                            }
+                        }
+
                         if (feedViewModel.powPrefs.isNotePowEnabled()) {
                             feedViewModel.powManager.submitNote(
                                 signer = signer,
                                 content = content,
                                 tags = tags,
                                 kind = replyKind,
-                                replyToPubkey = replyToEvent.pubkey,
+                                inboxPubkeys = inboxPubkeys,
                                 onPublished = {
                                     feedViewModel.eventRepo.addReplyCount(replyToEvent.id, "pow-pending")
-                                    val rootId = com.scroop.app.nostr.Nip10.getRootId(replyToEvent)
+                                    val rootId = com.scroop.app.nostr.Nip22.getRootScopeId(replyToEvent)
+                                        ?: com.scroop.app.nostr.Nip10.getRootId(replyToEvent)
                                     if (rootId != null && rootId != replyToEvent.id) {
                                         feedViewModel.eventRepo.addReplyCount(rootId, "pow-pending")
                                     }
@@ -3799,13 +3807,14 @@ fun WispNavHost(
                             val event = signer.signEvent(kind = replyKind, content = content, tags = tags)
                             val msg = com.scroop.app.nostr.ClientMessage.event(event)
                             if (feedViewModel.outboxRouter != null) {
-                                feedViewModel.outboxRouter!!.publishToInbox(msg, replyToEvent.pubkey)
+                                feedViewModel.outboxRouter!!.publishToInbox(msg, inboxPubkeys)
                             } else {
                                 feedViewModel.relayPool.sendToWriteRelays(msg)
                             }
                             feedViewModel.eventRepo.cacheEvent(event)
                             feedViewModel.eventRepo.addReplyCount(replyToEvent.id, event.id)
-                            val rootId = com.scroop.app.nostr.Nip10.getRootId(replyToEvent)
+                            val rootId = com.scroop.app.nostr.Nip22.getRootScopeId(replyToEvent)
+                                ?: com.scroop.app.nostr.Nip10.getRootId(replyToEvent)
                             if (rootId != null && rootId != replyToEvent.id) {
                                 feedViewModel.eventRepo.addReplyCount(rootId, event.id)
                             }
