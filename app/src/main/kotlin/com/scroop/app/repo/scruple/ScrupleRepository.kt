@@ -274,7 +274,7 @@ class ScrupleRepository(
         val wName = walletName()
         reconcileOrphanedRestoreBackup(wName)
         try {
-            when (val result = ScrupleAndroidWallet.openOrCreate(context, NETWORK, wName)) {
+            when (val result = ScrupleAndroidWallet.openOrCreate(context, NETWORK, wName, autoRecover = false)) {
                 is OpenOrCreateResult.Created -> {
                     Log.i(TAG, "Created new Scruple wallet")
                     attach(result.wallet)
@@ -284,9 +284,14 @@ class ScrupleRepository(
                 is OpenOrCreateResult.Opened -> {
                     attach(result.wallet)
                     ensureDefaultFederation(result.wallet)
+                    if (result.wallet.state.value.hasPendingOperations) {
+                        recoverPendingLocked(result.wallet)
+                    }
                     null
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "openOrCreate failed", e)
             _lastError.value = e.message ?: "Failed to open Scruple wallet"
@@ -677,8 +682,10 @@ class ScrupleRepository(
     }
 
     /** Whether the SDK has a swap of [token] that hasn't finished. */
-    private fun ScrupleWallet.isReceiving(token: String): Boolean =
-        state.value.pendingReceives.any { it.token == token.trim() }
+    private fun ScrupleWallet.isReceiving(token: String): Boolean {
+        val trimmed = token.trim()
+        return state.value.pendingReceives.any { it.token.trim() == trimmed }
+    }
 
     /** The notes of a token that have already been claimed, or null if its mint isn't joined or can't say. */
     suspend fun spentNotesOf(info: money.scruple.ecash.TokenInfo): Set<SentNote>? =
@@ -808,17 +815,16 @@ class ScrupleRepository(
             }
             return receipt
         } catch (e: Exception) {
-            Log.e(TAG, "receive failed", e)
-            if (own.isNotEmpty()) {
-                if (isAlreadySpent(e)) {
+            if (e !is kotlinx.coroutines.CancellationException) {
+                Log.e(TAG, "receive failed", e)
+            }
+            withContext(kotlinx.coroutines.NonCancellable) {
+                if (own.isNotEmpty() && isAlreadySpent(e)) {
                     // The mint returns 200 OK on an idempotent retry of our own swap, so 409/4002
                     // means someone else claimed this token first.
                     settleSentTokens(ownNotes, SentTokenState.CLAIMED)
-                } else {
-                    withContext(kotlinx.coroutines.NonCancellable) {
-                        runCatching { w.refresh() }.onSuccess { _snapshot.value = w.state.value }
-                    }
                 }
+                runCatching { w.refresh() }.onSuccess { _snapshot.value = it }
             }
             throw e
         }
@@ -942,91 +948,92 @@ class ScrupleRepository(
      */
     suspend fun recoverPending(): RecoverySummary? = withWalletLock {
         val w = wallet ?: return@withWalletLock null
+        recoverPendingLocked(w)
+    }
+
+    /** [recoverPending] for a caller that already holds the wallet lock. */
+    private suspend fun recoverPendingLocked(w: ScrupleWallet): RecoverySummary? {
+        if (closing.isClosing) return null
         _isCheckingPending.value = true
         try {
-            val beforeSnap = w.state.value
+            val initialSnap = w.refresh()
+            _snapshot.value = initialSnap
+
+            // Resolve pending receives for our own sent tokens individually before bulk recovery
+            // so each token gets an exact 1-to-1 outcome (exact amount after any fee/tree change
+            // on 200 OK, immediate CLAIMED on 409/4002) without misattributing unrelated notes.
+            val takenBackMemo = context.getString(R.string.scruple_token_taken_back)
+            recoverOwnPendingReceives(
+                pendingTokens = initialSnap.pendingReceives.map { it.token },
+                isOwnUnclaimedToken = { token ->
+                    val notes = inspectToken(token)?.sentNotes().orEmpty().toSet()
+                    notes.isNotEmpty() && history.unclaimedWith(notes).isNotEmpty()
+                },
+                receive = { token -> receiveLocked(token, historyMemo = takenBackMemo) },
+                onFailure = { _, e ->
+                    Log.w(TAG, "Pending take-back recovery deferred: ${e.message}")
+                },
+            )
+
+            val beforeSnap = w.refresh()
+            _snapshot.value = beforeSnap
             val beforeNoteIds = beforeSnap.notes.map { it.id }.toSet()
             val beforeQuotesById = beforeSnap.pendingMints.associateBy { it.quoteId }
             val beforeUnspent = beforeSnap.totalUnspent.value
 
             val summary = w.recoverPending()
-            val afterSnap = w.state.value
-            _snapshot.value = afterSnap
+            withContext(kotlinx.coroutines.NonCancellable) {
+                val afterSnap = w.state.value
+                _snapshot.value = afterSnap
 
-            val afterPendingTokens = afterSnap.pendingReceives.mapTo(HashSet()) { it.token.trim() }
-            val resolvedOwnReceives = beforeSnap.pendingReceives
-                .filter { it.token.trim() !in afterPendingTokens }
-                .mapNotNull { pending ->
-                    val info = inspectToken(pending.token) ?: return@mapNotNull null
-                    val notes = info.sentNotes().toSet()
-                    if (notes.isEmpty() || history.unclaimedWith(notes).isEmpty()) return@mapNotNull null
-                    ResolvedOwnReceive(
-                        federationId = info.federationId,
-                        sentNotes = notes,
-                        expectedOutAmountGrains = pending.outAmount.value,
+                if (summary.errors.isNotEmpty()) {
+                    Log.w(TAG, "recoverPending errors: ${summary.errors.joinToString("; ")}")
+                }
+                blockedMintQuoteTracker.reconcileRecovery(
+                    recoveryErrors = summary.errors,
+                    recoveredMints = summary.recoveredMints,
+                    afterPendingMints = afterSnap.pendingMints,
+                )
+                if (summary.totalRecoveredCount > 0) {
+                    Log.i(
+                        TAG,
+                        "Recovered ${summary.totalRecoveredCount} pending ops " +
+                            "(mints=${summary.recoveredMints.size}, sends=${summary.recoveredSends.size}, " +
+                            "receives=${summary.recoveredReceives.size}, melts=${summary.recoveredMelts.size})"
                     )
                 }
-            if (resolvedOwnReceives.isNotEmpty()) {
-                val recoveredIds = summary.recoveredReceives.toSet()
-                val recoveredNotes = afterSnap.notes.filter { it.id in recoveredIds }
-                for (outcome in reconcileRecoveredOwnReceives(resolvedOwnReceives, recoveredNotes)) {
-                    if (outcome.state == SentTokenState.TAKEN_BACK && outcome.receivedAmountGrains > 0L) {
+
+                val unrecordedMints = summary.recoveredMints.filter { mintedRecorded.add(it) }
+                if (unrecordedMints.isNotEmpty()) {
+                    val hadOtherRecoveries = summary.recoveredSends.isNotEmpty() ||
+                        summary.recoveredReceives.isNotEmpty() ||
+                        summary.recoveredMelts.isNotEmpty()
+                    val deposits = extractRecoveredDeposits(
+                        recoveredQuoteIds = unrecordedMints,
+                        hadOtherRecoveries = hadOtherRecoveries,
+                        beforeNoteIds = beforeNoteIds,
+                        afterNotes = afterSnap.notes,
+                        beforeQuotesById = beforeQuotesById,
+                        fallbackDeltaGrains = (afterSnap.totalUnspent.value - beforeUnspent).coerceAtLeast(0L),
+                    )
+                    for (deposit in deposits) {
                         history.record(
-                            kind = ScrupleTxKind.RECEIVED,
-                            amountGrains = outcome.receivedAmountGrains,
-                            memo = context.getString(R.string.scruple_token_taken_back),
-                            federationId = outcome.federationId,
+                            ScrupleTxKind.DEPOSIT,
+                            deposit.amountGrains,
+                            "L1 deposit",
+                            deposit.federationId,
                         )
+                        _depositClaimed.tryEmit(deposit)
                     }
-                    settleSentTokens(outcome.sentNotes, outcome.state)
                 }
             }
 
-            if (summary.errors.isNotEmpty()) {
-                Log.w(TAG, "recoverPending errors: ${summary.errors.joinToString("; ")}")
-            }
-            blockedMintQuoteTracker.reconcileRecovery(
-                recoveryErrors = summary.errors,
-                recoveredMints = summary.recoveredMints,
-                afterPendingMints = afterSnap.pendingMints,
-            )
-            if (summary.totalRecoveredCount > 0) {
-                Log.i(
-                    TAG,
-                    "Recovered ${summary.totalRecoveredCount} pending ops " +
-                        "(mints=${summary.recoveredMints.size}, sends=${summary.recoveredSends.size}, " +
-                        "receives=${summary.recoveredReceives.size}, melts=${summary.recoveredMelts.size})"
-                )
-            }
-
-            val unrecordedMints = summary.recoveredMints.filter { mintedRecorded.add(it) }
-            if (unrecordedMints.isNotEmpty()) {
-                val hadOtherRecoveries = summary.recoveredSends.isNotEmpty() ||
-                    summary.recoveredReceives.isNotEmpty() ||
-                    summary.recoveredMelts.isNotEmpty()
-                val deposits = extractRecoveredDeposits(
-                    recoveredQuoteIds = unrecordedMints,
-                    hadOtherRecoveries = hadOtherRecoveries,
-                    beforeNoteIds = beforeNoteIds,
-                    afterNotes = afterSnap.notes,
-                    beforeQuotesById = beforeQuotesById,
-                    fallbackDeltaGrains = (afterSnap.totalUnspent.value - beforeUnspent).coerceAtLeast(0L),
-                )
-                for (deposit in deposits) {
-                    history.record(
-                        ScrupleTxKind.DEPOSIT,
-                        deposit.amountGrains,
-                        "L1 deposit",
-                        deposit.federationId,
-                    )
-                    _depositClaimed.tryEmit(deposit)
-                }
-            }
-
-            summary
+            return summary
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "recoverPending failed: ${e.message}")
-            null
+            return null
         } finally {
             _isCheckingPending.value = false
         }

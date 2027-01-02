@@ -3,8 +3,6 @@ package com.scroop.app.repo
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
-import com.scroop.app.repo.scruple.ReconciledOwnReceive
-import com.scroop.app.repo.scruple.ResolvedOwnReceive
 import com.scroop.app.repo.scruple.ScrupleTxHistory
 import com.scroop.app.repo.scruple.ScrupleTxKind
 import com.scroop.app.repo.scruple.SentNote
@@ -12,17 +10,16 @@ import com.scroop.app.repo.scruple.SentTokenState
 import com.scroop.app.repo.scruple.SentTokenStore
 import com.scroop.app.repo.scruple.SpentNoteChecker
 import com.scroop.app.repo.scruple.isAlreadySpent
-import com.scroop.app.repo.scruple.reconcileRecoveredOwnReceives
+import com.scroop.app.repo.scruple.recoverOwnPendingReceives
 import com.scroop.app.repo.scruple.spentTokenState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import money.scruple.ecash.Grains
-import money.scruple.ecash.NoteState
 import money.scruple.ecash.ScrupleError
-import money.scruple.ecash.WalletNote
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
@@ -237,36 +234,80 @@ class SentTokensTest {
     }
 
     @Test
-    fun `recovered pending receive is marked taken back only when a matching note was credited`() {
-        val ownNotesA = setOf(note(1))
-        val ownNotesB = setOf(note(2))
-        val resolved = listOf(
-            ResolvedOwnReceive("fed1", ownNotesA, expectedOutAmountGrains = 99L),
-            ResolvedOwnReceive("fed1", ownNotesB, expectedOutAmountGrains = 199L),
+    fun `own pending receives are resolved individually without touching third-party receives`() = runBlocking {
+        val history = ScrupleTxHistory(context)
+        val notesA = setOf(note(1))
+        val notesB = setOf(note(2))
+        history.sent("a", note(1))
+        history.sent("b", note(2))
+        val tokenNotes = mapOf("tokA" to notesA, "tokB" to notesB)
+        val attempted = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+
+        val recovered = recoverOwnPendingReceives(
+            pendingTokens = listOf("tokOther", " tokA ", "tokA", "tokB", "  "),
+            isOwnUnclaimedToken = { token ->
+                val notes = tokenNotes[token].orEmpty()
+                notes.isNotEmpty() && history.unclaimedWith(notes).isNotEmpty()
+            },
+            receive = { token ->
+                attempted += token
+                when (token) {
+                    // Token A was claimed by the recipient -> 409/4002 settles only A as CLAIMED.
+                    "tokA" -> {
+                        val err = ScrupleError.ApiError(409, 4002, "nullifier already spent")
+                        if (isAlreadySpent(err)) history.settleSentTokens(notesA, SentTokenState.CLAIMED)
+                        throw err
+                    }
+                    // Token B succeeded (even with a changed post-rotation fee amount) -> TAKEN_BACK.
+                    "tokB" -> {
+                        history.record(ScrupleTxKind.RECEIVED, 98L, memo = "Taken back", id = "rx-b")
+                        history.settleSentTokens(notesB, SentTokenState.TAKEN_BACK)
+                    }
+                }
+            },
+            onFailure = { token, _ -> failed += token },
         )
-        val recoveredNotes = listOf(
-            WalletNote("n1", "fed1", 0, 1L, Grains(99L), true, NoteState.Unspent),
-            // Unrelated note from another receive with a different amount must not satisfy B.
-            WalletNote("n2", "fed1", 0, 2L, Grains(500L), true, NoteState.Unspent),
-        )
+
+        assertEquals(1, recovered)
+        assertEquals(listOf("tokA", "tokB"), attempted)
+        assertEquals(listOf("tokA"), failed)
         assertEquals(
-            listOf(
-                ReconciledOwnReceive(ownNotesA, SentTokenState.TAKEN_BACK, receivedAmountGrains = 99L, federationId = "fed1"),
-                ReconciledOwnReceive(ownNotesB, SentTokenState.CLAIMED),
-            ),
-            reconcileRecoveredOwnReceives(resolved, recoveredNotes),
+            mapOf("a" to SentTokenState.CLAIMED, "b" to SentTokenState.TAKEN_BACK, "rx-b" to null),
+            history.states(),
         )
     }
 
     @Test
-    fun `conflicted pending receive with zero recovered notes is marked claimed`() {
-        val ownNotes = setOf(note(1))
-        assertEquals(
-            listOf(ReconciledOwnReceive(ownNotes, SentTokenState.CLAIMED)),
-            reconcileRecoveredOwnReceives(
-                listOf(ResolvedOwnReceive("fed1", ownNotes, expectedOutAmountGrains = 99L)),
-                emptyList(),
-            ),
+    fun `transient failure on one own pending receive does not abort remaining own receives`() = runBlocking {
+        val attempted = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+
+        val recovered = recoverOwnPendingReceives(
+            pendingTokens = listOf("tok1", "tok2"),
+            isOwnUnclaimedToken = { true },
+            receive = { token ->
+                attempted += token
+                if (token == "tok1") throw ScrupleError.TransportError("timeout")
+            },
+            onFailure = { token, _ -> failed += token },
         )
+
+        assertEquals(1, recovered)
+        assertEquals(listOf("tok1", "tok2"), attempted)
+        assertEquals(listOf("tok1"), failed)
+    }
+
+    @Test
+    fun `cancellation during own pending receive recovery is propagated`() {
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                recoverOwnPendingReceives(
+                    pendingTokens = listOf("tok1", "tok2"),
+                    isOwnUnclaimedToken = { true },
+                    receive = { throw CancellationException("cancelled") },
+                )
+            }
+        }
     }
 }

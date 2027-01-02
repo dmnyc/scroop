@@ -10,7 +10,6 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import money.scruple.ecash.TokenInfo
-import money.scruple.ecash.WalletNote
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -48,51 +47,36 @@ private fun isNullifier(value: String) = value.length == 64 && value.all { it in
 internal fun spentTokenState(swapPending: Boolean): SentTokenState? =
     if (swapPending) null else SentTokenState.CLAIMED
 
-/** A pending receive of one of our own sent tokens that disappeared during `recoverPending()`. */
-internal data class ResolvedOwnReceive(
-    val federationId: String,
-    val sentNotes: Set<SentNote>,
-    val expectedOutAmountGrains: Long,
-)
-
-/** How a resolved pending receive of one of our own sent tokens should be settled. */
-internal data class ReconciledOwnReceive(
-    val sentNotes: Set<SentNote>,
-    val state: SentTokenState,
-    val receivedAmountGrains: Long = 0L,
-    val federationId: String? = null,
-)
-
 /**
- * Reconcile resolved pending receives of our own sent tokens against the notes actually recovered
- * by `wallet.recoverPending()`. If a matching note was credited, settle as [SentTokenState.TAKEN_BACK];
- * otherwise someone else claimed the token, so settle as [SentTokenState.CLAIMED].
+ * Resolves each pending receive for one of our own still-unclaimed sent tokens individually via
+ * [receive] before bulk `wallet.recoverPending()` runs, so each token gets an exact 1-to-1 outcome
+ * instead of correlating bulk recovered note IDs across unrelated or same-amount pending receives.
+ *
+ * Non-cancellation failures on one item are reported to [onFailure] and do not abort remaining items.
  */
-internal fun reconcileRecoveredOwnReceives(
-    resolvedOwnReceives: List<ResolvedOwnReceive>,
-    recoveredNotes: List<WalletNote>,
-): List<ReconciledOwnReceive> {
-    val remainingNotes = recoveredNotes.toMutableList()
-    return resolvedOwnReceives.map { pending ->
-        val matchIndex = remainingNotes.indexOfFirst { note ->
-            note.federationId.equals(pending.federationId, ignoreCase = true) &&
-                (pending.expectedOutAmountGrains <= 0L || note.amount.value == pending.expectedOutAmountGrains)
-        }
-        if (matchIndex >= 0) {
-            val note = remainingNotes.removeAt(matchIndex)
-            ReconciledOwnReceive(
-                sentNotes = pending.sentNotes,
-                state = SentTokenState.TAKEN_BACK,
-                receivedAmountGrains = note.amount.value,
-                federationId = note.federationId,
-            )
-        } else {
-            ReconciledOwnReceive(
-                sentNotes = pending.sentNotes,
-                state = SentTokenState.CLAIMED,
-            )
+internal suspend fun recoverOwnPendingReceives(
+    pendingTokens: List<String>,
+    isOwnUnclaimedToken: (String) -> Boolean,
+    receive: suspend (String) -> Unit,
+    onFailure: (String, Exception) -> Unit = { _, _ -> },
+): Int {
+    val ownTokens = pendingTokens
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .filter(isOwnUnclaimedToken)
+    var recovered = 0
+    for (token in ownTokens) {
+        try {
+            receive(token)
+            recovered++
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onFailure(token, e)
         }
     }
+    return recovered
 }
 
 /** Asks a mint's guardians which notes have been spent. */

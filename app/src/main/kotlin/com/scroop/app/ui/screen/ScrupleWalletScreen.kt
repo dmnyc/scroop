@@ -1482,8 +1482,8 @@ private fun SentTokenContent(
     val scope = rememberCoroutineScope()
     var token by remember(tx?.id) { mutableStateOf<String?>(null) }
     var loaded by remember(tx?.id) { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember(tx?.id) { mutableStateOf(false) }
+    var error by remember(tx?.id) { mutableStateOf<String?>(null) }
     val takeBackFailed = stringResource(R.string.scruple_token_take_back_failed)
     LaunchedEffect(tx?.id) {
         token = tx?.let { repo.sentToken(it.id) }
@@ -1525,8 +1525,9 @@ private fun SentTokenContent(
                         throw e
                     } catch (e: Exception) {
                         error = e.message ?: takeBackFailed
+                    } finally {
+                        busy = false
                     }
-                    busy = false
                 }
             }
         )
